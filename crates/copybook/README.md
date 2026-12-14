@@ -51,5 +51,5 @@ Add `copybook` in your `Cargo.toml`:
 
 ```toml
 [dependencies]
-copybook = "0.8"
+copybook = "0.9"
 ```

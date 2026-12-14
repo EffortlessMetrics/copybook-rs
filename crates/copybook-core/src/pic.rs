@@ -88,10 +88,10 @@ impl PicClause {
 
         // Check for edited PIC patterns first (Phase E2: parse with scale computation)
         if is_edited_pic(pic_str) {
-            if pic_str.starts_with('S') || pic_str.starts_with('s') {
+            if pic_str.chars().any(|ch| ch == 'S' || ch == 's') {
                 return Err(Error::new(
                     ErrorCode::CBKP001_SYNTAX,
-                    format!("S prefix is not supported in edited PIC; use +/- or CR/DB: {pic_str}"),
+                    format!("S is not supported in edited PIC; use +/- or CR/DB: {pic_str}"),
                 ));
             }
             let width = compute_edited_pic_width(pic_str)?;
@@ -470,7 +470,10 @@ fn compute_edited_pic_width(pic_str: &str) -> Result<u16> {
                 return Err(invalid_pic(pic_str, reason));
             }
             _ => {
-                // Unknown character - for now, just skip it
+                return Err(invalid_pic(
+                    pic_str,
+                    &format!("unsupported character `{ch}` in edited PIC"),
+                ));
             }
         }
     }
@@ -647,8 +650,18 @@ mod tests {
 
     #[test]
     fn test_s_prefix_rejected_in_edited_pic() {
-        let error = PicClause::parse("S9B9").expect_err("S is not a valid edited-PIC prefix");
+        for picture in ["S9B9", "9BS9"] {
+            let error =
+                PicClause::parse(picture).expect_err("S is not valid anywhere in an edited PIC");
+            assert_eq!(error.code, ErrorCode::CBKP001_SYNTAX, "{picture}");
+        }
+    }
+
+    #[test]
+    fn test_unknown_character_rejected_in_edited_pic() {
+        let error = PicClause::parse("9BQ9").expect_err("unknown edited-PIC character must fail");
         assert_eq!(error.code, ErrorCode::CBKP001_SYNTAX);
+        assert!(error.message.contains("unsupported character `Q`"));
     }
 
     #[test]

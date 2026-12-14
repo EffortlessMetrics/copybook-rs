@@ -907,7 +907,7 @@ pub enum ErrorCode {
     // Parse errors (CBKP*)
     CBKP001_SYNTAX,                    // Syntax errors in copybook
     CBKP021_ODO_NOT_TAIL,             // ODO array positioning issues
-    CBKP051_UNSUPPORTED_EDITED_PIC,   // Legacy SIGN-in-PIC path; edited `S` is rejected with CBKP101
+    CBKP051_UNSUPPORTED_EDITED_PIC,   // Legacy SIGN-in-PIC path; direct PicClause::parse rejects edited `S` with CBKP001_SYNTAX, full copybook parse maps it to CBKP101_INVALID_PIC
 
     // Schema validation errors (CBKS*)
     CBKS121_COUNTER_NOT_FOUND,        // ODO counter field missing

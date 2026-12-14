@@ -55,8 +55,8 @@ responsibilities:
 ### Test Coverage
 
 <!-- TEST_STATUS:BEGIN -->
-**conformance:** 9470/9470  • **skipped:** 6<br>
-**candidate:** `sha256:846d813ace4df8e7`<br>
+**conformance:** 9474/9474  • **skipped:** 6<br>
+**candidate:** `sha256:84eb69da1acf004b`<br>
 _Source: CI receipts (nextest/junit). This block is updated automatically._
 <!-- TEST_STATUS:END -->
 

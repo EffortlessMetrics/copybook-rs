@@ -157,14 +157,14 @@ pub const EXPLANATIONS: &[Explanation] = &[
     Explanation {
         code: "CBKE505_SCALE_MISMATCH",
         severity: "Fatal",
-        description: "Decimal scale mismatch during field encoding. The JSON fraction must match the field scale exactly and bare non-zero integers are only valid at scale 0; bare `\"0\"` (including `\"-0\"`) is accepted at any in-range scale, including negative scales.",
+        description: "Decimal scale mismatch during packed or zoned field encoding. The JSON fraction must match the field scale exactly and bare non-zero integers are only valid at scale 0; bare `\"0\"` (including `\"-0\"`) is accepted at any in-range scale, including negative scales. Edited-numeric encoding pads or truncates fractional digits instead and does not return this error.",
         context: "Field path, PIC scale, provided value scale",
         resolution: "Round or reformat the JSON value to match the field's implied decimal scale (V position).",
     },
     Explanation {
         code: "CBKE510_NUMERIC_OVERFLOW",
         severity: "Fatal",
-        description: "Numeric value exceeds the field's digit capacity during encoding. Also returned when the decimal scale magnitude exceeds the supported precision (`|scale| > 18`, since `10^18 < i64::MAX < 10^19`) or when a whole-value/padding scale multiplication would overflow the `i64` mantissa. All power-of-ten steps use checked arithmetic.",
+        description: "Numeric value exceeds the field's digit capacity during encoding. Also returned by packed or zoned decimal parsing/encoding when the decimal scale magnitude exceeds the supported precision (`|scale| > 18`, since `10^18 < i64::MAX < 10^19`) or when a whole-value/padding scale multiplication would overflow the `i64` mantissa. All power-of-ten steps use checked arithmetic; edited-numeric encoding pads or truncates fractional digits and does not return this error.",
         context: "Field path, digit capacity, provided value",
         resolution: "Reduce the value or widen the PIC clause digit count. For scale-magnitude failures, keep `|scale| <= 18` (see `docs/migration/0.9.md`).",
     },

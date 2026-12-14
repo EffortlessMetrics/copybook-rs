@@ -172,6 +172,17 @@ fn formatting_scale_beyond_i64_power_does_not_panic() {
 }
 
 #[test]
+fn edited_bwz_blanks_values_that_truncate_to_zero() {
+    let pattern = tokenize_edited_pic("ZZZ9.99").expect("tokenize");
+    let out =
+        encode_edited_numeric("0.001", &pattern, 2, true).expect("value truncates to stored zero");
+    assert_eq!(out, " ".repeat(7), "stored zero must blank whole field");
+    let nonzero =
+        encode_edited_numeric("0.019", &pattern, 2, true).expect("value truncates to nonzero");
+    assert_eq!(nonzero, "   0.01");
+}
+
+#[test]
 fn edited_bwz_respects_the_encode_option() {
     let copybook = "01 REC.\n   05 AMT PIC ZZZ9 BLANK WHEN ZERO.";
     let schema = parse_copybook(copybook).expect("edited BWZ copybook");

@@ -115,15 +115,49 @@ pub(super) fn collect_sensitive_fields(schema: &Schema) -> Vec<String> {
     sensitive
 }
 
+const MAX_SYNTHETIC_BENCHMARK_BYTES: usize = 64 * 1024 * 1024;
+
+fn bounded_synthetic_records(record_size: usize, requested: usize) -> usize {
+    let record_size = record_size.max(1);
+    let max_records = (MAX_SYNTHETIC_BENCHMARK_BYTES / record_size).max(1);
+    requested.max(1).min(max_records)
+}
+
 pub(super) fn generate_synthetic_benchmark_data(schema: &Schema, records: usize) -> Vec<u8> {
     // Fixed-format decode consumes whole LRECL records, so the synthetic
     // payload must be an exact multiple of the schema record length.
     let (_, _, estimated) = estimate_schema_bytes(schema);
     let record_size = schema
         .lrecl_fixed
-        .map(|n| n as u64)
+        .and_then(|n| usize::try_from(n).ok())
         .filter(|n| *n > 0)
-        .unwrap_or_else(|| estimated.max(1));
-    let total_records = records.max(1);
-    vec![0xF0; record_size as usize * total_records]
+        .unwrap_or_else(|| usize::try_from(estimated).unwrap_or(usize::MAX).max(1));
+    let total_records = bounded_synthetic_records(record_size, records);
+    let total_bytes = record_size.saturating_mul(total_records);
+    vec![0xF0; total_bytes]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn synthetic_benchmark_data_is_bounded_for_large_fixed_records() {
+        let schema = copybook::core::parse_copybook(
+            "01 BIG.\n   05 PAYLOAD PIC X(1000) OCCURS 10000 TIMES.",
+        )
+        .expect("large fixed layout parses");
+        let record_size = schema
+            .lrecl_fixed
+            .and_then(|n| usize::try_from(n).ok())
+            .expect("fixed layout has LRECL");
+        assert!(record_size > MAX_SYNTHETIC_BENCHMARK_BYTES / 512);
+        let records = bounded_synthetic_records(record_size, 512);
+        assert_eq!(records, MAX_SYNTHETIC_BENCHMARK_BYTES / record_size);
+        assert!(
+            record_size.saturating_mul(records) <= MAX_SYNTHETIC_BENCHMARK_BYTES,
+            "bounded allocation stays within the cap"
+        );
+        assert_eq!(bounded_synthetic_records(4, 512), 512);
+    }
 }

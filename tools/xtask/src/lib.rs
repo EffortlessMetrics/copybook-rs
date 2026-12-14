@@ -462,16 +462,54 @@ pub fn candidate_identity() -> Result<String> {
 
     let mut hasher = Sha256::new();
     for (relative, path) in entries {
-        let bytes = normalize_crlf(fs::read(&path)?);
-        hasher.update(relative.as_bytes());
-        hasher.update([0]);
-        hasher.update(u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
-        hasher.update(&bytes);
+        hash_candidate_entry(&mut hasher, &relative, fs::read(&path)?);
     }
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-/// Normalize CRLF to LF so the candidate identity is checkout-independent.
+/// Hash one candidate input after path-appropriate text normalization.
+fn hash_candidate_entry(hasher: &mut Sha256, relative: &str, bytes: Vec<u8>) {
+    let bytes = normalize_candidate_bytes(relative, bytes);
+    hasher.update(relative.as_bytes());
+    hasher.update([0]);
+    hasher.update(u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
+    hasher.update(&bytes);
+}
+
+/// Normalize CRLF only for known text inputs; binary fixture bytes are hashed
+/// exactly so records differing by `0D 0A` versus `0A` stay distinct.
+fn normalize_candidate_bytes(relative: &str, bytes: Vec<u8>) -> Vec<u8> {
+    if is_text_candidate_input(relative) {
+        normalize_crlf(bytes)
+    } else {
+        bytes
+    }
+}
+
+fn is_text_candidate_input(relative: &str) -> bool {
+    matches!(
+        Path::new(relative)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some(
+            "rs" | "toml"
+                | "lock"
+                | "json"
+                | "jsonl"
+                | "cpy"
+                | "txt"
+                | "md"
+                | "yaml"
+                | "yml"
+                | "cbl"
+                | "cob"
+        )
+    )
+}
+
+/// Normalize CRLF to LF so text candidate inputs are checkout-independent.
 fn normalize_crlf(bytes: Vec<u8>) -> Vec<u8> {
     if !bytes.contains(&b'\r') {
         return bytes;
@@ -493,10 +531,12 @@ fn normalize_crlf(bytes: Vec<u8>) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::{
-        candidate_files, candidate_identity, junit_counts, listed_test_ids, listed_test_inventory,
-        newest_test_source_mtime, normalize_crlf, qualification_scope_error, receipt_test_ids,
+        candidate_files, candidate_identity, hash_candidate_entry, is_text_candidate_input,
+        junit_counts, listed_test_ids, listed_test_inventory, newest_test_source_mtime,
+        normalize_candidate_bytes, normalize_crlf, qualification_scope_error, receipt_test_ids,
         repository_root, stale_gate_report, stale_receipt_warning,
     };
+    use sha2::{Digest as _, Sha256};
     use std::time::{Duration, SystemTime};
 
     #[test]
@@ -677,6 +717,33 @@ mod tests {
         assert_eq!(normalize_crlf(b"a\r\nb".to_vec()), b"a\nb");
         assert_eq!(normalize_crlf(b"a\rb".to_vec()), b"a\rb");
         assert_eq!(normalize_crlf(b"plain\n".to_vec()), b"plain\n");
+    }
+
+    #[test]
+    fn candidate_hash_distinguishes_binary_records_but_normalizes_text() {
+        assert_eq!(
+            normalize_candidate_bytes("fixtures/data/record.bin", b"\r\n".to_vec()),
+            b"\r\n"
+        );
+        assert_ne!(
+            normalize_candidate_bytes("fixtures/data/record.bin", b"\r\n".to_vec()),
+            normalize_candidate_bytes("fixtures/data/record.bin", b"\n".to_vec())
+        );
+        let mut crlf = Sha256::new();
+        hash_candidate_entry(&mut crlf, "fixtures/data/record.bin", b"\r\n".to_vec());
+        let mut lf = Sha256::new();
+        hash_candidate_entry(&mut lf, "fixtures/data/record.bin", b"\n".to_vec());
+        assert_ne!(crlf.finalize(), lf.finalize());
+
+        assert_eq!(
+            normalize_candidate_bytes("fixtures/copybooks/sample.cpy", b"a\r\nb".to_vec()),
+            normalize_candidate_bytes("fixtures/copybooks/sample.cpy", b"a\nb".to_vec())
+        );
+        assert!(is_text_candidate_input(
+            "schemas/interpretation-profile.json"
+        ));
+        assert!(!is_text_candidate_input("test-data/large_test_data.bin"));
+        assert!(!is_text_candidate_input("test-data/test_filler_behavior"));
     }
 
     #[test]

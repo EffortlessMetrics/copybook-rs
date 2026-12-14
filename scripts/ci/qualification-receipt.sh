@@ -46,7 +46,7 @@ if [ "${1:-}" = "--archive" ]; then
     echo "error: target/nextest/ci/junit.xml does not exist; run the full suite first" >&2
     exit 2
   fi
-  cp target/nextest/ci/junit.xml "$receipt_dir/junit.xml"
+  cp -p target/nextest/ci/junit.xml "$receipt_dir/junit.xml"
   archive_inventory
   echo "Archived existing qualification receipt: $receipt_dir/junit.xml"
   exit 0
@@ -75,7 +75,7 @@ cargo nextest run \
   --status-level=all \
   2>&1 | tee "$receipt_dir/nextest.log"
 
-cp target/nextest/ci/junit.xml "$receipt_dir/junit.xml"
+cp -p target/nextest/ci/junit.xml "$receipt_dir/junit.xml"
 archive_inventory
 
 skipped="$(grep -c '<skipped' "$receipt_dir/junit.xml" || true)"

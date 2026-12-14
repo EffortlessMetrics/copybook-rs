@@ -48,8 +48,9 @@ trap 'rm -rf "$work_dir"' EXIT
 plan_json="$work_dir/plan.json"
 cargo run -p xtask -- publish plan --format json > "$plan_json"
 
+target_dir_file="$work_dir/target-dir"
 rows=()
-while IFS= read -r row; do rows+=("$row"); done < <("$PYTHON" - "$plan_json" <<'PY'
+while IFS= read -r row; do rows+=("$row"); done < <("$PYTHON" - "$plan_json" "$target_dir_file" <<'PY'
 import json
 import os
 import subprocess
@@ -62,6 +63,8 @@ metadata = json.loads(
         ["cargo", "metadata", "--format-version", "1", "--no-deps"], text=True
     )
 )
+with open(sys.argv[2], "w", encoding="utf-8") as handle:
+    handle.write(metadata["target_directory"])
 dirs = {
     package["name"]: os.path.dirname(package["manifest_path"])
     for package in metadata["packages"]
@@ -71,6 +74,7 @@ for entry in plan:
     print(f"{name}\t{dirs[name]}")
 PY
 )
+target_dir="$(cat "$target_dir_file")"
 
 if [ "${#rows[@]}" -eq 0 ]; then
   echo "error: publish plan is empty" >&2
@@ -142,7 +146,12 @@ PY
 )"
   install_dir="$work_dir/extracted"
   mkdir -p "$install_dir"
-  tar -xf "target/package/copybook-cli-${cli_version}.crate" -C "$install_dir"
+  crate_archive="$target_dir/package/copybook-cli-${cli_version}.crate"
+  if [ ! -f "$crate_archive" ]; then
+    echo "error: packaged CLI archive not found at $crate_archive" >&2
+    exit 1
+  fi
+  tar -xf "$crate_archive" -C "$install_dir"
   patches=()
   while IFS= read -r arg; do patches+=("$arg"); done < <(patch_args_for "copybook-cli")
   cargo install \

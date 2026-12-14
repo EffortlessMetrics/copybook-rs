@@ -705,6 +705,8 @@ pub fn encode_edited_numeric(
         }
     }
 
+    let stored_is_zero = adjusted_digits.iter().all(|&d| d == 0);
+
     // Calculate integer and fractional parts
     let decimal_places = scale;
     let total_digits = adjusted_digits.len();
@@ -901,7 +903,7 @@ pub fn encode_edited_numeric(
         }
     }
 
-    if blank_when_zero && is_zero {
+    if blank_when_zero && stored_is_zero {
         return Ok(" ".repeat(result.len()));
     }
 

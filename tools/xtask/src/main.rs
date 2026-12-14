@@ -163,6 +163,15 @@ struct ReceiptEvidence {
     candidate: String,
 }
 
+fn receipt_failure_error(counts: &Counts) -> Option<String> {
+    (counts.failed > 0).then(|| {
+        format!(
+            "junit receipt reports {} failed test(s); qualification evidence must come from a clean full-scope run",
+            counts.failed
+        )
+    })
+}
+
 /// Load the active receipt and refuse it unless it covers the current
 /// workspace qualification scope and reports the current ignored-test count.
 fn load_receipt_evidence() -> Result<ReceiptEvidence> {
@@ -171,6 +180,9 @@ fn load_receipt_evidence() -> Result<ReceiptEvidence> {
     let sha256 = format!("{:x}", sha2::Sha256::digest(&bytes));
     let xml = String::from_utf8(bytes).context("reading junit receipt as UTF-8")?;
     let counts = xtask::junit_counts(&xml)?;
+    if let Some(error) = receipt_failure_error(&counts) {
+        bail!("{error}");
+    }
     let inventory = archived_test_inventory()?;
     if let Some(error) = qualification_scope_error(&receipt_test_ids(&xml), &inventory) {
         bail!("{error}");
@@ -703,5 +715,22 @@ mod tests {
         let errors = check(&doc, FeatureId::NestedOdo, SupportStatus::Partial);
         assert_eq!(errors.len(), 1, "got {errors:?}");
         assert!(errors[0].starts_with("duplicate:"));
+    }
+
+    #[test]
+    fn receipts_with_failed_tests_are_rejected() {
+        let clean = Counts {
+            passed: 1,
+            failed: 0,
+            skipped: 0,
+        };
+        assert!(receipt_failure_error(&clean).is_none());
+        let failed = Counts {
+            passed: 1,
+            failed: 1,
+            skipped: 0,
+        };
+        let error = receipt_failure_error(&failed).expect("failed receipt must be rejected");
+        assert!(error.contains("1 failed test"), "{error}");
     }
 }

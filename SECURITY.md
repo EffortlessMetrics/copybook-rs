@@ -7,14 +7,14 @@ copybook-rs maintains security updates for the following versions:
 
 | Version | Supported          | Status |
 | ------- | ------------------ | ------ |
-| 0.9.x   | :white_check_mark: | Current release (Engineering Preview) |
-| 0.8.x   | :white_check_mark: | Previous minor: security patches only, 6-month window |
+| 0.8.x   | :white_check_mark: | Current release (Engineering Preview) |
+| 0.7.x   | :white_check_mark: | Previous minor: security patches only, 6-month window |
 | 0.6.x   | :x:                | No longer supported |
 | 0.5.x   | :x:                | No longer supported |
 | 0.4.x   | :x:                | No longer supported |
 | < 0.4.0 | :x:                | No longer supported |
 
-**Note**: copybook-rs is currently in Engineering Preview (v0.9.x). While the CLI and library APIs are production-ready, feature completeness is still in preview. Security patches are applied to the current 0.9.x release series. See [ROADMAP.md](docs/ROADMAP.md) for version stability timeline and v1.0.0 plans.
+**Note**: copybook-rs is currently in Engineering Preview (v0.8.x). While the CLI and library APIs are production-ready, feature completeness is still in preview. Security patches are applied to the current 0.8.x release series. See [ROADMAP.md](docs/ROADMAP.md) for version stability timeline and v1.0.0 plans.
 
 ## Reporting a Vulnerability
 
@@ -288,9 +288,7 @@ artifact retention, issue state, or a green check.
 - Review raw cargo-audit output in workflow artifacts
 - Find the canonical roll-up by its exact marker and `security` label; do not
   rely on a legacy alert-title prefix
-- Use reviewed, dated ignores in `deny.toml` for false positives or issues
-  with no safe upgrade; cargo-deny 0.19.0 records the review date in the
-  `reason` because it rejects an `expires` field
+- Use time-boxed ignores in `deny.toml` for false positives (with expiry dates)
 
 ### Emergency Procedures
 

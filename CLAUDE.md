@@ -7,7 +7,7 @@ Maintainer and operator guidance for Claude Code working in this repository.
 
 - Rust workspace, Edition 2024, MSRV 1.95
 - COBOL copybook parsing and data conversion (EBCDIC/ASCII to JSON and back)
-- Engineering Preview v0.9.0
+- Engineering Preview v0.8.1
 - 26 publishable crates under `crates/` (24 core + 2 facade), 4 dev-only under `tools/`, 3 test suites under `tests/`
 
 ## Canonical Sources
@@ -114,10 +114,10 @@ cargo test --workspace golden
 
 ## Raw Data Capture Convention
 
-- `raw_b64` is the canonical raw-payload field emitted when raw mode is enabled; legacy `__raw_b64` is also emitted/accepted for compatibility
+- `__raw_b64` is the canonical raw-payload field emitted when raw mode is enabled
 - `RawMode::Record` stores only record payload bytes
 - `RawMode::RecordRDW` stores RDW header + payload bytes
-- `RawMode::Field` stores field-level raw values in `<FIELD_NAME>_raw_b64`
+- `RawMode::Field` stores field-level raw values in `<FIELD_NAME>__raw_b64`
 - `RawMode::Off` stores no raw payload
 - For RDW records, `RecordRDW` preserves reserved bytes; encode recomputes length when payload changes
 

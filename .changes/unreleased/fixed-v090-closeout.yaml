@@ -1,0 +1,10 @@
+kind: fixed
+body: >-
+  close v0.9.0 qualification defects: edited PIC B insertion across the full
+  picture with S rejection and unconsumed-token fail-closed parsing, verify
+  unreadable-input mapping to CBKF001/exit 4, audit usage refusals at exit 3,
+  strict decimal scale bounds and checked arithmetic, a scratch COMP-3
+  precision guard, and AC7 wall-clock bounds gated behind
+  COPYBOOK_TEST_PERF_ASSERT. Candidate identity is now CWD-independent and
+  covers material fixtures, schemas, and test data; qualification receipts,
+  packaged-CLI checks, and release-binary E2E scripts are captured.

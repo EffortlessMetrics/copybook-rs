@@ -5,9 +5,8 @@ Structured error reporting and handling for copybook-rs processing flows.
 ## Overview
 
 Provides configurable error accumulation with severity classification, strict/lenient handling
-policies, and summary statistics for batch processing runs that need to keep per-record context.
-It is a standalone supporting package; the split `copybook-error`, codec, and CLI crates do not
-depend on it internally.
+policies, and summary statistics. Used by the codec and CLI layers to track and report errors
+across large batch processing runs without losing context on individual failures.
 
 ## Usage
 

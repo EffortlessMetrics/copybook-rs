@@ -24,7 +24,7 @@ Add the canonical `copybook` facade crate to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-copybook = "0.9"
+copybook = "0.8"
 ```
 
 `copybook-core` and `copybook-codec` remain available for advanced users who need a smaller dependency surface.
@@ -696,7 +696,7 @@ Enable the `metrics` cargo feature on `copybook-codec` when you want the decoder
 
 ```toml
 [dependencies]
-copybook-codec = { version = "0.9", features = ["metrics"] }
+copybook-codec = { version = "0.3", features = ["metrics"] }
 ```
 
 The CLI forwards the same feature:

@@ -50,9 +50,6 @@ cargo build --workspace --release
 cargo test --workspace                                      # 10,000+ tests
 cargo nextest run --workspace                              # Preferred
 
-# Full-workspace qualification receipt for docs verify-tests
-just qualify
-
 # Code quality
 cargo clippy --workspace -- -D warnings -W clippy::pedantic
 cargo fmt --all
@@ -231,7 +228,7 @@ receipt at `scripts/bench/perf.json`; benchmark methodology remains in
 
 ## Project Status & Resources
 
-**Status**: Engineering Preview (v0.9.0)
+**Status**: Engineering Preview (v0.8.1)
 
 **Key Documentation**:
 - [ROADMAP.md](docs/ROADMAP.md) - Project status and adoption guidance

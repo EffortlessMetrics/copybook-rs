@@ -34,9 +34,9 @@ let options = DecodeOptions::new()
 | Variant | Description |
 |---------|-------------|
 | `Off` | No raw payload captured (default) |
-| `Record` | Capture record payload bytes in `raw_b64` (legacy `__raw_b64` also emitted) |
-| `RecordRDW` | Capture RDW header + payload bytes in `raw_b64` (legacy `__raw_b64` also emitted) |
-| `Field` | Capture per-field raw values in `<FIELD_NAME>_raw_b64` |
+| `Record` | Capture record payload bytes in `__raw_b64` |
+| `RecordRDW` | Capture RDW header + payload bytes in `__raw_b64` |
+| `Field` | Capture per-field raw values in `<FIELD_NAME>__raw_b64` |
 
 ## License
 

@@ -1157,7 +1157,7 @@ fn decode_packed_decimal_fast_path(
     match data.len() {
         1 => decode_packed_fast_len1(data[0], digits, scale, signed),
         2 => decode_packed_fast_len2(data, digits, scale, signed),
-        3 => decode_packed_fast_len3(data, scale, signed),
+        3 => decode_packed_fast_len3(data, digits, scale, signed),
         _ => decode_packed_fast_general(data, digits, scale, signed),
     }
 }
@@ -1294,7 +1294,12 @@ fn decode_packed_fast_len2(
 /// * `scale` - Decimal scale
 /// * `signed` - Whether the field is signed
 #[inline]
-fn decode_packed_fast_len3(data: &[u8], scale: i16, signed: bool) -> Result<SmallDecimal> {
+fn decode_packed_fast_len3(
+    data: &[u8],
+    digits: u16,
+    scale: i16,
+    signed: bool,
+) -> Result<SmallDecimal> {
     let byte0 = data[0];
     let byte1 = data[1];
     let byte2 = data[2];
@@ -1305,6 +1310,15 @@ fn decode_packed_fast_len3(data: &[u8], scale: i16, signed: bool) -> Result<Smal
     let d4 = byte1 & 0x0F;
     let d5 = (byte2 >> 4) & 0x0F;
     let sign_nibble = byte2 & 0x0F;
+
+    // A 4-digit field uses the first nibble as zero padding; a non-zero
+    // pad would silently become a fifth digit.
+    if digits == 4 && unlikely(d1 != 0) {
+        return Err(Error::new(
+            ErrorCode::CBKD401_COMP3_INVALID_NIBBLE,
+            format!("Expected padding nibble 0 for 4-digit field, got 0x{d1:X}"),
+        ));
+    }
 
     if unlikely(d1 > 9 || d2 > 9 || d3 > 9 || d4 > 9 || d5 > 9) {
         return Err(Error::new(
@@ -1377,7 +1391,16 @@ fn decode_packed_fast_general(
         let high_nibble = (byte >> 4) & 0x0F;
         let low_nibble = byte & 0x0F;
 
-        if likely(!(digit_pos == 0 && has_padding)) {
+        if digit_pos == 0 && has_padding {
+            if unlikely(high_nibble != 0) {
+                return Err(Error::new(
+                    ErrorCode::CBKD401_COMP3_INVALID_NIBBLE,
+                    format!(
+                        "Expected padding nibble 0 for {digits}-digit field, got 0x{high_nibble:X}"
+                    ),
+                ));
+            }
+        } else {
             if unlikely(high_nibble > 9) {
                 return Err(Error::new(
                     ErrorCode::CBKD401_COMP3_INVALID_NIBBLE,
@@ -1850,6 +1873,15 @@ pub fn encode_packed_decimal(
     scale: i16,
     signed: bool,
 ) -> Result<Vec<u8>> {
+    if digits > 18 {
+        return Err(Error::new(
+            ErrorCode::CBKE510_NUMERIC_OVERFLOW,
+            format!(
+                "COMP-3 field with {digits} digits exceeds maximum supported precision (18 digits max for current implementation)"
+            ),
+        ));
+    }
+
     // Parse the input value with scale validation (NORMATIVE)
     let decimal = SmallDecimal::from_str(value, scale)?;
 
@@ -2785,6 +2817,15 @@ pub fn decode_packed_decimal_with_scratch(
 
     if data.is_empty() {
         return Ok(SmallDecimal::zero(scale));
+    }
+
+    if digits > 18 {
+        return Err(Error::new(
+            ErrorCode::CBKD401_COMP3_INVALID_NIBBLE,
+            format!(
+                "COMP-3 field with {digits} digits exceeds maximum supported precision (18 digits max for current implementation)"
+            ),
+        ));
     }
 
     // Use the original implementation - the "optimized" path actually hurts performance

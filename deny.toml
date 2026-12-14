@@ -22,10 +22,11 @@ yanked = "deny"             # AC4: Upgrade from "warn" - no yanked crates in pro
 # The lint level for unmaintained crates
 unmaintained = "workspace"
 
-# A list of advisory IDs to ignore (use for false positives with time-boxed expiration)
+# A list of advisory IDs to ignore. cargo-deny 0.19.0 accepts only `id` and
+# `reason`; the review date is recorded in the reason because `expires` is
+# rejected by this version.
 ignore = [
-    # Time-boxed ignores with expiry dates (currently empty - good practice)
-    # Example: { id = "RUSTSEC-2024-XXXX", reason = "False positive for unused feature", expires = "2025-12-31" }
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained with no safe upgrade (RUSTSEC advisory states none); workspace use is timestamp formatting/parsing only in copybook-audit, copybook-cli, and tooling crates. No vulnerability is claimed. Review migration to time/jiff by 2027-03-31." },
 ]
 
 [licenses]

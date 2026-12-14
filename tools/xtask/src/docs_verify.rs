@@ -1017,11 +1017,15 @@ fn verify_anchor_at_commit(root: &Path, sha: &str, anchor: &str, scenario_id: &s
     // the file (prose, new tests) leave the row valid.
     let current_source = fs::read_to_string(root.join(path))
         .with_context(|| format!("loading test anchor `{anchor}` for scenario `{scenario_id}`"))?;
+    // Line endings are checkout-dependent (LF blob vs CRLF working tree
+    // on Windows); normalize before comparing anchored content.
     let bodies_match = match (
         declared_function_body(&claimed_source, symbol),
         declared_function_body(&current_source, symbol),
     ) {
-        (Some(claimed), Some(current)) => claimed == current,
+        (Some(claimed), Some(current)) => {
+            claimed.replace("\r\n", "\n") == current.replace("\r\n", "\n")
+        }
         (None, None) => true,
         _ => false,
     };

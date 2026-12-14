@@ -302,7 +302,7 @@ Becomes: `05 LONG-FIELD-NAME PIC X(100).`
 
 ### 7.4 Edited PIC Detection
 
-**Rule**: Edited PIC clauses MUST be parsed into EditedNumeric FieldKind with full E1/E2/E3 support. All editing tokens are now supported.
+**Rule**: Edited PIC clauses MUST be parsed into EditedNumeric FieldKind with full E1/E2/E3 support for the documented token set. `S` sign-edit within an edited picture is rejected with `CBKP101`; use `+`/`-` or `CR`/`DB`.
 
 **Implementation**:
 - Parse edited characters: Z, /, comma, $, +, -, CR, DB, asterisk (*), B into EditedToken enum

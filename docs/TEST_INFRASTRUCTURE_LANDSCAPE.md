@@ -183,7 +183,7 @@ copybook-rs maintains a **highly organized and comprehensive test suite** with *
 | **OCCURS** | Array | 5+ | Parse, Codec | Fixed occurs (non-ODO) |
 | **SYNCHRONIZED** | Alignment | 3+ | Parse | Field alignment |
 | **BLANK WHEN ZERO** | Special | 2+ | Codec | Special value handling |
-| **Edited PIC** | Format | 40+ | Parse, Codec | **Supported** (E1 parse, E2 decode, E3 encode — all phases complete) |
+| **Edited PIC** | Format | 40+ | Parse, Codec | **Supported** (E1 parse, E2 decode, E3 encode for the documented token set; edited `S` is rejected) |
 | **COMP-1/2** | Numeric | 10+ | Parse, Codec | **Supported** (promoted to stable v0.4.3; see [COBOL_SUPPORT_MATRIX](reference/COBOL_SUPPORT_MATRIX.md)) |
 | **SIGN SEPARATE** | Sign | 5+ | Parse, Codec | **Supported** (promoted to stable v0.4.3; see [COBOL_SUPPORT_MATRIX](reference/COBOL_SUPPORT_MATRIX.md)) |
 | **RENAMES (66)** | Structure | 10+ | Parse, Codec, CLI | **Supported** (R1-R3 scenarios: same-scope, group alias, nested groups) |
@@ -198,7 +198,7 @@ copybook-rs maintains a **highly organized and comprehensive test suite** with *
 | CBKP001 | Parse Syntax | 8+ | Invalid copybook syntax |
 | CBKP011 | Parse Unsupported | 5+ | Nested ODO, unsupported clauses |
 | CBKP021 | Parse ODO Tail | 12+ | ODO not at tail, storage after ODO |
-| CBKP051 | Parse Edited PIC | 0 | Reserved for future unsupported patterns (all edited PICs now supported) |
+| CBKP051 | Parse Edited PIC | 0 | Legacy SIGN-in-PIC path; edited `S` is rejected with CBKP101 |
 | CBKS121 | Schema Counter | 6+ | ODO driver not found |
 | CBKS301 | Schema ODO Clip | 4+ | ODO array clipped to max |
 | CBKS302 | Schema ODO Raise | 4+ | ODO array raised to minimum |
@@ -319,7 +319,7 @@ Tests use tags for categorization:
     - Checks public Result documentation
 
 11. **publish-dry-run** (ubuntu-latest)
-    - Preflight packaging: `cargo publish --dry-run` for `copybook-core`; `cargo package --list` for `copybook-codec`/`copybook-cli` (full downstream dry-runs happen just-in-time in `publish.yml`)
+    - Preflight packaging: `scripts/ci/package-plan.sh --install-cli` packages every plan crate against local `[patch.crates-io]` siblings and installs the packaged CLI; `publish.yml` publishes the real `package@version` plan in dependency order (no pre-publication `cargo publish --dry-run` can resolve unpublished exact pins)
 
 12. **security-audit** (ubuntu-latest)
     - Tool: cargo-audit (security vulnerabilities)

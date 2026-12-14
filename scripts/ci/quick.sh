@@ -48,7 +48,15 @@ echo "==> Running cargo nextest (portable, leave 2 cores free)"
 if command -v nproc >/dev/null 2>&1; then JOBS=$(nproc); else JOBS=$( (sysctl -n hw.ncpu 2>/dev/null || echo 2) ); fi
 JOBS=$(( JOBS>2 ? JOBS-2 : 1 ))
 # Run tests with bounded parallelism (panic=abort requires nightly -Zpanic_abort_tests)
-"$CARGO_BIN" nextest run --workspace --exclude copybook-bench --exclude copybook-bdd -j "$JOBS" --failure-output=immediate
+# Provision the CLI binary for cross-package E2E tests (mirrors ci.yml):
+# copybook-e2e locates it through CARGO_BIN_EXE_copybook at runtime.
+if [ -f target/release/copybook.exe ]; then
+  export CARGO_BIN_EXE_copybook="$PWD/target/release/copybook.exe"
+else
+  export CARGO_BIN_EXE_copybook="$PWD/target/release/copybook"
+fi
+
+"$CARGO_BIN" nextest run --profile ci --workspace --exclude copybook-bench --exclude copybook-bdd -j "$JOBS" --failure-output=immediate
 
 echo "==> Running governance microcrate + BDD smoke gate"
 bash scripts/ci/governance-bdd-smoke.sh

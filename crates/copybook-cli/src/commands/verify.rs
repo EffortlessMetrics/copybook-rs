@@ -17,7 +17,7 @@ use copybook::codec::{
     Codepage, DecodeOptions, ExecutionPolicy, JsonNumberMode, RawMode, RecordFormat,
     RecordIterator, UnmappablePolicy,
 };
-use copybook::core::{Error, FeatureFlags, parse_copybook_with_feature_flags};
+use copybook::core::{Error, ErrorCode, FeatureFlags, parse_copybook_with_feature_flags};
 use std::fmt::Write as _;
 use std::fs::{File, metadata};
 use std::io::BufReader;
@@ -140,7 +140,12 @@ pub fn run(
     let working_schema = apply_field_projection(schema, opts.select)?;
 
     // Get file metadata
-    let file_metadata = metadata(input)?;
+    let file_metadata = metadata(input).map_err(|error| {
+        Error::new(
+            ErrorCode::CBKF001_FILE_READ_ERROR,
+            format!("Failed to read input file metadata: {error}"),
+        )
+    })?;
     let file_size = file_metadata.len();
 
     // Configure decode options for verification
@@ -213,7 +218,12 @@ pub fn run(
     let mut records_total = 0u64;
 
     // Open file and create record iterator
-    let file = File::open(input)?;
+    let file = File::open(input).map_err(|error| {
+        Error::new(
+            ErrorCode::CBKF001_FILE_READ_ERROR,
+            format!("Failed to open input file: {error}"),
+        )
+    })?;
     let reader = BufReader::new(file);
 
     // Create record iterator based on format

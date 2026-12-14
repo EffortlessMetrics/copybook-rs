@@ -3,9 +3,9 @@
 
 ---
 
-**Status**: ⚠️ **Engineering Preview (v0.8.1)** - See
+**Status**: ⚠️ **Engineering Preview (v0.8.1 shipped; v0.9.0 release candidate qualified locally, awaiting tag and hosted CI proof — not shipped, tagged, or published)** - See
 [ROADMAP.md](ROADMAP.md) for adoption guidance
-**Last Updated**: 2026-09-13
+**Last Updated**: 2026-12-14
 
 **Readiness**: Cautious Adoption Recommended - See
 [Readiness Assessment](#readiness-assessment) below
@@ -55,7 +55,8 @@ responsibilities:
 ### Test Coverage
 
 <!-- TEST_STATUS:BEGIN -->
-**conformance:** 9436/9436  • **skipped:** 0<br>
+**conformance:** 9470/9470  • **skipped:** 6<br>
+**candidate:** `sha256:c53221c384fba833`<br>
 _Source: CI receipts (nextest/junit). This block is updated automatically._
 <!-- TEST_STATUS:END -->
 
@@ -175,7 +176,7 @@ Comprehensive support for mainframe data formats:
 
 - COMP-1/COMP-2 floating-point types (fully supported, enabled by default)
 - SIGN LEADING/TRAILING SEPARATE (fully supported, enabled by default)
-- Edited PIC clauses (E1-E3 fully supported)
+- Edited PIC clauses (documented E1-E3 token set supported; edited `S` is rejected with `CBKP101`)
 
 **Note**: Level-88 condition values are fully supported with comprehensive
 parse, codec, and structural validation. See
@@ -276,7 +277,7 @@ environment-specific; validate on your target hardware before production use.
 
 ## Readiness Assessment
 
-### Status: ⚠️ Engineering Preview (v0.8.1) - Cautious Adoption Recommended
+### Status: ⚠️ Engineering Preview (v0.8.1 shipped; v0.9.0 release candidate qualified locally, awaiting tag and hosted CI proof) - Cautious Adoption Recommended
 
 **Official Status**: See [ROADMAP.md](ROADMAP.md) for canonical project status
 and development timeline.
@@ -284,7 +285,10 @@ and development timeline.
 copybook-rs is suitable for teams that validate their copybooks against the
 supported feature set and can tolerate current performance characteristics. The
 project maintains Engineering Preview status (not production-ready) until
-remaining limitations are addressed.
+remaining limitations are addressed. The v0.9.0 release candidate has passed
+the local qualification gate and is awaiting tag; it is not yet shipped,
+tagged, or published, and hosted CI proof on the exact release commit remains
+required before tagging.
 
 #### Technical Signals
 
@@ -299,8 +303,8 @@ remaining limitations are addressed.
   (`perf-gate.yml`): DISPLAY ≥ 80 MiB/s, COMP-3 ≥ 8 MiB/s, plus >5%
   relative-regression vs committed baseline
 - ✅ **COBOL Completeness**: COMP-1/COMP-2 and SIGN SEPARATE are fully supported
-  (promoted to stable in v0.4.3); edited PIC clauses are fully implemented
-  with current E1-E3 feature coverage; nested ODO arrays remain unsupported;
+  (promoted to stable in v0.4.3); edited PIC clauses are implemented for the
+  documented E1-E3 token set (edited `S` is rejected); nested ODO arrays remain unsupported;
   RENAMES (66-level) are supported for R1-R3 and policy-limited for R4-R6
   (parser+resolver complete, policy exceptions documented); Level-88 condition
   values are fully supported

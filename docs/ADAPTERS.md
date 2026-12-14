@@ -266,11 +266,15 @@ just example-kafka      # Build Kafka example
 
 ## CI Integration
 
-All examples are built and tested in CI to ensure they compile correctly:
+Examples are compilation-checked in CI on Linux; runtime broker integration is
+not exercised, and the Kafka examples are not published crates or supported
+adapters.
 
-- **Ubuntu, macOS, Windows** - Examples are built on all supported platforms
+- **Linux** - `kafka_pipeline` is built; both satellites are checked by the
+  standalone MSRV workflow
 - **Stable Rust** - Uses the latest stable Rust toolchain
-- **Compilation Check** - Ensures examples compile without errors
+- **No broker runtime** - Producer/consumer paths against a live broker are
+  unverified; a native Windows build needs the `rdkafka` toolchain
 
 See [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) for details.
 

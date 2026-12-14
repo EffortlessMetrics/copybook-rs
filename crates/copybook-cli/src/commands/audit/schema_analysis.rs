@@ -116,8 +116,14 @@ pub(super) fn collect_sensitive_fields(schema: &Schema) -> Vec<String> {
 }
 
 pub(super) fn generate_synthetic_benchmark_data(schema: &Schema, records: usize) -> Vec<u8> {
-    let (_, _, record_size) = estimate_schema_bytes(schema);
-    let record_size = record_size.max(128);
+    // Fixed-format decode consumes whole LRECL records, so the synthetic
+    // payload must be an exact multiple of the schema record length.
+    let (_, _, estimated) = estimate_schema_bytes(schema);
+    let record_size = schema
+        .lrecl_fixed
+        .map(|n| n as u64)
+        .filter(|n| *n > 0)
+        .unwrap_or_else(|| estimated.max(1));
     let total_records = records.max(1);
     vec![0xF0; record_size as usize * total_records]
 }

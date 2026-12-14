@@ -2732,7 +2732,7 @@ fn encode_single_field(
                     &text,
                     &pattern,
                     *scale,
-                    field.blank_when_zero,
+                    field.blank_when_zero && options.bwz_encode,
                 )?;
 
                 // Convert to EBCDIC and write to buffer

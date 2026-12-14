@@ -271,15 +271,14 @@ fn test_pic_minus_sign_edited() {
 
 #[test]
 fn test_pic_b_insertion_edited() {
-    // B insertion (PIC 99B99) is parsed as ZonedDecimal by the parser;
-    // only Z/$/-/+/*/CR/DB patterns trigger EditedNumeric classification.
+    // B insertion (PIC 99B99) is an edited numeric picture: 5 display
+    // positions, not a silently truncated 2-digit zoned field.
     let cpy = "01 REC.\n   05 F PIC 99B99.";
     let schema = parse_copybook(cpy).unwrap();
     let f = find_field(&schema, "F");
-    // Parser treats 99B99 as zoned decimal or alphanumeric; not EditedNumeric
     assert!(
-        !matches!(f.kind, FieldKind::EditedNumeric { .. }),
-        "B-insertion is not classified as EditedNumeric by the parser: {:?}",
+        matches!(f.kind, FieldKind::EditedNumeric { width: 5, .. }),
+        "B-insertion must parse as a 5-position EditedNumeric: {:?}",
         f.kind
     );
 }

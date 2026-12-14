@@ -24,7 +24,7 @@ Add the canonical `copybook` facade crate to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-copybook = "0.8"
+copybook = "0.9"
 ```
 
 `copybook-core` and `copybook-codec` remain available for advanced users who need a smaller dependency surface.
@@ -238,6 +238,7 @@ pub struct EncodeOptions {
     pub json_number_mode: JsonNumberMode,
     pub zoned_encoding_override: Option<ZonedEncodingFormat>,
     pub float_format: FloatFormat,
+    pub text_terminator: TextTerminator,
 }
 ```
 
@@ -261,6 +262,8 @@ pub enum Codepage {
 pub enum RecordFormat {
     Fixed,    // Fixed-length records
     RDW,      // Variable-length with RDW header
+    Vb,       // Variable-blocked records (RDW in BDW blocks)
+    Text,     // Line-delimited text records
 }
 
 pub enum JsonNumberMode {
@@ -312,7 +315,7 @@ fn parse_format(value: &str) -> Result<RecordFormat, ParseCodecOptionError> {
 let error = parse_format("blocked").expect_err("unsupported value");
 assert_eq!(error.kind(), CodecOptionKind::RecordFormat);
 assert_eq!(error.input(), "blocked");
-assert_eq!(error.accepted_spellings(), &["fixed", "rdw"]);
+assert_eq!(error.accepted_spellings(), &["fixed", "rdw", "vb", "text"]);
 ```
 
 The canonical types are available from `copybook::codec`,
@@ -693,7 +696,7 @@ Enable the `metrics` cargo feature on `copybook-codec` when you want the decoder
 
 ```toml
 [dependencies]
-copybook-codec = { version = "0.3", features = ["metrics"] }
+copybook-codec = { version = "0.9", features = ["metrics"] }
 ```
 
 The CLI forwards the same feature:
@@ -904,7 +907,7 @@ pub enum ErrorCode {
     // Parse errors (CBKP*)
     CBKP001_SYNTAX,                    // Syntax errors in copybook
     CBKP021_ODO_NOT_TAIL,             // ODO array positioning issues
-    CBKP051_UNSUPPORTED_EDITED_PIC,   // Reserved for future unsupported patterns; all current edited PICs supported
+    CBKP051_UNSUPPORTED_EDITED_PIC,   // Legacy SIGN-in-PIC path; edited `S` is rejected with CBKP101
 
     // Schema validation errors (CBKS*)
     CBKS121_COUNTER_NOT_FOUND,        // ODO counter field missing

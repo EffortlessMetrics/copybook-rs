@@ -88,6 +88,12 @@ impl PicClause {
 
         // Check for edited PIC patterns first (Phase E2: parse with scale computation)
         if is_edited_pic(pic_str) {
+            if pic_str.starts_with('S') || pic_str.starts_with('s') {
+                return Err(Error::new(
+                    ErrorCode::CBKP001_SYNTAX,
+                    format!("S prefix is not supported in edited PIC; use +/- or CR/DB: {pic_str}"),
+                ));
+            }
             let width = compute_edited_pic_width(pic_str)?;
             let signed = has_sign_editing(pic_str);
             let scale = compute_edited_pic_scale(pic_str)?;
@@ -278,6 +284,23 @@ fn is_edited_pic(pic_str: &str) -> bool {
     // from count specifiers like 9(10) which contain '0' inside parentheses
     let edited_chars = ['Z', 'z', '/', ',', '$', '+', '-', '*'];
 
+    // B (blank insertion) is edited only in a numeric picture. Alphanumeric
+    // pictures such as XBXX stay invalid rather than becoming edited.
+    let has_blank = pic_str.chars().any(|ch| ch == 'B' || ch == 'b');
+    if has_blank {
+        let has_numeric_or_edited = pic_str.chars().any(|ch| {
+            matches!(
+                ch.to_ascii_uppercase(),
+                '9' | 'Z' | '*' | '0' | '$' | ',' | '.' | '+' | '-' | '/'
+            )
+        });
+        let has_alphanumeric = pic_str.chars().any(|ch| ch == 'X' || ch == 'x');
+        if has_numeric_or_edited && !has_alphanumeric {
+            return true;
+        }
+        return false;
+    }
+
     // Track parentheses depth to distinguish count digits from edited characters
     let mut paren_depth: u32 = 0;
     for ch in pic_str.chars() {
@@ -375,6 +398,18 @@ fn compute_edited_pic_width(pic_str: &str) -> Result<u16> {
             // Digit positions (including zero insertion)
             '9' | 'Z' | '*' | '0' => {
                 // Check for repetition count
+                if chars.peek() == Some(&'(') {
+                    chars.next(); // consume '('
+                    let count = parse_repetition_count(&mut chars, pic_str)?;
+                    width = checked_add_u16(width, count, pic_str, "edited PIC width")?;
+                    repetition_eligible = false;
+                } else {
+                    width = checked_add_u16(width, 1, pic_str, "edited PIC width")?;
+                    repetition_eligible = true;
+                }
+            }
+            // Space insertion (B) occupies one display position
+            'B' => {
                 if chars.peek() == Some(&'(') {
                     chars.next(); // consume '('
                     let count = parse_repetition_count(&mut chars, pic_str)?;
@@ -517,6 +552,15 @@ fn compute_edited_pic_scale(pic_str: &str) -> Result<i16> {
                 }
                 repetition_eligible = !repeated;
             }
+            'B' => {
+                // Blank insertion occupies a display position but contributes
+                // no decimal scale. Consume an optional B(n) count.
+                if chars.peek() == Some(&'(') {
+                    chars.next();
+                    parse_repetition_count(&mut chars, pic_str)?;
+                }
+                repetition_eligible = false;
+            }
             '(' | ')' => {
                 let reason = if ch == '(' && !repetition_eligible {
                     "repetition count must follow `9`, `Z`, `*`, or `0`"
@@ -575,6 +619,36 @@ mod tests {
         assert_eq!(pic.kind, PicKind::Edited);
         assert_eq!(pic.digits, 9); // ZZ,ZZZ.99 = 2 + 1 + 3 + 1 + 2 = 9 display positions
         assert!(!pic.signed); // No sign editing
+    }
+
+    #[test]
+    fn test_blank_insertion_numeric_pic() {
+        let pic = PicClause::parse("99B99").expect("blank insertion is a numeric edit");
+        assert_eq!(pic.kind, PicKind::Edited);
+        assert_eq!(pic.digits, 5);
+        assert_eq!(pic.scale, 0);
+    }
+
+    #[test]
+    fn test_blank_insertion_repetition_and_currency() {
+        let pic = PicClause::parse("$999B(3)99").expect("B(n) and $ are supported edits");
+        assert_eq!(pic.kind, PicKind::Edited);
+        assert_eq!(pic.digits, 9); // $ + 999 + B(3) + 99
+        assert_eq!(pic.scale, 0);
+    }
+
+    #[test]
+    fn test_blank_insertion_rejected_in_alphanumeric_pic() {
+        assert!(
+            PicClause::parse("XBXX").is_err(),
+            "B is a numeric edit, not an alphanumeric insertion"
+        );
+    }
+
+    #[test]
+    fn test_s_prefix_rejected_in_edited_pic() {
+        let error = PicClause::parse("S9B9").expect_err("S is not a valid edited-PIC prefix");
+        assert_eq!(error.code, ErrorCode::CBKP001_SYNTAX);
     }
 
     #[test]

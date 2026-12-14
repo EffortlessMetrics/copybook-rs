@@ -354,7 +354,8 @@ fn verify_nonexistent_file_exits_nonzero() {
         .arg(cpy_path(&dir))
         .arg(dir.path().join("nonexistent.bin"))
         .assert()
-        .failure();
+        .failure()
+        .code(4);
 }
 
 #[test]

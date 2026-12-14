@@ -662,7 +662,7 @@ async fn run_audit_report(
     let mut overall_code = ExitCode::Ok;
     if !matches!(format, OutputFormat::Json) {
         write_stderr_line("Report format for audit report is currently limited to json")?;
-        return Ok(ExitCode::Data);
+        return Ok(ExitCode::Encode);
     }
 
     write_stdout_line("Generating comprehensive audit report...")?;
@@ -2036,11 +2036,8 @@ fn run_audit_health_check_impl(
     write_stdout_line("Running audit health check (implemented)...")?;
 
     if audit_trail.is_none() && audit_log.is_none() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "one of --audit-trail or --audit-log is required",
-        )
-        .into());
+        write_stderr_line("one of --audit-trail or --audit-log is required")?;
+        return Ok(ExitCode::Encode);
     }
 
     let mut parse_issues = Vec::new();

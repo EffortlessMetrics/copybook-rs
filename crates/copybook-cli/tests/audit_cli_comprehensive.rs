@@ -388,6 +388,49 @@ fn test_audit_command_error_handling() -> TestResult<()> {
     Ok(())
 }
 
+/// Pin the `audit report` non-JSON format exit contract: a usage/validation
+/// refusal, not a data error, so the process exits 3 (`Encode`), never 2.
+#[test]
+fn test_audit_report_non_json_format_exits_encode() -> TestResult<()> {
+    let temp_dir = tempdir()?;
+    let copybook_file = temp_dir.path().join("report_fmt.cpy");
+    fs::write(
+        &copybook_file,
+        "01 TEST-RECORD.\n   05 TEST-FIELD PIC X(10).",
+    )?;
+    let output_file = temp_dir.path().join("report.html");
+
+    let mut cmd = cargo_bin_cmd!("copybook");
+    cmd.arg("audit")
+        .arg("report")
+        .arg("--format")
+        .arg("html")
+        .arg("--output")
+        .arg(&output_file)
+        .arg(&copybook_file);
+
+    cmd.assert()
+        .code(3)
+        .stderr(predicate::str::contains("limited to json"));
+
+    Ok(())
+}
+
+/// Pin the `audit health` missing-input exit contract: requesting a health
+/// check with neither `--audit-trail` nor `--audit-log` is a usage error
+/// (exit 3, `Encode`), not an internal failure (exit 5).
+#[test]
+fn test_audit_health_missing_trail_and_log_exits_encode() -> TestResult<()> {
+    let mut cmd = cargo_bin_cmd!("copybook");
+    cmd.arg("audit").arg("health");
+
+    cmd.assert().code(3).stderr(predicate::str::contains(
+        "one of --audit-trail or --audit-log is required",
+    ));
+
+    Ok(())
+}
+
 /// Tests feature spec: enterprise-audit-system-spec.md#enterprise-integration
 /// Test audit command with SIEM integration options (AC8)
 #[test]

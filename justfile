@@ -28,6 +28,14 @@ test:
 test-all:
     cargo nextest run --workspace --exclude copybook-bdd --exclude copybook-bench --run-ignored all
 
+# Produce the canonical full-workspace qualification receipt for docs verify-tests
+qualify:
+    bash scripts/ci/qualification-receipt.sh
+
+# Run cross-package E2E against the release CLI binary
+e2e-release:
+    bash scripts/ci/e2e-release.sh
+
 # Run tests with legacy cargo test (fallback)
 test-legacy:
     cargo test --workspace
@@ -361,7 +369,7 @@ preflight:
         printf '  - %s\n' "${failures[@]}"
         exit 1
     fi
-    echo "preflight is static-only (fmt, inventory, contracts): it establishes no test-execution evidence; run 'cargo nextest run --workspace --exclude copybook-bench --exclude copybook-bdd --profile ci' plus 'cargo run -p xtask -- docs sync-tests' for that."
+    echo "preflight is static-only (fmt, inventory, contracts): it establishes no test-execution evidence; run 'just qualify' plus 'cargo run -p xtask -- docs sync-tests' for that."
 
 # Scheduled tests - runs scheduled lane tests locally (optional, for validation)
 # Expected runtime: 30-60 minutes (varies by which tests you run)

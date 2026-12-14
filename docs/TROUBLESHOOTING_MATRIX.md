@@ -116,9 +116,9 @@ copybook inspect problematic.cpy --show-offsets
 
 ### CBKP051_UNSUPPORTED_EDITED_PIC
 
-**v0.4.2+ Note:** All edited PIC patterns are now fully supported (E1/E2/E3 phases), including Space (`B`) insertion. This error code is reserved for future unsupported editing tokens if any are discovered.
+**Current Note:** The documented E1/E2/E3 edited-PIC token set is supported, including Space (`B`) insertion. `S` sign-edit within an edited picture is not implemented and is rejected with `CBKP101`; use `+`/`-` or `CR`/`DB`. `CBKP051` is now only the legacy `SIGN`-in-PIC path for direct `PicClause::parse`; full copybook parsing reports `CBKP001` for the same input.
 
-**Supported Edited PIC Patterns (All Now Supported):**
+**Supported Edited PIC Patterns (documented E1/E2/E3 set):**
 - `PIC ZZ9.99` - Zero suppression with decimal ✅
 - `PIC $$$,$$9.99` - Currency with comma ✅
 - `PIC +999.99` / `PIC -999.99` - Sign editing ✅

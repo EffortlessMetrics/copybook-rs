@@ -293,15 +293,14 @@ fn apply_named_flags(
 }
 
 /// List all available feature flags and their status
-#[allow(clippy::unwrap_used)]
-pub(crate) fn list_all_features(flags: &FeatureFlags) {
+pub(crate) fn list_all_features(flags: &FeatureFlags) -> anyhow::Result<()> {
     use std::io::Write;
 
     let stdout = std::io::stdout();
     let mut stdout = stdout.lock();
 
-    writeln!(stdout, "Available Feature Flags:").unwrap();
-    writeln!(stdout).unwrap();
+    writeln!(stdout, "Available Feature Flags:")?;
+    writeln!(stdout)?;
 
     for category in [
         FeatureCategory::Experimental,
@@ -309,7 +308,7 @@ pub(crate) fn list_all_features(flags: &FeatureFlags) {
         FeatureCategory::Performance,
         FeatureCategory::Debug,
     ] {
-        writeln!(stdout, "{}:", category.to_string().to_uppercase()).unwrap();
+        writeln!(stdout, "{}:", category.to_string().to_uppercase())?;
         for feature in FeatureFlags::features_in_category(category) {
             let status = if flags.is_enabled(feature) {
                 "enabled"
@@ -322,17 +321,16 @@ pub(crate) fn list_all_features(flags: &FeatureFlags) {
                 feature.to_string(),
                 status,
                 feature.description()
-            )
-            .unwrap();
+            )?;
         }
-        writeln!(stdout).unwrap();
+        writeln!(stdout)?;
     }
 
     writeln!(
         stdout,
         "Environment variables: COPYBOOK_FF_<FEATURE_NAME>=1 to enable"
-    )
-    .unwrap();
+    )?;
+    Ok(())
 }
 
 /// Environment variable selecting the ODO `min_count` dialect.

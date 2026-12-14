@@ -50,7 +50,7 @@ jobs:
       - name: Install nextest (pinned)
         uses: taiki-e/install-action@v2
         with:
-          tool: nextest@0.9.11
+          tool: nextest@0.9.152
           checksum: true
 
       - name: Build CLI for codec integration tests

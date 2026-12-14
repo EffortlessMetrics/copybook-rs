@@ -4,11 +4,24 @@
 //! Exposes testable modules
 
 use anyhow::Result;
-use std::{collections::BTreeSet, fs, path::Path, path::PathBuf, time::SystemTime};
+use sha2::{Digest as _, Sha256};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 
 pub mod architecture;
 pub mod perf;
 pub mod publish;
+
+/// Archived full-scope receipt written by `scripts/ci/qualification-receipt.sh`.
+///
+/// Diagnostic `--profile ci` runs write `target/nextest/ci/junit.xml` and can
+/// overwrite each other. Qualification reads this archived copy first so a
+/// later partial run cannot silently replace the evidence.
+pub const QUALIFICATION_RECEIPT: &str = "target/qualification/junit.xml";
 
 #[derive(Default, Debug, Clone)]
 pub struct Counts {
@@ -17,8 +30,9 @@ pub struct Counts {
     pub skipped: u64,
 }
 
-fn junit_xml_paths() -> [PathBuf; 2] {
+fn junit_xml_paths() -> [PathBuf; 3] {
     [
+        Path::new(QUALIFICATION_RECEIPT).to_path_buf(),
         Path::new("target/nextest/junit.xml").to_path_buf(),
         Path::new("target/nextest/ci/junit.xml").to_path_buf(),
     ]
@@ -26,14 +40,19 @@ fn junit_xml_paths() -> [PathBuf; 2] {
 
 /// Return the active nextest junit report location used by docs verification.
 ///
+/// The archived qualification receipt takes precedence. The legacy live paths
+/// remain readable so existing checkouts fail through scope validation rather
+/// than a missing-file error.
+///
 /// # Errors
 ///
-/// Returns an error if no expected junit report path exists at either location.
+/// Returns an error if no expected junit report path exists.
 #[inline]
 pub fn junit_xml_path() -> Result<PathBuf> {
     let candidates = junit_xml_paths();
     let primary = candidates[0].display().to_string();
     let secondary = candidates[1].display().to_string();
+    let tertiary = candidates[2].display().to_string();
 
     candidates
         .iter()
@@ -41,12 +60,17 @@ pub fn junit_xml_path() -> Result<PathBuf> {
         .cloned()
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "No junit.xml found (run nextest with junit output in one of {primary} or {secondary})"
+                "No junit.xml found (run `bash scripts/ci/qualification-receipt.sh`; \
+                 expected {primary}, {secondary}, or {tertiary})"
             )
         })
 }
 
 /// Parse nextest `JUnit` XML and return test counts.
+///
+/// Counts are derived from `<testcase>` elements so skipped tests reported by
+/// `junit.report-skipped` are visible. Suite attributes are a fallback for
+/// synthetic receipts without testcase children.
 ///
 /// # Errors
 ///
@@ -54,11 +78,39 @@ pub fn junit_xml_path() -> Result<PathBuf> {
 #[inline]
 pub fn counts() -> Result<Counts> {
     let junit_path = junit_xml_path()?;
-
     let xml_content = fs::read_to_string(junit_path)?;
-    let doc = roxmltree::Document::parse(&xml_content)?;
+    junit_counts(&xml_content)
+}
+
+/// Parse `JUnit` XML counts from a string.
+///
+/// # Errors
+///
+/// Returns an error if the XML is malformed.
+#[inline]
+pub fn junit_counts(junit_xml: &str) -> Result<Counts> {
+    let doc = roxmltree::Document::parse(junit_xml)?;
 
     let mut c = Counts::default();
+    let mut saw_testcase = false;
+    for node in doc.descendants().filter(|n| n.has_tag_name("testcase")) {
+        saw_testcase = true;
+        if node.children().any(|child| child.has_tag_name("skipped")) {
+            c.skipped += 1;
+        } else if node
+            .children()
+            .any(|child| child.has_tag_name("failure") || child.has_tag_name("error"))
+        {
+            c.failed += 1;
+        } else {
+            c.passed += 1;
+        }
+    }
+
+    if saw_testcase {
+        return Ok(c);
+    }
+
     for node in doc.descendants().filter(|n| n.has_tag_name("testsuite")) {
         let tests = attr(node, "tests");
         let failures = attr(node, "failures") + attr(node, "errors");
@@ -78,38 +130,83 @@ fn attr(node: roxmltree::Node<'_, '_>, key: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// Source roots whose `.rs` files can change the test inventory a receipt
-/// claims to prove (#992).
+/// Source roots whose `.rs`/manifest/lock files can change the test inventory
+/// a receipt claims to prove (#992).
 const TEST_SOURCE_ROOTS: [&str; 4] = ["crates", "tests", "tools", "examples"];
 
-/// Newest modification time of any `.rs` file under the test source roots.
+/// Material fixture roots whose bytes feed the qualification suite. A receipt
+/// must not certify a tree after a copybook, binary record, or schema changed.
+const TEST_FIXTURE_ROOTS: [&str; 3] = ["fixtures", "test-data", "schemas"];
+
+/// Root build/test inputs outside the crate roots. Lockfiles under the source
+/// roots (satellite examples) are collected with them.
+const TEST_BUILD_INPUTS: [&str; 6] = [
+    "Cargo.toml",
+    "Cargo.lock",
+    ".config/nextest.toml",
+    "rust-toolchain.toml",
+    "proptest.toml",
+    "deny.toml",
+];
+
+/// Workspace root resolved from this crate's manifest, not the process CWD.
+fn repository_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+}
+
+/// True for files under a source root that can affect a test build or run.
+fn is_test_source_file(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "rs")
+        || path
+            .file_name()
+            .is_some_and(|name| name == "Cargo.toml" || name == "Cargo.lock")
+}
+
+/// Newest modification time of any test input: source files, material
+/// fixtures, workspace/satellite manifests, and test/build configuration.
 ///
 /// # Errors
 ///
 /// Returns an error when a root cannot be walked or a file time is unreadable.
 #[inline]
 pub fn newest_test_source_mtime() -> Result<SystemTime> {
-    fn visit(dir: &Path, newest: &mut SystemTime) -> Result<()> {
+    fn visit(dir: &Path, newest: &mut SystemTime, source_only: bool) -> Result<()> {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let path = entry.path();
             let file_type = entry.file_type()?;
             if file_type.is_dir() {
                 if path.file_name().is_some_and(|name| name != "target") {
-                    visit(&path, newest)?;
+                    visit(&path, newest, source_only)?;
                 }
-            } else if file_type.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+            } else if file_type.is_file() && (!source_only || is_test_source_file(&path)) {
                 *newest = (*newest).max(fs::metadata(&path)?.modified()?);
             }
         }
         Ok(())
     }
 
+    let root = repository_root();
     let mut newest = SystemTime::UNIX_EPOCH;
-    for root in TEST_SOURCE_ROOTS {
-        let dir = Path::new(root);
+    for name in TEST_SOURCE_ROOTS {
+        let dir = root.join(name);
         if dir.is_dir() {
-            visit(dir, &mut newest)?;
+            visit(&dir, &mut newest, true)?;
+        }
+    }
+    for name in TEST_FIXTURE_ROOTS {
+        let dir = root.join(name);
+        if dir.is_dir() {
+            visit(&dir, &mut newest, false)?;
+        }
+    }
+    for name in TEST_BUILD_INPUTS {
+        let path = root.join(name);
+        if path.is_file() {
+            newest = newest.max(fs::metadata(path)?.modified()?);
         }
     }
     Ok(newest)
@@ -166,6 +263,9 @@ pub fn stale_gate_report(
 }
 
 /// Test inventory a junit receipt claims to prove, as `binary::test` ids.
+///
+/// Skipped `<testcase>` entries are excluded: `junit.report-skipped` emits
+/// ignored tests, which are not part of the runnable inventory.
 #[must_use]
 #[inline]
 pub fn receipt_test_ids(junit_xml: &str) -> BTreeSet<String> {
@@ -174,6 +274,9 @@ pub fn receipt_test_ids(junit_xml: &str) -> BTreeSet<String> {
         return ids;
     };
     for node in doc.descendants().filter(|n| n.has_tag_name("testcase")) {
+        if node.children().any(|child| child.has_tag_name("skipped")) {
+            continue;
+        }
         if let (Some(class), Some(name)) = (node.attribute("classname"), node.attribute("name")) {
             ids.insert(format!("{class}::{name}"));
         }
@@ -181,42 +284,218 @@ pub fn receipt_test_ids(junit_xml: &str) -> BTreeSet<String> {
     ids
 }
 
-/// Currently runnable test inventory from `cargo nextest list
-/// --message-format json`, as `binary::test` ids. Ignored tests are
-/// excluded: they appear in the list but never in a junit receipt.
+/// Runnable and ignored test ids from `cargo nextest list --message-format json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestInventory {
+    pub runnable: BTreeSet<String>,
+    pub ignored: BTreeSet<String>,
+}
+
+impl TestInventory {
+    /// Number of tests nextest reports as skipped (ignored) for this scope.
+    #[must_use]
+    #[inline]
+    pub fn ignored_count(&self) -> u64 {
+        u64::try_from(self.ignored.len()).unwrap_or(u64::MAX)
+    }
+}
+
+/// Parse the currently runnable and ignored test inventory from
+/// `cargo nextest list --message-format json`.
 ///
 /// # Errors
 ///
 /// Returns an error when the list output is not valid JSON.
 #[inline]
-pub fn listed_test_ids(nextest_list_json: &str) -> Result<BTreeSet<String>> {
+pub fn listed_test_inventory(nextest_list_json: &str) -> Result<TestInventory> {
     let parsed: serde_json::Value = serde_json::from_str(nextest_list_json)?;
-    let mut ids = BTreeSet::new();
+    let mut inventory = TestInventory {
+        runnable: BTreeSet::new(),
+        ignored: BTreeSet::new(),
+    };
     let Some(suites) = parsed.get("rust-suites").and_then(|s| s.as_object()) else {
-        return Ok(ids);
+        return Ok(inventory);
     };
     for (suite, info) in suites {
         let Some(cases) = info.get("testcases").and_then(|c| c.as_object()) else {
             continue;
         };
         for (name, meta) in cases {
+            let id = format!("{suite}::{name}");
             let ignored = meta
                 .get("ignored")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
-            if !ignored {
-                ids.insert(format!("{suite}::{name}"));
+            if ignored {
+                inventory.ignored.insert(id);
+            } else {
+                inventory.runnable.insert(id);
             }
         }
     }
-    Ok(ids)
+    Ok(inventory)
+}
+
+/// Currently runnable test inventory from `cargo nextest list
+/// --message-format json`, as `binary::test` ids. Ignored tests are excluded.
+///
+/// # Errors
+///
+/// Returns an error when the list output is not valid JSON.
+#[inline]
+pub fn listed_test_ids(nextest_list_json: &str) -> Result<BTreeSet<String>> {
+    Ok(listed_test_inventory(nextest_list_json)?.runnable)
+}
+
+/// Validate that a receipt covers exactly the current qualification scope.
+///
+/// Returns `None` when the receipt's runnable test set equals the current
+/// workspace inventory. A partial `-p <crate>` receipt, a receipt from a
+/// different workspace scope, or a receipt predating added/removed tests all
+/// produce an actionable error instead of certifying the wrong tests.
+#[must_use]
+#[inline]
+pub fn qualification_scope_error(
+    receipt_ids: &BTreeSet<String>,
+    current: &TestInventory,
+) -> Option<String> {
+    if receipt_ids == &current.runnable {
+        return None;
+    }
+
+    let missing = current.runnable.difference(receipt_ids).count();
+    let unexpected = receipt_ids.difference(&current.runnable).count();
+    let missing_examples = current
+        .runnable
+        .difference(receipt_ids)
+        .take(3)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let unexpected_examples = receipt_ids
+        .difference(&current.runnable)
+        .take(3)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    Some(format!(
+        "junit receipt does not cover the current qualification scope: \
+         {missing} missing and {unexpected} unexpected test(s)\n\
+         missing examples: {missing_examples}\n\
+         unexpected examples: {unexpected_examples}\n\
+         regenerate the full-scope receipt with `bash scripts/ci/qualification-receipt.sh`"
+    ))
+}
+
+/// Every file whose bytes define the tested candidate.
+///
+/// `source_only` roots contribute build inputs; fixture roots contribute all
+/// bytes, including binary records and JSON schemas.
+fn candidate_files() -> Result<Vec<PathBuf>> {
+    fn collect(dir: &Path, paths: &mut Vec<PathBuf>, source_only: bool) -> Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                if path.file_name().is_some_and(|name| name != "target") {
+                    collect(&path, paths, source_only)?;
+                }
+            } else if file_type.is_file() && (!source_only || is_test_source_file(&path)) {
+                paths.push(path);
+            }
+        }
+        Ok(())
+    }
+
+    let root = repository_root();
+    let mut paths = Vec::new();
+    for name in TEST_SOURCE_ROOTS {
+        let dir = root.join(name);
+        if dir.is_dir() {
+            collect(&dir, &mut paths, true)?;
+        }
+    }
+    for name in TEST_FIXTURE_ROOTS {
+        let dir = root.join(name);
+        if dir.is_dir() {
+            collect(&dir, &mut paths, false)?;
+        }
+    }
+    for name in TEST_BUILD_INPUTS {
+        let path = root.join(name);
+        if path.is_file() {
+            paths.push(path);
+        }
+    }
+    Ok(paths)
+}
+
+/// Stable identity for the tested tree.
+///
+/// Hashes test source (`.rs`, `Cargo.toml`, and `Cargo.lock` under the source
+/// roots), every material fixture under `fixtures/`, `test-data/`, and
+/// `schemas/`, plus workspace manifests, toolchain/nextest/proptest/deny
+/// configuration. Documentation and the test-status block itself are excluded,
+/// so writing the block does not change the identity it records.
+///
+/// # Errors
+///
+/// Returns an error if a candidate input cannot be read.
+#[inline]
+pub fn candidate_identity() -> Result<String> {
+    let root = repository_root();
+    let paths = candidate_files()?;
+
+    // Normalize separators before sorting so Windows and Unix hash the same
+    // file order and relative names, not just the same bytes.
+    let mut entries: Vec<(String, PathBuf)> = paths
+        .into_iter()
+        .map(|path| {
+            let relative = path.strip_prefix(&root).unwrap_or(&path);
+            (relative.to_string_lossy().replace('\\', "/"), path)
+        })
+        .collect();
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    entries.dedup_by(|left, right| left.0 == right.0);
+
+    let mut hasher = Sha256::new();
+    for (relative, path) in entries {
+        let bytes = normalize_crlf(fs::read(&path)?);
+        hasher.update(relative.as_bytes());
+        hasher.update([0]);
+        hasher.update(u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
+        hasher.update(&bytes);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Normalize CRLF to LF so the candidate identity is checkout-independent.
+fn normalize_crlf(bytes: Vec<u8>) -> Vec<u8> {
+    if !bytes.contains(&b'\r') {
+        return bytes;
+    }
+    let mut normalized = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\r' && bytes.get(index + 1) == Some(&b'\n') {
+            normalized.push(b'\n');
+            index += 2;
+        } else {
+            normalized.push(bytes[index]);
+            index += 1;
+        }
+    }
+    normalized
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        listed_test_ids, newest_test_source_mtime, receipt_test_ids, stale_gate_report,
-        stale_receipt_warning,
+        candidate_files, candidate_identity, junit_counts, listed_test_ids, listed_test_inventory,
+        newest_test_source_mtime, normalize_crlf, qualification_scope_error, receipt_test_ids,
+        repository_root, stale_gate_report, stale_receipt_warning,
     };
     use std::time::{Duration, SystemTime};
 
@@ -295,6 +574,109 @@ mod tests {
         let receipt = receipt_test_ids(xml);
         let listed = listed_test_ids(json).expect("list parse must succeed");
         assert_ne!(receipt, listed, "added test must change the inventory");
+    }
+
+    #[test]
+    fn junit_counts_reports_skipped_testcases() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites><testsuite name="a" tests="2" failures="0" errors="0">
+<testcase classname="pkg::suite_a" name="one"/>
+<testcase classname="pkg::suite_a" name="ignored"><skipped/></testcase>
+</testsuite></testsuites>"#;
+        let counts = junit_counts(xml).expect("synthetic junit must parse");
+        assert_eq!(counts.passed, 1);
+        assert_eq!(counts.skipped, 1);
+        assert_eq!(counts.failed, 0);
+    }
+
+    #[test]
+    fn junit_counts_falls_back_to_suite_attributes() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites><testsuite name="a" tests="3" failures="1" errors="0" skipped="1"/></testsuites>"#;
+        let counts = junit_counts(xml).expect("suite-only junit must parse");
+        assert_eq!(counts.passed, 1);
+        assert_eq!(counts.failed, 1);
+        assert_eq!(counts.skipped, 1);
+    }
+
+    #[test]
+    fn qualification_scope_accepts_full_receipt_with_reported_skips() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites><testsuite name="a" tests="2">
+<testcase classname="pkg::suite_a" name="one"/>
+<testcase classname="pkg::suite_a" name="ignored"><skipped/></testcase>
+</testsuite></testsuites>"#;
+        let json = r#"{"rust-suites": {"pkg::suite_a": {"testcases": {"one": {"ignored": false}, "ignored": {"ignored": true}}}}}"#;
+        let inventory = listed_test_inventory(json).expect("list parse must succeed");
+        assert_eq!(inventory.ignored_count(), 1);
+        assert!(
+            qualification_scope_error(&receipt_test_ids(xml), &inventory).is_none(),
+            "full receipt with a reported ignored test must match the runnable scope"
+        );
+    }
+
+    #[test]
+    fn qualification_scope_rejects_partial_receipt() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites><testsuite name="pkg::suite_a" tests="1">
+<testcase classname="pkg::suite_a" name="one"/>
+</testsuite></testsuites>"#;
+        let json = r#"{"rust-suites": {"pkg::suite_a": {"testcases": {"one": {"ignored": false}, "two": {"ignored": false}}}}}"#;
+        let inventory = listed_test_inventory(json).expect("list parse must succeed");
+        let error = qualification_scope_error(&receipt_test_ids(xml), &inventory)
+            .expect("partial receipt must be rejected");
+        assert!(error.contains("1 missing"), "{error}");
+        assert!(error.contains("pkg::suite_a::two"), "{error}");
+        assert!(error.contains("qualification-receipt.sh"), "{error}");
+    }
+
+    #[test]
+    fn candidate_identity_is_a_full_sha256() {
+        let id = candidate_identity().expect("git candidate identity must resolve");
+        assert!(id.len() == 64, "expected a full sha256 id, got {id}");
+        assert!(id.chars().all(|c| c.is_ascii_hexdigit()), "{id}");
+    }
+
+    #[test]
+    fn candidate_files_cover_fixtures_and_build_inputs() {
+        let root = repository_root();
+        let paths: Vec<String> = candidate_files()
+            .expect("candidate input walk must succeed")
+            .iter()
+            .map(|path| {
+                path.strip_prefix(&root)
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        for expected in [
+            "fixtures/copybooks/simple.cpy",
+            "fixtures/data/simple.bin",
+            "test-data/fixed_test_data.bin",
+            "schemas/resolved-manifest.json",
+            "examples/kafka_pipeline/Cargo.lock",
+            "Cargo.lock",
+            ".config/nextest.toml",
+            "proptest.toml",
+            "deny.toml",
+        ] {
+            assert!(
+                paths.iter().any(|path| path == expected),
+                "candidate identity must cover {expected}"
+            );
+        }
+        assert!(
+            !paths.iter().any(|path| path == "docs/REPORT.md"),
+            "documentation is not a test input"
+        );
+    }
+
+    #[test]
+    fn candidate_hash_normalizes_crlf() {
+        assert_eq!(normalize_crlf(b"a\r\nb".to_vec()), b"a\nb");
+        assert_eq!(normalize_crlf(b"a\rb".to_vec()), b"a\rb");
+        assert_eq!(normalize_crlf(b"plain\n".to_vec()), b"plain\n");
     }
 
     #[test]

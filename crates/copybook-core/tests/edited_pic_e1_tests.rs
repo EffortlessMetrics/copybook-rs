@@ -211,3 +211,68 @@ fn test_e1_schema_fingerprint_includes_edited() {
     let schema2 = parse_copybook(copybook).unwrap();
     assert_eq!(schema.fingerprint, schema2.fingerprint);
 }
+
+/// Blank insertion must survive lexer/parser collection, not truncate the PIC.
+#[test]
+fn test_blank_insertion_is_not_truncated_by_the_parser() {
+    let copybook = "01 REC.\n   05 A PIC 99B99.\n   05 B PIC $999B999.\n   05 C PIC Z9B(3)99.\n   05 D PIC 9B9B9.\n   05 E PIC 99B99B99.\n   05 F PIC 99B99CR.\n   05 G PIC 99B99-.\n   05 H PIC $999B999CR.\n   05 I PIC 99BB99.";
+    let schema = parse_copybook(copybook).unwrap();
+
+    let expected = [
+        ("A", "99B99", 5),
+        ("B", "$999B999", 8),
+        ("C", "Z9B(3)99", 7),
+        ("D", "9B9B9", 5),
+        ("E", "99B99B99", 8),
+        ("F", "99B99CR", 7),
+        ("G", "99B99-", 6),
+        ("H", "$999B999CR", 10),
+        ("I", "99BB99", 6),
+    ];
+    for (name, pic_string, width) in expected {
+        let field = schema.fields[0]
+            .children
+            .iter()
+            .find(|field| field.name == name)
+            .expect("field must parse");
+        match &field.kind {
+            FieldKind::EditedNumeric {
+                pic_string: actual,
+                width: actual_width,
+                ..
+            } => {
+                assert_eq!(actual, pic_string, "PIC text for {name}");
+                assert_eq!(*actual_width, width, "display width for {name}");
+            }
+            other => panic!("expected EditedNumeric for {name}, got {other:?}"),
+        }
+    }
+    assert_eq!(schema.lrecl_fixed, Some(62));
+}
+
+/// B remains invalid in an alphanumeric picture instead of becoming an edit.
+#[test]
+fn test_blank_insertion_rejects_alphanumeric_picture() {
+    let copybook = "01 REC.\n   05 BAD PIC XBXX.";
+    let error = parse_copybook(copybook).expect_err("XBXX must be rejected");
+    assert_eq!(error.code, ErrorCode::CBKP101_INVALID_PIC);
+}
+
+#[test]
+fn test_unconsumed_token_after_pic_is_rejected() {
+    let error = parse_copybook("01 REC.\n   05 BAD PIC 99 QQQQ.")
+        .expect_err("leftover identifier after a numeric PIC must fail closed");
+    assert_eq!(error.code, ErrorCode::CBKP101_INVALID_PIC);
+}
+
+#[test]
+fn test_pic_followed_by_usage_clause_still_parses() {
+    parse_copybook("01 REC.\n   05 AMOUNT PIC 9(3) USAGE COMP-3.")
+        .expect("USAGE is a clause keyword, not an unconsumed PIC token");
+}
+
+#[test]
+fn test_justified_clause_after_pic_still_parses() {
+    parse_copybook("01 REC.\n   05 NAME PIC X(20) JUSTIFIED RIGHT.")
+        .expect("JUSTIFIED is a display-only clause and must not be treated as a stray PIC token");
+}

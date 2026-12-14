@@ -1,8 +1,8 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 # Roadmap
 
-**Status**: Engineering Preview (v0.8.1)
-**Release target**: v0.9.0 next, then v0.10.0; there is no calendar-only release promise. v1.0.0 numbering is deferred — the Phase 7 freeze/RC discipline below applies to the stabilization cut when it is scheduled, not to an imminent v1.
+**Status**: Engineering Preview (v0.9.0) - release candidate qualified locally, awaiting tag and hosted CI proof; v0.8.1 shipped
+**Release target**: v0.9.0 is the prepared next release - the candidate has passed local qualification, but it is not yet shipped, tagged, or published, and hosted CI proof on the exact release commit is required before tag. Then v0.10.0; there is no calendar-only release promise. v1.0.0 numbering is deferred - the Phase 7 freeze/RC discipline below applies to the stabilization cut when it is scheduled, not to an imminent v1.
 **Program tracker**: [#535 — v1 Product Readiness](https://github.com/EffortlessMetrics/copybook-rs/issues/535)
 
 This document is the canonical roadmap. Current feature truth lives in
@@ -360,20 +360,21 @@ freeze clock before the ledger reconciliation (item 5) is complete.
   audit/governance/Arrow/Kafka, codepage/numeric evidence close-out (#571,
   #573), and the #946 commercial-relicensing audit receipt. Strictly
   non-breaking.
-- **v0.8.1** (shipped 2026-09-17): correctness patch — six wrong EBCDIC slots
+- **v0.8.1** (shipped 2026-09-16): correctness patch — six wrong EBCDIC slots
   corrected against independent references (CP1140 Euro `0xFF`→`0x9F`, CP273
   `~/ß`, CP1047 `^`/`¬`), with pinned oracle fixtures, a release-smoke
   installed-binary witness, and byte-output migration notes. No API change.
-- **v0.9.0** (next): operator diagnostics and evidence completion —
+- **v0.9.0** (release candidate qualified locally, awaiting tag and hosted CI proof - not shipped, tagged, or published): operator diagnostics and evidence completion -
   release/devex hardening is done (#988 slices A+B, #990, #991, #993, #994,
   #996, #1000; #982 merged), the fixed/RDW pipeline coordinator is closed
   (#572), and preflight freshness/aggregation is done (#992, closed).
-  Remaining: the `support --advise` defect cluster (#977–#981, #983), the
-  deferred #552 surfaces (`explain`, `compat`, `doctor`), governance beta
-  criteria (#985), and the #946 commercial-relicensing audit receipt
-  (human-gated). The final evidence repair (#1078) reconciled the
-  non-emitted error identities and the last two #983 rows; #576 → #983 →
-  the #551 evidence-spine handoff close from merged-main evidence.
+  The `support --advise` defect cluster (#977–#981, #983), the #552
+  surfaces (`explain`, `compat`, `doctor`), and governance beta criteria
+  (#985) are implemented and recorded in the changelog; the #946
+  commercial-relicensing audit receipt remains human-gated. The final
+  evidence repair (#1078) reconciled the non-emitted error identities and
+  the last two #983 rows; #576 → #983 → the #551 evidence-spine handoff
+  close from merged-main evidence.
   Completing this release finishes #551/#552, which unblocks the freeze clock.
 - **v0.10.0** (after 0.9.0): stabilization cut — the four-week freeze (#544),
   registry-only release-candidate proof (#545), and the #189 go/no-go record

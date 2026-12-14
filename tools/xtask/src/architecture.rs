@@ -617,8 +617,7 @@ fn validate_dependency_rules(
         let dependency_role = dependency_registry
             .boundary
             .as_ref()
-            .map(|value| value.role.as_str())
-            .unwrap_or_default();
+            .map_or("", |value| value.role.as_str());
         if dependency_role == "internal-tool" && boundary.role != "internal-tool" {
             violations.push(Violation::for_packages(
                 format!("internal-tool-consumer:{}->{dependency}", package.name),

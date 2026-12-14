@@ -1894,8 +1894,9 @@ fn parse_jsonl_schema_inventory(source: &str) -> Result<(Vec<String>, Vec<String
     let pattern_properties = value
         .get("patternProperties")
         .and_then(|value| value.as_object())
-        .map(|object| object.keys().map(ToString::to_string).collect())
-        .unwrap_or_default();
+        .map_or_else(Default::default, |object| {
+            object.keys().map(ToString::to_string).collect()
+        });
 
     Ok((
         properties.keys().map(ToString::to_string).collect(),
@@ -4234,8 +4235,10 @@ fn collect_deprecated_api_inventory() -> Result<Vec<DiscoveredDeprecatedItem>> {
             let trimmed = line.trim();
             if let Some(current) = pending.as_mut() {
                 if let Some(c) = attr_since_re.captures(line) {
-                    current.since =
-                        Some(c.get(1).map(|m| m.as_str().to_string()).unwrap_or_default());
+                    current.since = Some(
+                        c.get(1)
+                            .map_or_else(String::new, |m| m.as_str().to_string()),
+                    );
                 }
 
                 if trimmed.is_empty()

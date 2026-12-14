@@ -64,7 +64,9 @@ pub(crate) fn analyze_copybook(
     // schema field paths only, and the parse error is an in-memory diagnostic
     // string; neither ever carries filesystem paths or record payload. The
     // identity is a stable `CBK*` code, likewise free of paths and payload.
-    let constructs = schema.as_ref().map(extract_constructs).unwrap_or_default();
+    let constructs = schema
+        .as_ref()
+        .map_or_else(Default::default, extract_constructs);
     let mut input = AdviseInput::bounded(
         constructs,
         parse_error,

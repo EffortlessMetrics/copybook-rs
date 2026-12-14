@@ -300,12 +300,9 @@ fn receipt_for_records(
     let bytes_a = fs::read(&decode_a)?;
     let bytes_b = fs::read(&decode_b)?;
     let deterministic = bytes_a == bytes_b;
-    let record_count = u64::try_from(
-        std::str::from_utf8(&bytes_a)
-            .map(|text| text.lines().count())
-            .unwrap_or_default(),
-    )
-    .unwrap_or(u64::MAX);
+    let record_count =
+        u64::try_from(std::str::from_utf8(&bytes_a).map_or(0, |text| text.lines().count()))
+            .unwrap_or(u64::MAX);
     let output_sha256 = sha256_bytes_hex(&bytes_a);
 
     let round_trip = round_trip_holds(root, fixture, &workdir.0)?;

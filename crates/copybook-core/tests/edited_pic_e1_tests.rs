@@ -244,7 +244,10 @@ fn test_blank_insertion_is_not_truncated_by_the_parser() {
                 assert_eq!(actual, pic_string, "PIC text for {name}");
                 assert_eq!(*actual_width, width, "display width for {name}");
             }
-            other => panic!("expected EditedNumeric for {name}, got {other:?}"),
+            other => assert!(
+                matches!(other, FieldKind::EditedNumeric { .. }),
+                "expected EditedNumeric for {name}, got {other:?}"
+            ),
         }
     }
     assert_eq!(schema.lrecl_fixed, Some(62));

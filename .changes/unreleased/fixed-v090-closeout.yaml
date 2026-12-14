@@ -7,4 +7,8 @@ body: >-
   precision guard, and AC7 wall-clock bounds gated behind
   COPYBOOK_TEST_PERF_ASSERT. Candidate identity is now CWD-independent and
   covers material fixtures, schemas, and test data; qualification receipts,
-  packaged-CLI checks, and release-binary E2E scripts are captured.
+  packaged-CLI checks, and release-binary E2E scripts are captured. The
+  lockfile refreshes parquet (59.3.3) and serde_json (1.0.157) to clear current
+  advisories, stable 1.100 Clippy findings are addressed without behavior
+  change, and the coverage job provisions the CLI binary identity for
+  cross-package E2E.

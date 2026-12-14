@@ -521,6 +521,14 @@ jobs:
     - uses: Swatinem/rust-cache@v2
     - name: Install cargo-llvm-cov
       uses: taiki-e/install-action@cargo-llvm-cov
+    # Cross-package E2E locates the CLI through CARGO_BIN_EXE_copybook; newer
+    # Cargo no longer provides assert_cmd's target-dir fallback (#1183).
+    - name: Provision copybook binary for cross-package E2E
+      shell: bash
+      run: |
+        set -euo pipefail
+        cargo build -p copybook-cli
+        echo "CARGO_BIN_EXE_copybook=$GITHUB_WORKSPACE/target/debug/copybook" >> "$GITHUB_ENV"
     - name: Generate code coverage
       run: cargo llvm-cov --workspace --exclude copybook-bench --exclude copybook-bdd --lcov --output-path lcov.info
     # Make upload non-blocking and always run

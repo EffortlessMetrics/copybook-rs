@@ -464,9 +464,7 @@ fn truncate_detail(detail: String) -> String {
 #[inline]
 #[must_use]
 pub fn remediation_for(code: &str) -> String {
-    explanation_for(code)
-        .map(|entry| entry.resolution.to_string())
-        .unwrap_or_default()
+    explanation_for(code).map_or_else(String::new, |entry| entry.resolution.to_string())
 }
 
 fn parse_schema(

@@ -1140,9 +1140,9 @@ impl Parser {
 
     /// Find DEPENDING token in the current clause (before the next field starts)
     fn find_depending_in_clause(&self) -> Option<usize> {
-        for i in self.current..self.tokens.len() {
-            match &self.tokens[i].token {
-                Token::Depending => return Some(i),
+        for (index, token) in self.tokens.iter().enumerate().skip(self.current) {
+            match &token.token {
+                Token::Depending => return Some(index),
                 // Stop looking when we hit the start of a new field
                 Token::Level(_) | Token::Level66 | Token::Level77 | Token::Level88 => break,
                 _ => {}

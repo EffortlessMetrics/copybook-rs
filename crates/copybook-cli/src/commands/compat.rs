@@ -197,14 +197,12 @@ fn render(
         FailOn::Breaking => "breaking",
         FailOn::Any => "any",
     };
-    let schema_changes: Vec<CompatSchemaChange> = schema_diff
-        .map(|diff| {
-            diff.changes
-                .iter()
-                .map(CompatSchemaChange::render)
-                .collect()
-        })
-        .unwrap_or_default();
+    let schema_changes: Vec<CompatSchemaChange> = schema_diff.map_or_else(Vec::new, |diff| {
+        diff.changes
+            .iter()
+            .map(CompatSchemaChange::render)
+            .collect()
+    });
     let schema_breaking = schema_diff.is_some_and(SchemaDiff::is_breaking);
     match output {
         OutputFormat::Table => {

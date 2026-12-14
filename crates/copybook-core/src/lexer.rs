@@ -1,5 +1,8 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 #![allow(clippy::must_use_candidate)]
+// `logos` intentionally stacks `#[token(...)]` attributes per variant; newer
+// Clippy flags the repeated `ignore(case)` meta as a duplicated attribute.
+#![allow(clippy::duplicated_attributes)]
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! Core-owned COBOL lexer.

@@ -28,9 +28,10 @@ fn is_cobol_data_name(s: &str) -> bool {
 /// True for a `B`-led identifier that continues a numeric PIC.
 ///
 /// The lexer emits a blank-insertion run such as `B999`, `B9B9`, or
-/// `B99CR` as a single `Identifier`. Only `B`, digits, repeated `B`, and a
-/// trailing `CR`/`DB` qualify, so ordinary identifiers (including `BALANCE`)
-/// still terminate PIC collection.
+/// `B99CR` as a single `Identifier`. `B`, digits, repeated `B`, one implied
+/// decimal `V` with a nonempty fractional run, and a trailing sign suffix
+/// (`+`, `-`, `CR`, `DB`) qualify, so ordinary identifiers (including
+/// `BALANCE`) still terminate PIC collection.
 fn is_blank_insertion_pic_part(id: &str) -> bool {
     let mut chars = id.chars();
     if !matches!(chars.next(), Some('B' | 'b')) {
@@ -45,7 +46,14 @@ fn is_blank_insertion_pic_part(id: &str) -> bool {
         .strip_suffix("CR")
         .or_else(|| rest.strip_suffix("DB"))
         .unwrap_or(rest);
-    body.chars().all(|c| c == 'B' || c.is_ascii_digit())
+    let (integer, fraction) = match body.split_once('V') {
+        Some((integer, fraction)) => (integer, Some(fraction)),
+        None => (body, None),
+    };
+    integer.chars().all(|c| c == 'B' || c.is_ascii_digit())
+        && fraction.is_none_or(|digits| {
+            !digits.is_empty() && digits.chars().all(|c| c == 'B' || c.is_ascii_digit())
+        })
 }
 
 /// Extract a data name from a token, accepting `Identifier` directly and
@@ -876,6 +884,7 @@ impl Parser {
                 // lexer returns the run as an identifier, and stopping here
                 // would silently truncate `PIC 99B99` to `99`.
                 Token::Identifier(id) if is_blank_insertion_pic_part(id) => {
+                    require_pic_repetition_adjacency(previous_pic_end, token, id)?;
                     previous_pic_end = Some(token.span.end);
                     pic_parts.push(id.clone());
                     self.advance();

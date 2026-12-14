@@ -283,6 +283,39 @@ fn test_pic_b_insertion_edited() {
     );
 }
 
+#[test]
+fn test_pic_b_insertion_implied_decimal_is_accepted() {
+    let schema = parse_copybook("01 REC.\n   05 F PIC 99B99V99.").unwrap();
+    let f = find_field(&schema, "F");
+    assert!(
+        matches!(
+            f.kind,
+            FieldKind::EditedNumeric {
+                width: 7,
+                scale: 2,
+                ..
+            }
+        ),
+        "B-insertion with implied decimal must stay complete: {:?}",
+        f.kind
+    );
+    for picture in ["99B99VV99", "99BV"] {
+        let cpy = format!("01 REC.\n   05 F PIC {picture}.");
+        let error = parse_copybook(&cpy).expect_err("multiple or empty implied decimals fail");
+        assert_eq!(error.code(), ErrorCode::CBKP101_INVALID_PIC, "{picture}");
+    }
+}
+
+#[test]
+fn test_detached_b_continuation_is_rejected_but_adjacent_is_valid() {
+    let valid = parse_copybook("01 REC.\n   05 F PIC 9(2)B999.").unwrap();
+    let f = find_field(&valid, "F");
+    assert!(matches!(f.kind, FieldKind::EditedNumeric { width: 6, .. }));
+    let error = parse_copybook("01 REC.\n   05 F PIC 9(2) B999.")
+        .expect_err("detached B continuation must fail closed");
+    assert_eq!(error.code(), ErrorCode::CBKP101_INVALID_PIC);
+}
+
 // ===========================================================================
 // 6. REDEFINES pointing to non-existent field
 // ===========================================================================

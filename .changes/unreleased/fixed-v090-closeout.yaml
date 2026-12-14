@@ -15,4 +15,6 @@ body: >-
   edited BWZ values that truncate to stored zero, rejects stray S/unknown
   edited-PIC characters, preserves receipt timestamps, rejects failed-test
   receipts, hashes binary fixtures raw, and reads Cargo's configured target
-  directory during packaged CLI checks.
+  directory during packaged CLI checks. Follow-up parser review keeps B-led
+  continuations adjacent to repetition counts and accepts one implied decimal
+  after blank insertion.

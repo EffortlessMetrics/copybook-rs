@@ -635,18 +635,18 @@
       ],
       "features": [],
       "boundary": {
-        "role": "compat",
-        "seam_type": "orchestration",
-        "true_owner": "split:copybook-error,copybook-core,copybook-codec,copybook-cli",
-        "external_user_story": "Migrate existing 0.5 users of copybook-error-reporter to split:copybook-error,copybook-core,copybook-codec,copybook-cli without yanking the published package name.",
-        "invariant_owned": "Forwarding parity with the true owner and no independent implementation.",
+        "role": "adapter",
+        "seam_type": "library",
+        "true_owner": "copybook-error-reporter",
+        "external_user_story": "Use structured error accumulation, severity policies, and summary statistics in batch processing without depending on the codec or CLI stack.",
+        "invariant_owned": "Error accumulation, severity classification, and summary statistics for long-running batch flows.",
         "preferred_facade_path": null,
-        "target_disposition": "collapse",
-        "compatibility_plan": "implementation-free-forwarder-through-0.6-with-finite-window",
+        "target_disposition": "keep",
+        "compatibility_plan": "retained-primary-package",
         "consumer_data": "generated-from-cargo-metadata-by-issue-644",
         "stability_class": "stable",
-        "dependency_direction": "depends-only-on-true-owner;never-consumed-by-primary",
-        "module_insufficiency_reason": "Temporary package retention is required only because this crates.io name was already published; implementation belongs under the true owner."
+        "dependency_direction": "outer-surface-depends-inward-never-owned-by-core",
+        "module_insufficiency_reason": "The reporter is a standalone stable supporting package with its own public API and dependency edge; it is not a forwarding shell and is retained for external batch consumers."
       }
     },
     {

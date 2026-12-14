@@ -37,10 +37,35 @@ install_one() {
   fi
 }
 
+version_ge() {
+  awk -v have="$1" -v need="$2" 'BEGIN {
+    split(have, h, "."); split(need, n, ".");
+    for (i = 1; i <= 3; i++) {
+      if (h[i] + 0 > n[i] + 0) exit 0;
+      if (h[i] + 0 < n[i] + 0) exit 1;
+    }
+    exit 0;
+  }'
+}
+
 echo "==> copybook-rs dev environment setup"
 for entry in "${TOOLS[@]}"; do
   install_one "${entry%%:*}" "${entry##*:}"
 done
+
+# `.config/nextest.toml` uses junit.report-skipped, added in nextest 0.9.143.
+NEXTEST_MIN="0.9.143"
+if command -v cargo-nextest >/dev/null 2>&1; then
+  NEXTEST_HAVE="$("$CARGO_BIN" nextest --version | awk '{print $2}')"
+  if ! version_ge "$NEXTEST_HAVE" "$NEXTEST_MIN"; then
+    echo "==> cargo-nextest $NEXTEST_HAVE is older than $NEXTEST_MIN; installing 0.9.152"
+    if command -v cargo-binstall >/dev/null 2>&1; then
+      "$CARGO_BIN" binstall --no-confirm --force --version 0.9.152 cargo-nextest
+    else
+      "$CARGO_BIN" install --locked --force --version 0.9.152 cargo-nextest
+    fi
+  fi
+fi
 
 if ! command -v just >/dev/null 2>&1; then
   echo "NOTE: 'just' is not installed. Install it from https://github.com/casey/just"

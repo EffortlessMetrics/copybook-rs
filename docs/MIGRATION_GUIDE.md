@@ -335,7 +335,7 @@ val df = spark.read.json("data.jsonl")
 
 ### 1. Edited PIC Clauses
 
-Edited PIC clauses are **fully supported** (E1/E2/E3 — parse, decode, encode). No conversion needed.
+The documented E1/E2/E3 edited-PIC token set is supported (parse, decode, encode), so those clauses need no conversion. `S` sign-edit within an edited picture is not implemented and is rejected with `CBKP101`; use `+`/`-` or `CR`/`DB`.
 
 ```cobol
 // Use edited PIC directly

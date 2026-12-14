@@ -2,43 +2,32 @@
 use anyhow::{Context as _, Result, bail};
 use copybook_core::support_matrix;
 use sha2::Digest as _;
-use std::{collections::BTreeSet, fs, path::Path};
+use std::{fs, path::Path};
 
-fn receipt_text(receipt: &Path) -> Result<String> {
-    String::from_utf8(fs::read(receipt)?).context("reading junit receipt as UTF-8")
-}
+/// Runnable test inventory captured with the archived qualification receipt.
+const QUALIFICATION_INVENTORY: &str = "target/qualification/inventory.json";
 
-/// Runnable test inventory from `cargo nextest list` in the gate's
-/// workspace/profile scope (#992).
-fn current_test_inventory() -> Result<BTreeSet<String>> {
-    let output = std::process::Command::new("cargo")
-        .args([
-            "nextest",
-            "list",
-            "--workspace",
-            "--exclude",
-            "copybook-bench",
-            "--exclude",
-            "copybook-bdd",
-            "--profile",
-            "ci",
-            "--message-format",
-            "json",
-        ])
-        .output()
-        .context("listing current test inventory with cargo nextest")?;
-    if !output.status.success() {
-        bail!(
-            "cargo nextest list failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    listed_test_ids(&String::from_utf8_lossy(&output.stdout))
+/// Runnable test inventory from the archived qualification run.
+///
+/// The qualification script captures `cargo nextest list --message-format
+/// json` immediately after the canonical run. Reading it here avoids building
+/// test binaries while `xtask` itself is running (on Windows, `cargo nextest
+/// list --workspace` would try to replace the running `xtask.exe`).
+fn archived_test_inventory() -> Result<TestInventory> {
+    let path = Path::new(QUALIFICATION_INVENTORY);
+    let json = fs::read_to_string(path).with_context(|| {
+        format!(
+            "missing qualification inventory {}; regenerate it with `bash scripts/ci/qualification-receipt.sh`",
+            path.display()
+        )
+    })?;
+    listed_test_inventory(&json).context("parsing qualification inventory")
 }
 use xtask::publish::{PlanFormat, run_plan};
 use xtask::{
-    Counts, architecture, counts, junit_xml_path, listed_test_ids, newest_test_source_mtime, perf,
-    receipt_test_ids, stale_gate_report, stale_receipt_warning,
+    Counts, TestInventory, architecture, candidate_identity, junit_xml_path, listed_test_inventory,
+    newest_test_source_mtime, perf, qualification_scope_error, receipt_test_ids, stale_gate_report,
+    stale_receipt_warning,
 };
 
 mod corpus;
@@ -149,19 +138,71 @@ fn usage() {
     );
 }
 
-fn block(c: &Counts) -> String {
+fn block(c: &Counts, candidate: &str) -> String {
     let p = c.passed;
     let s = c.skipped;
-    // Emit only fields the junit receipts actually prove. Roundtrip/negative
-    // counts and leak absence have no receipt source (leak absence is
-    // explicitly NOT_PROVEN, see #776), so they must not appear here.
+    let candidate = &candidate[..candidate.len().min(16)];
+    // Emit only fields the junit receipts actually prove and that are stable
+    // across a fresh run. The receipt sha256 changes with every JUnit
+    // timestamp/uuid, so it belongs in gate diagnostics, not this block.
+    // Roundtrip/negative counts and leak absence have no receipt source (leak
+    // absence is explicitly NOT_PROVEN, see #776), so they must not appear.
     format!(
         "**conformance:** {p}/{p}  \u{2022} **skipped:** {s}<br>\n\
+         **candidate:** `sha256:{candidate}`<br>\n\
          _Source: CI receipts (nextest/junit). This block is updated automatically._"
     )
 }
 
 const TEST_STATUS_PATHS: [&str; 2] = ["README.md", "docs/REPORT.md"];
+
+struct ReceiptEvidence {
+    path: std::path::PathBuf,
+    sha256: String,
+    counts: Counts,
+    candidate: String,
+}
+
+fn receipt_failure_error(counts: &Counts) -> Option<String> {
+    (counts.failed > 0).then(|| {
+        format!(
+            "junit receipt reports {} failed test(s); qualification evidence must come from a clean full-scope run",
+            counts.failed
+        )
+    })
+}
+
+/// Load the active receipt and refuse it unless it covers the current
+/// workspace qualification scope and reports the current ignored-test count.
+fn load_receipt_evidence() -> Result<ReceiptEvidence> {
+    let path = junit_xml_path()?;
+    let bytes = fs::read(&path)?;
+    let sha256 = format!("{:x}", sha2::Sha256::digest(&bytes));
+    let xml = String::from_utf8(bytes).context("reading junit receipt as UTF-8")?;
+    let counts = xtask::junit_counts(&xml)?;
+    if let Some(error) = receipt_failure_error(&counts) {
+        bail!("{error}");
+    }
+    let inventory = archived_test_inventory()?;
+    if let Some(error) = qualification_scope_error(&receipt_test_ids(&xml), &inventory) {
+        bail!("{error}");
+    }
+    if counts.skipped != inventory.ignored_count() {
+        bail!(
+            "junit receipt reports {} skipped test(s) but the current scope has {} ignored test(s); \
+             regenerate it with `bash scripts/ci/qualification-receipt.sh` \
+             (nextest >= 0.9.143 with junit.report-skipped enabled)",
+            counts.skipped,
+            inventory.ignored_count()
+        );
+    }
+    Ok(ReceiptEvidence {
+        path,
+        sha256,
+        counts,
+        candidate: candidate_identity()?,
+    })
+}
 
 fn replace_in_file(path: &str, new_block: &str) -> Result<()> {
     let content = fs::read_to_string(path)?;
@@ -178,8 +219,8 @@ fn replace_in_file(path: &str, new_block: &str) -> Result<()> {
 }
 
 fn sync() -> Result<()> {
-    let c = counts()?;
-    let b = block(&c);
+    let evidence = load_receipt_evidence()?;
+    let b = block(&evidence.counts, &evidence.candidate);
 
     // Only update files that carry the marker: the block was removed from the
     // README front page, and sync must not reintroduce it.
@@ -190,14 +231,14 @@ fn sync() -> Result<()> {
         }
     }
 
-    // Report which receipt the counts came from and whether it may be stale
-    // (#992): a sync off an old receipt would certify unexecuted tests.
-    let receipt = junit_xml_path()?;
-    let receipt_mtime = fs::metadata(&receipt)?.modified()?;
+    // Report whether the receipt may be stale (#992): a sync off an old
+    // receipt would certify unexecuted tests.
+    let receipt_mtime = fs::metadata(&evidence.path)?.modified()?;
     let newest_source = newest_test_source_mtime()?;
     println!(
-        "\u{2713} Synced test status where the marker is present (receipt: {})",
-        receipt.display()
+        "\u{2713} Synced test status where the marker is present (receipt: {}; candidate: sha256:{})",
+        evidence.path.display(),
+        &evidence.candidate[..evidence.candidate.len().min(12)]
     );
     if let Some(warning) =
         stale_receipt_warning(receipt_mtime, newest_source, JUNIT_RECEIPT_COMMAND)
@@ -207,9 +248,8 @@ fn sync() -> Result<()> {
     Ok(())
 }
 
-/// Regenerates the `JUnit` receipt `docs verify-tests` reads.
-const JUNIT_RECEIPT_COMMAND: &str =
-    "cargo nextest run --workspace --exclude copybook-bench --exclude copybook-bdd --profile ci";
+/// Regenerates the archived `JUnit` receipt `docs verify-tests` reads.
+const JUNIT_RECEIPT_COMMAND: &str = "bash scripts/ci/qualification-receipt.sh";
 
 /// Rewrites the test-status blocks from the current `JUnit` receipt.
 const TEST_STATUS_SYNC_COMMAND: &str = "cargo run -p xtask -- docs sync-tests";
@@ -238,34 +278,22 @@ fn test_status_mismatch_report(
 }
 
 fn verify() -> Result<()> {
-    let c = counts()?;
-    let expected = block(&c);
-    let receipt = junit_xml_path()?;
-    let receipt_bytes = fs::read(&receipt)?;
-    let receipt_sha256 = format!("{:x}", sha2::Sha256::digest(&receipt_bytes));
+    let evidence = load_receipt_evidence()?;
+    let expected = block(&evidence.counts, &evidence.candidate);
     // #992: a gate must refuse a stale receipt even when its counts still
     // agree with the docs; only `sync-tests` may warn and continue.
-    // mtime alone cannot distinguish a content-identical checkout from
-    // genuinely changed inputs, so a stale-mtime receipt is accepted when
-    // its test inventory exactly matches the current runnable set.
-    let receipt_mtime = fs::metadata(&receipt)?.modified()?;
+    // The archived receipt is generated after the sources, so stale mtimes
+    // mean it cannot certify the current tests.
+    let receipt_mtime = fs::metadata(&evidence.path)?.modified()?;
     if let Some(report) = stale_gate_report(
-        &receipt.display().to_string(),
-        &receipt_sha256,
+        &evidence.path.display().to_string(),
+        &evidence.sha256,
         receipt_mtime,
         newest_test_source_mtime()?,
         JUNIT_RECEIPT_COMMAND,
         TEST_STATUS_SYNC_COMMAND,
     ) {
-        match current_test_inventory() {
-            Ok(listed) if listed == receipt_test_ids(&receipt_text(&receipt)?) => {
-                println!(
-                    "receipt predates test sources but test inventory is identical ({} tests); counts accepted",
-                    listed.len()
-                );
-            }
-            _ => bail!("{report}"),
-        }
+        bail!("{report}");
     }
 
     for path in TEST_STATUS_PATHS {
@@ -276,7 +304,7 @@ fn verify() -> Result<()> {
         if !content.contains(&expected) {
             bail!(
                 "{}",
-                test_status_mismatch_report(path, &expected, &receipt, &receipt_sha256)
+                test_status_mismatch_report(path, &expected, &evidence.path, &evidence.sha256)
             );
         }
     }
@@ -556,7 +584,7 @@ mod tests {
             "**conformance:** 9045/9045",
             "target/nextest/ci/junit.xml",
             "deadbeef",
-            "cargo nextest run --workspace",
+            "scripts/ci/qualification-receipt.sh",
             "cargo run -p xtask -- docs sync-tests",
         ] {
             assert!(
@@ -564,6 +592,30 @@ mod tests {
                 "mismatch report must contain {needle}"
             );
         }
+    }
+
+    #[test]
+    fn test_status_block_carries_candidate_identity() {
+        let counts = Counts {
+            passed: 9447,
+            failed: 0,
+            skipped: 6,
+        };
+        let block = block(&counts, "c2d2f97012cd92b33e321401e51940df047590e7");
+        for needle in [
+            "**conformance:** 9447/9447",
+            "**skipped:** 6",
+            "sha256:c2d2f97012cd92b3",
+        ] {
+            assert!(
+                block.contains(needle),
+                "block must contain {needle}: {block}"
+            );
+        }
+        assert!(
+            !block.contains("**receipt:**"),
+            "receipt identity must not enter the reproducible docs block"
+        );
     }
 
     #[test]
@@ -663,5 +715,22 @@ mod tests {
         let errors = check(&doc, FeatureId::NestedOdo, SupportStatus::Partial);
         assert_eq!(errors.len(), 1, "got {errors:?}");
         assert!(errors[0].starts_with("duplicate:"));
+    }
+
+    #[test]
+    fn receipts_with_failed_tests_are_rejected() {
+        let clean = Counts {
+            passed: 1,
+            failed: 0,
+            skipped: 0,
+        };
+        assert!(receipt_failure_error(&clean).is_none());
+        let failed = Counts {
+            passed: 1,
+            failed: 1,
+            skipped: 0,
+        };
+        let error = receipt_failure_error(&failed).expect("failed receipt must be rejected");
+        assert!(error.contains("1 failed test"), "{error}");
     }
 }

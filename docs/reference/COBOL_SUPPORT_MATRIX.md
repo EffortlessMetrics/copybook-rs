@@ -1,10 +1,10 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 # COBOL Feature Support Matrix
 
-**Last Updated**: 2026-07-25
-**Version**: copybook-rs v0.4.3
+**Last Updated**: 2026-09-17
+**Version**: copybook-rs v0.8.1
 **Canonical Reference**: The machine-readable registry (`copybook-support-matrix`,
-surfaced via `copybook support --json`) is authoritative for feature status.
+surfaced via `copybook support --format json`) is authoritative for feature status.
 This document renders the full matrix with scenario detail and test evidence;
 its governed-feature rows are verified against the registry by
 `cargo run -p xtask -- docs verify-support-matrix`.
@@ -12,7 +12,7 @@ its governed-feature rows are verified against the registry by
 > 💡 **Tip**: You can query this matrix programmatically using the CLI:
 > ```bash
 > copybook support               # Display support matrix table
-> copybook support --json        # Machine-readable JSON output
+> copybook support --format json # Machine-readable JSON output
 > copybook support --check level-88  # Validate specific feature (exit 0 if supported)
 > ```
 
@@ -118,6 +118,13 @@ The standard and scratch-buffer codec paths share this contract; see
 - **E3.6 (Currency)**: ✅ Fixed/floating currency (`test_e3_6_currency_fixed`, `test_e3_6_currency_with_comma`)
 - **E3.7 (Space B)**: ✅ Space insertion (`test_e3_7_space_simple`, `test_e3_7_space_with_currency`)
 
+**Parser boundary (0.9.0)**: Space-insertion (`B`) pictures are collected
+across the full picture (`9B9B9`, `99B99B99`, and `CR`/`DB` suffixes) instead
+of stopping at the first `B` run. `S` is rejected inside an edited picture
+with `CBKP101`; encode the sign with `+`/`-` or `CR`/`DB`. Unconsumed
+same-line tokens after a picture also fail with `CBKP101`; display-only
+`JUSTIFIED`/`JUST` remains accepted.
+
 **Well-Chosen Subset (E2)**:
 - ZZZ9 (basic zero suppression)
 - $ZZ,ZZZ.99 (currency with comma/decimal)
@@ -153,7 +160,7 @@ copybook decode schema.cpy data.bin --output selected.jsonl \
   --format fixed --codepage cp037 --select "CUSTOMER-ID,BALANCE"
 
 # Encode with field projection
-copybook encode schema.cpy input.jsonl output.bin \
+copybook encode schema.cpy input.jsonl --output output.bin \
   --format fixed --codepage cp037 --select "CUSTOMER-ID,BALANCE"
 
 # Verify with field projection
@@ -301,7 +308,7 @@ copybook determinism decode --output json --format fixed --codepage cp037 schema
 
 ## Error Code Coverage
 
-**Comprehensive error taxonomy with 64 stable error codes total** (counts generated from the `ErrorCode` enum in `crates/copybook-error/src/lib.rs`):
+**Comprehensive error taxonomy with 72 stable error codes total** (counts generated from the `ErrorCode` enum in `crates/copybook-error/src/lib.rs`):
 
 ### Error Code Audit Summary
 
@@ -310,14 +317,14 @@ copybook determinism decode --output json --format fixed --codepage cp037 schema
 | Parse Errors | CBKP* | 7 |
 | Schema Validation | CBKS* | 19 |
 | Data Errors | CBKD* | 15 |
-| Encode Errors | CBKE* | 7 |
+| Encode Errors | CBKE* | 8 |
 | Record Errors | CBKR* | 4 |
 | Character Set Errors | CBKC* | 2 |
-| File/Format Errors | CBKF* | 3 |
-| Infrastructure | CBKI* | 1 |
+| File/Format Errors | CBKF* | 9 |
+| Infrastructure | CBKI* | 2 |
 | Audit | CBKA* | 1 |
 | Arrow/Writer | CBKW* | 5 |
-| **Total** | | **64** |
+| **Total** | | **72** |
 
 ### Parse Errors (CBKP*)
 - `CBKP001_SYNTAX`: Copybook syntax errors — `comprehensive_parser_tests.rs::test_error_context_with_line_numbers`, `comprehensive_parser_tests.rs::test_sign_clause_as_edited_pic_normative`
@@ -325,7 +332,7 @@ copybook determinism decode --output json --format fixed --codepage cp037 schema
 - `CBKP021_ODO_NOT_TAIL`: ODO not at tail — `golden_fixtures_ac4_sibling_after_odo_fail.rs::test_ac4_basic_storage_after_odo_fail`
 - `CBKP022_NESTED_ODO`: Nested ODO rejected — `nested_odo_negative_tests.rs::test_o5_nested_odo_basic_rejection`
 - `CBKP023_ODO_REDEFINES`: ODO over REDEFINES rejected — `nested_odo_negative_tests.rs::test_o6_odo_over_redefines_basic`
-- `CBKP051_UNSUPPORTED_EDITED_PIC`: Unsupported edited PIC token (Space `B` insertion only; all other patterns supported) — `e2e_error_codes.rs::cbkp051_unsupported_edited_pic`
+- `CBKP051_UNSUPPORTED_EDITED_PIC`: Legacy `SIGN`-in-PIC path for direct `PicClause::parse` (full copybook parsing reports `CBKP001`); Space (`B`) insertion is supported since E3.7 - `pic.rs::tests::test_sign_clause_rejected`
 
 ### Schema Validation Errors (CBKS*)
 - `CBKS121_COUNTER_NOT_FOUND`: ODO counter not found — `odo_comprehensive.rs::test_odo_driver_in_redefines_rejection`

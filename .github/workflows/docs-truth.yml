@@ -56,12 +56,15 @@ jobs:
           fetch-depth: 0
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-      - name: Install nextest
-        uses: taiki-e/install-action@nextest
+      - name: Install nextest (pinned)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest@0.9.152
+          checksum: true
       - name: Install ripgrep
         run: sudo apt-get update && sudo apt-get install -y ripgrep
-      - name: Run tests (Generate junit.xml)
-        run: cargo nextest run --workspace --exclude copybook-bench --exclude copybook-bdd --profile ci
+      - name: Run tests and archive qualification receipt
+        run: bash scripts/ci/qualification-receipt.sh
       - name: Sync docs test status
         run: cargo run -p xtask -- docs sync-tests
       - name: Verify docs test status sync is clean

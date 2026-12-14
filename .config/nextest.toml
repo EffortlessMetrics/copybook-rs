@@ -4,4 +4,18 @@ failure-output = "immediate-final"
 status-level   = "all"
 retries        = 0
 slow-timeout   = "120s"
-junit = { path = "junit.xml" }
+
+[profile.ci.junit]
+path = "junit.xml"
+# Emit #[ignore] tests as <skipped> entries so the receipt reports the same
+# skip count nextest prints. Requires cargo-nextest >= 0.9.143.
+report-skipped = "ignored"
+
+# Windows nextest still reports load-tail false leaks when another test's
+# child process briefly inherits a capture handle (nextest-rs/nextest#1469).
+# The Unix pipe-creation fix (#3553, 0.9.145) does not cover Windows. A real
+# leaked subprocess persists past this grace period; transient sibling handles
+# do not. Keep the verdict as a pass: the flag is diagnostic, not the gate.
+[[profile.ci.overrides]]
+platform = { host = 'cfg(windows)' }
+leak-timeout = "2s"

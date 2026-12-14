@@ -10,7 +10,8 @@ also exist under `crates/`, `tests/`, `tools/`, `examples/`, and `fuzz/`.
 `copybook-rs` is a Rust toolkit for COBOL copybook parsing and deterministic
 fixed-record data conversion between mainframe binary formats (EBCDIC/ASCII,
 fixed-length and RDW records) and JSON. It is currently at Engineering Preview
-(v0.6.1): stable CLI and library APIs, preview-level feature completeness.
+(v0.8.1 shipped; v0.9.0 release-prepared, awaiting tag — not shipped, tagged, or
+published): stable CLI and library APIs, preview-level feature completeness.
 
 - **Repository**: https://github.com/EffortlessMetrics/copybook-rs
 - **Language / toolchain**: Rust, edition 2024, MSRV 1.98 (enforced in CI and
@@ -60,8 +61,9 @@ Key crates and roles:
   (COMP-3, zoned, overpunch), edited PIC, ODO/REDEFINES handling, round-trip
   and determinism helpers.
 - `copybook-cli` — clap-based CLI; subcommands in `src/commands/` include
-  `parse`, `inspect`, `decode`, `encode`, `verify`, `verify-report`,
-  `determinism`, `support`, `audit`. Exit codes map to error families
+  `parse`, `inspect`, `decode`, `encode`, `verify` (with `--report`),
+  `determinism`, `support`, and `audit` (behind the `audit` feature, not in
+  the default binary). Exit codes map to error families
   (2=CBKD, 3=CBKE, 4=CBKF, 5=CBKI).
 - Record format primitives: `copybook-fixed`, `copybook-rdw`,
   `copybook-record-io`. Numeric/text primitives: `copybook-zoned-format`,
@@ -148,6 +150,7 @@ just fmt-check
 just lint
 just deny
 just check-msrv
+just qualify
 just ci-quick
 just pr
 ```

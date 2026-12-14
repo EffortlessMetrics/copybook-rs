@@ -23,7 +23,7 @@ Errors that occur during copybook parsing and schema generation. **All parsing o
 **Severity**: Fatal
 **Context**: Line number, column, expected vs found tokens
 **Resolution**: Fix COBOL syntax in copybook
-**Panic Safety**: Uses safe_ops::safe_slice_get() for token access, safe_ops::safe_string_char_at() for character access
+**Panic Safety**: Uses checked internal helpers for token and character access (the former `safe_ops` surface is retired; see Checked Operations Ownership below)
 
 ```
 Error: CBKP001_SYNTAX at line 15, column 8
@@ -40,7 +40,7 @@ Context: Safe parser token access at position 142
 
 ```
 Error: CBKP011_UNSUPPORTED_CLAUSE
-Clause: COMP-1
+Clause: <unsupported clause>
 Field: ROOT.CUSTOMER.BALANCE
 ```
 
@@ -49,7 +49,7 @@ Field: ROOT.CUSTOMER.BALANCE
 **Severity**: Fatal
 **Context**: Field path, containing group
 **Resolution**: Move ODO array to end of containing group
-**Panic Safety**: Uses safe_ops::safe_array_bound() for overflow-safe size calculations
+**Panic Safety**: Uses checked internal helpers for overflow-safe size calculations (the former `safe_ops` surface is retired)
 
 ```
 Error: CBKP021_ODO_NOT_TAIL
@@ -83,16 +83,16 @@ OCCURS DEPENDING ON inside a REDEFINES region
 ```
 
 #### CBKP051_UNSUPPORTED_EDITED_PIC
-**Description**: **unsupported edited PIC token**. Triggered only by Space (`B`) insertion, which remains unsupported. All other edited PIC patterns (Z, $, +/-, CR/DB, commas, asterisk, currency) are fully supported in E1/E2/E3 phases.
+**Description**: **legacy unsupported edited PIC path**. The only reachable case is a `SIGN` token embedded in a PIC string parsed directly; full copybook parsing rejects `SIGN` in the PIC clause with `CBKP001`. Space (`B`) insertion is supported since E3.7, as are the common edited patterns (Z, $, +/-, CR/DB, commas, asterisk, currency).
 **Severity**: Fatal
-**Context**: PIC clause, field path, unsupported token
-**Resolution**: Remove Space (`B`) insertion from PIC clause, or use alternative formatting
+**Context**: PIC clause, field path, direct `PicClause::parse` input
+**Resolution**: Remove `SIGN` from the PIC string; express sign placement with a `SIGN` clause or `+`/`-` editing. Full copybook parsing reports `CBKP001` for the same input.
 
 ```
 Error: CBKP051_UNSUPPORTED_EDITED_PIC
-PIC: 99B99B99
+PIC: 99<unsupported-token>99
 Field: ROOT.CUSTOMER.PHONE
-Token: B (space insertion)
+Token: <unsupported token>
 ```
 
 #### CBKP101_INVALID_PIC
@@ -128,7 +128,7 @@ Array: ROOT.CUSTOMER.ORDERS
 **Severity**: Fatal
 **Context**: Computed size, maximum allowed
 **Resolution**: Reduce record size or increase limit
-**Panic Safety**: Uses safe_ops::safe_u64_to_u32() and safe_ops::safe_usize_to_u32() for overflow-safe integer conversions
+**Panic Safety**: Uses checked internal conversions for overflow-safe integer narrowing (the former `safe_ops` surface is retired)
 
 ```
 Error: CBKS141_RECORD_TOO_LARGE
@@ -562,10 +562,10 @@ Found: number
 ```
 
 #### CBKE505_SCALE_MISMATCH
-**Description**: Decimal scale mismatch during field encoding (JSON value has more fractional digits than the PIC clause allows)
+**Description**: Decimal scale mismatch during packed or zoned field encoding. The JSON fraction must match the field scale exactly and bare non-zero integers are only valid at scale 0; bare `"0"` (including `"-0"`) is accepted at any in-range scale, including negative scales. Edited-numeric encoding pads or truncates fractional digits instead and does not return this error.
 **Severity**: Fatal
 **Context**: Field path, PIC scale, provided value scale
-**Resolution**: Round or reformat the JSON value to match the field's implied decimal scale (V position)
+**Resolution**: Round or reformat the JSON value to match the field's implied decimal scale (V position).
 
 ```
 Error: CBKE505_SCALE_MISMATCH
@@ -574,10 +574,10 @@ Value: "123.456" has scale 3, field allows scale 2
 ```
 
 #### CBKE510_NUMERIC_OVERFLOW
-**Description**: Numeric value exceeds the field's digit capacity during encoding
+**Description**: Numeric value exceeds the field's digit capacity during encoding. Also returned by packed or zoned decimal parsing/encoding when the decimal scale magnitude exceeds the supported precision (`|scale| > 18`, since `10^18 < i64::MAX < 10^19`) or when a whole-value/padding scale multiplication would overflow the `i64` mantissa. All power-of-ten steps use checked arithmetic; edited-numeric encoding pads or truncates fractional digits and does not return this error.
 **Severity**: Fatal
 **Context**: Field path, digit capacity, provided value
-**Resolution**: Reduce the value or widen the PIC clause digit count
+**Resolution**: Reduce the value or widen the PIC clause digit count. For scale-magnitude failures, keep `|scale| <= 18` (see `docs/migration/0.9.md`).
 
 ```
 Error: CBKE510_NUMERIC_OVERFLOW
@@ -652,11 +652,11 @@ Iterator pipelines emit these errors when runtime configuration is inconsistent 
 **Description**: Iterator detected an invalid state (e.g., fixed-format without configured LRECL)
 **Severity**: Fatal
 **Context**: Record format, iterator index, configuration hint
-**Resolution**: Set `schema.lrecl_fixed` or switch to `RecordFormat::Variable` before iterating
+**Resolution**: Set `schema.lrecl_fixed` or switch to `RecordFormat::RDW` (or another variable-length format) before iterating
 
 ```
 Error: CBKI001_INVALID_STATE on first record
-Fixed format iterator requires LRECL; set schema.lrecl_fixed or use RecordFormat::Variable
+Fixed format iterator requires LRECL; set schema.lrecl_fixed or use RecordFormat::RDW
 ```
 
 #### CBKI002_TOO_MANY_ERRORS
@@ -883,11 +883,11 @@ The complete command-level table, including `CBK?` and command-specific
 - For RDW format, ensure RDW headers are intact and correctly formatted
 
 #### "CBKP051_UNSUPPORTED_EDITED_PIC"
-**Problem**: Copybook contains Space (`B`) insertion in PIC clause
+**Problem**: A `SIGN` token appears inside a PIC string parsed directly.
 **Solution**:
-- **v0.4.0+**: All edited PIC phases (E1/E2/E3) are fully supported except Space (`B`) insertion
-- Remove `B` tokens from PIC clause: `PIC 99B99B99` → `PIC 999999` (post-process for formatting)
-- All other edited patterns (Z, $, +/-, CR/DB, commas, asterisk, currency) work correctly
+- Space (`B`) insertion is supported since E3.7: `PIC 99B99B99` parses as an edited numeric.
+- Move sign placement to a `SIGN` clause, or use `+`/`-` editing.
+- Full copybook parsing reports `CBKP001` for `SIGN` in the PIC clause.
 
 #### "CBKD421_EDITED_PIC_INVALID_FORMAT"
 **Problem**: Edited numeric data doesn't match PIC pattern
@@ -1022,7 +1022,7 @@ All 72 stable error codes across 10 families:
 | CBKP021 | Parse | Fatal | ODO not at tail |
 | CBKP022 | Parse | Fatal | Nested ODO not supported |
 | CBKP023 | Parse | Fatal | ODO over REDEFINES not supported |
-| CBKP051 | Parse | Fatal | Unsupported edited PIC token (Space `B` only) |
+| CBKP051 | Parse | Fatal | Unsupported edited PIC token |
 | CBKP101 | Parse | Fatal | Invalid PIC clause |
 | CBKS121 | Schema | Fatal | Counter not found |
 | CBKS141 | Schema | Fatal | Record too large |
@@ -1051,7 +1051,7 @@ All 72 stable error codes across 10 families:
 | CBKC301 | Charset | Warning/Fatal | Invalid EBCDIC byte |
 | CBKD101 | Decode | Fatal | Invalid field type |
 | CBKD301 | Decode | Fatal | Record too short |
-| CBKD302 | Decode | Error | Edited PIC decode not implemented (Phase E1) |
+| CBKD302 | Decode | Error | Edited PIC not implemented (legacy identifier, not emitted) |
 | CBKD401 | Decode | Fatal/Warning | COMP-3 invalid nibble |
 | CBKD410 | Decode | Error | Zoned overflow |
 | CBKD411 | Decode | Fatal/Warning | Zoned bad sign |
@@ -1126,7 +1126,7 @@ All panic-safe operations include comprehensive error context:
 let value = vector[index];  // Could panic with index out of bounds
 
 // After (panic-safe with context)
-let value = safe_ops::safe_slice_get(&vector, index, "field offset lookup")
+let value = checked_slice_get(&vector, index, "field offset lookup")
     .map_err(|e| e.with_context("layout resolution", field_path))?;
 ```
 

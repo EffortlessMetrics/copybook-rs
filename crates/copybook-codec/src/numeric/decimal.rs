@@ -160,6 +160,17 @@ impl ZonedEncodingInfo {
 
 /// Small decimal structure for parsing/formatting without floats
 /// This avoids floating-point precision issues for financial data
+///
+/// # Scale contract
+///
+/// The mantissa is an `i64`, so parsing requires `|scale| <= 18`
+/// (`10^18 < i64::MAX < 10^19`). [`SmallDecimal::from_str`] enforces this and
+/// rejects wider scales with `CBKE510_NUMERIC_OVERFLOW`. Values built directly
+/// via [`SmallDecimal::new`] with wider scales remain formattable: formatting
+/// falls back to digit manipulation instead of computing `10^scale`, so those
+/// calls cannot overflow. Schema-derived packed scales satisfy the parse bound
+/// by construction (PIC scale never exceeds its digit count, and COMP-3 is
+/// capped at 18 digits).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SmallDecimal {
     /// The integer value (unscaled)
@@ -171,6 +182,13 @@ pub struct SmallDecimal {
 }
 
 impl SmallDecimal {
+    /// Maximum supported absolute scale for decimal parsing.
+    ///
+    /// `SmallDecimal` stores its mantissa as an `i64`, so `10^scale` must fit
+    /// in an `i64`. `10^18 < i64::MAX < 10^19`; scales beyond ±18 cannot be
+    /// represented and are rejected with `CBKE510_NUMERIC_OVERFLOW`.
+    pub const MAX_SUPPORTED_SCALE: i16 = 18;
+
     /// Create a new `SmallDecimal`.
     #[inline]
     #[must_use]
@@ -237,6 +255,13 @@ impl SmallDecimal {
 
     /// Append integer format or scale extension to the result
     fn append_integer_format(&self, result: &mut String) {
+        if self.scale < 0 && scale_abs_to_u32(self.scale) > Self::MAX_SUPPORTED_SCALE as u32 {
+            self.append_unscaled_digits(result);
+            for _ in 0..scale_abs_to_u32(self.scale) {
+                result.push('0');
+            }
+            return;
+        }
         let scaled_value = if self.scale < 0 {
             // Scale extension: multiply by 10^(-scale)
             self.value * 10_i64.pow(scale_abs_to_u32(self.scale))
@@ -253,6 +278,10 @@ impl SmallDecimal {
 
     /// Append decimal format with exactly `scale` digits after decimal point
     fn append_decimal_format(&self, result: &mut String) {
+        if scale_abs_to_u32(self.scale) > Self::MAX_SUPPORTED_SCALE as u32 {
+            self.append_wide_fraction(result, scale_abs_to_u32(self.scale));
+            return;
+        }
         let divisor = 10_i64.pow(scale_abs_to_u32(self.scale));
         let integer_part = self.value / divisor;
         let fractional_part = self.value % divisor;
@@ -269,13 +298,42 @@ impl SmallDecimal {
         }
     }
 
+    /// Append the unsigned mantissa digits without a power-of-ten multiply.
+    fn append_unscaled_digits(&self, result: &mut String) {
+        let digits = self.value.unsigned_abs().to_string();
+        result.push_str(&digits);
+    }
+
+    /// Append a fraction whose width exceeds the largest exact `i64` power of
+    /// ten. `|value| < 10^19 <= 10^width` here, so the integer part is zero and
+    /// the mantissa is the zero-padded fraction.
+    fn append_wide_fraction(&self, result: &mut String, width: u32) {
+        let digits = self.value.unsigned_abs().to_string();
+        let digit_count = u32::try_from(digits.len()).unwrap_or(u32::MAX);
+        result.push_str("0.");
+        for _ in digit_count..width {
+            result.push('0');
+        }
+        result.push_str(&digits);
+    }
+
     /// Parse a decimal string into a `SmallDecimal` using the expected scale.
+    ///
+    /// Strict scale contract (unchanged since 0.8.1): the fraction must match
+    /// the expected scale exactly, and a bare non-zero integer is only valid
+    /// at scale 0 — anything else is `CBKE505_SCALE_MISMATCH`. The sole
+    /// exception is bare `"0"` (including `"-0"`, normalized to non-negative),
+    /// accepted at any in-range scale as a defense-in-depth zero. Scales with
+    /// `|scale| > 18` are rejected with `CBKE510_NUMERIC_OVERFLOW` before any
+    /// power-of-ten is computed, and all scale multiplications use checked
+    /// arithmetic (never a `pow` panic).
     ///
     /// # Errors
     /// Returns an error when the text violates the expected numeric format.
     #[inline]
     #[must_use = "Handle the Result or propagate the error"]
     pub fn from_str(s: &str, expected_scale: i16) -> Result<Self> {
+        Self::ensure_scale_in_range(expected_scale)?;
         let trimmed = s.trim();
         if trimmed.is_empty() {
             return Ok(Self::zero(expected_scale));
@@ -308,10 +366,13 @@ impl SmallDecimal {
         expected_scale: i16,
         negative: bool,
     ) -> Result<Self> {
+        Self::ensure_scale_in_range(expected_scale)?;
         let integer_part = &numeric_part[..dot_pos];
         let fractional_part = &numeric_part[dot_pos + 1..];
 
-        // Validate scale matches exactly (NORMATIVE)
+        // Scale must match exactly (NORMATIVE). At negative scales
+        // `usize::try_from` fails, so dotted input there is always a mismatch
+        // (bare "0" without a point stays the only accepted negative-scale shape).
         let expected_len = usize::try_from(expected_scale).map_err(|_| {
             Error::new(
                 ErrorCode::CBKE505_SCALE_MISMATCH,
@@ -348,21 +409,24 @@ impl SmallDecimal {
         expected_scale: i16,
         negative: bool,
     ) -> Result<Self> {
-        // Defense-in-depth: accept bare "0" for scaled fields (e.g., user-provided JSON)
+        Self::ensure_scale_in_range(expected_scale)?;
+        let value = Self::parse_integer_component(numeric_part)?;
+        // Defense-in-depth: accept bare "0" for scaled fields (e.g.,
+        // user-provided JSON), including negative scales. Zero is
+        // scale-invariant; any non-zero bare integer has no defined mapping
+        // at a non-zero scale and stays a mismatch.
+        if value == 0 {
+            let mut result = Self::new(0, expected_scale, negative);
+            result.normalize();
+            return Ok(result);
+        }
         if expected_scale != 0 {
-            let value = Self::parse_integer_component(numeric_part)?;
-            if value == 0 {
-                let mut result = Self::new(0, expected_scale, negative);
-                result.normalize();
-                return Ok(result);
-            }
             return Err(Error::new(
                 ErrorCode::CBKE505_SCALE_MISMATCH,
                 format!("Scale mismatch: expected {expected_scale} decimal places, got integer"),
             ));
         }
 
-        let value = Self::parse_integer_component(numeric_part)?;
         let mut result = Self::new(value, expected_scale, negative);
         result.normalize();
         Ok(result)
@@ -384,7 +448,8 @@ impl SmallDecimal {
         fractional_value: i64,
         scale: i16,
     ) -> Result<i64> {
-        let divisor = 10_i64.pow(scale_abs_to_u32(scale));
+        Self::ensure_scale_in_range(scale)?;
+        let divisor = Self::checked_pow10(scale_abs_to_u32(scale))?;
         integer_value
             .checked_mul(divisor)
             .and_then(|v| v.checked_add(fractional_value))
@@ -394,6 +459,29 @@ impl SmallDecimal {
                     "Numeric value too large - would cause overflow",
                 )
             })
+    }
+
+    /// Reject scales whose power of ten cannot fit in an `i64` mantissa.
+    fn ensure_scale_in_range(scale: i16) -> Result<()> {
+        if scale.unsigned_abs() > Self::MAX_SUPPORTED_SCALE as u16 {
+            return Err(Error::new(
+                ErrorCode::CBKE510_NUMERIC_OVERFLOW,
+                format!(
+                    "Scale magnitude {scale} exceeds maximum supported precision (18 digits max for current implementation)"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checked `10^exp` for scale arithmetic; never panics on large exponents.
+    fn checked_pow10(exp: u32) -> Result<i64> {
+        10_i64.checked_pow(exp).ok_or_else(|| {
+            Error::new(
+                ErrorCode::CBKE510_NUMERIC_OVERFLOW,
+                "Numeric value too large - would cause overflow",
+            )
+        })
     }
 
     /// Format as string with the given fixed scale.
@@ -411,6 +499,13 @@ impl SmallDecimal {
 
         if scale <= 0 {
             // Integer format (scale=0) or scale extension
+            if scale < 0 && scale_abs_to_u32(scale) > Self::MAX_SUPPORTED_SCALE as u32 {
+                self.append_unscaled_digits(&mut result);
+                for _ in 0..scale_abs_to_u32(scale) {
+                    result.push('0');
+                }
+                return result;
+            }
             let scaled_value = if scale < 0 {
                 self.value * 10_i64.pow(scale_abs_to_u32(scale))
             } else {
@@ -421,6 +516,10 @@ impl SmallDecimal {
                 result.push_str("ERR");
             }
         } else {
+            if scale_abs_to_u32(scale) > Self::MAX_SUPPORTED_SCALE as u32 {
+                self.append_wide_fraction(&mut result, scale_abs_to_u32(scale));
+                return result;
+            }
             // Decimal format with exactly `scale` digits after decimal
             let divisor = 10_i64.pow(scale_abs_to_u32(scale));
             let integer_part = self.value / divisor;
@@ -454,6 +553,13 @@ impl SmallDecimal {
 
         if scale <= 0 {
             // Integer format (scale=0) or scale extension
+            if scale < 0 && scale_abs_to_u32(scale) > Self::MAX_SUPPORTED_SCALE as u32 {
+                self.append_unscaled_digits(scratch_buffer);
+                for _ in 0..scale_abs_to_u32(scale) {
+                    scratch_buffer.push('0');
+                }
+                return;
+            }
             let scaled_value = if scale < 0 {
                 self.value * 10_i64.pow(scale_abs_to_u32(scale))
             } else {
@@ -462,6 +568,10 @@ impl SmallDecimal {
             // CRITICAL OPTIMIZATION: Manual integer formatting to avoid write!() overhead
             Self::format_integer_manual(scaled_value, scratch_buffer);
         } else {
+            if scale_abs_to_u32(scale) > Self::MAX_SUPPORTED_SCALE as u32 {
+                self.append_wide_fraction(scratch_buffer, scale_abs_to_u32(scale));
+                return;
+            }
             // Decimal format with exactly `scale` digits after decimal
             let divisor = 10_i64.pow(scale_abs_to_u32(scale));
             let integer_part = self.value / divisor;

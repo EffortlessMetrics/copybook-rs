@@ -584,8 +584,8 @@ fn test_redefines_multiple_variants_largest_wins() {
     let schema = parse_copybook(cpy).unwrap();
 
     // All redefines at offset 0
-    for i in 0..4 {
-        assert_eq!(schema.fields[i].offset, 0, "field {} at offset 0", i);
+    for (i, field) in schema.fields.iter().take(4).enumerate() {
+        assert_eq!(field.offset, 0, "field {} at offset 0", i);
     }
 
     // NEXT after the largest variant (30 bytes)

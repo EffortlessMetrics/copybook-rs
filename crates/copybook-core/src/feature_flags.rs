@@ -536,8 +536,7 @@ impl FeatureFlagsHandle {
     pub fn snapshot(&self) -> FeatureFlags {
         self.flags
             .read()
-            .map(|flags| flags.clone())
-            .unwrap_or_default()
+            .map_or_else(|_| FeatureFlags::default(), |flags| flags.clone())
     }
 }
 

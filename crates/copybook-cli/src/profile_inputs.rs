@@ -243,9 +243,7 @@ pub(crate) fn resolve_common(
         (Some(flag), Some(_)) if Some(flag) != profile_format => {
             return Err(ProfileInputError::Conflict(ConflictError {
                 field: FORMAT_PROFILE_KEY,
-                profile_value: profile_format
-                    .map(|format| format.to_string())
-                    .unwrap_or_default(),
+                profile_value: profile_format.map_or_else(String::new, |format| format.to_string()),
                 flag_value: flag.to_string(),
             }));
         }

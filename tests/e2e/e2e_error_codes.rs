@@ -6,7 +6,7 @@
 //!
 //! | Family | Codes Triggered |
 //! |--------|----------------|
-//! | CBKP   | 001, 011, 021, 022, 023, 051, 101 |
+//! | CBKP   | 001, 011, 021, 022, 023, 101 (051 pinned at unit level: SIGN in PIC) |
 //! | CBKS   | 121, 301, 302, 601, 602, 604, 605, 607, 701, 702, 703 |
 //! | CBKD   | 101, 301, 401, 411 |
 //! | CBKE   | 501, 505, 510, 515, 521, 530, 531 |
@@ -156,9 +156,15 @@ fn cbkp023_odo_redefines() {
     );
 }
 
-/// CBKP051: Unsupported edited PIC pattern
+/// CBKP101: B remains invalid inside an alphanumeric PIC
+///
+/// Space (`B`) insertion is supported in edited-numeric PICs (see
+/// `copybook-core/tests/edited_pic_e1_tests.rs`), so `XXBXX` no longer
+/// exercises CBKP051. The CBKP051 contract (SIGN clauses rejected in PIC
+/// strings) is pinned at unit level by
+/// `copybook_core::pic::tests::test_sign_clause_rejected`.
 #[test]
-fn cbkp051_unsupported_edited_pic() {
+fn cbkp101_b_in_alphanumeric_pic() {
     // PIC with editing characters that are not yet supported
     // Use a pattern that the parser recognizes as edited but rejects
     let cpy = r"
@@ -166,14 +172,15 @@ fn cbkp051_unsupported_edited_pic() {
            05 FLD PIC XXBXX.
     ";
     let result = parse_copybook(cpy);
-    // This may trigger CBKP051 or CBKP101 depending on parser handling
-    if let Err(err) = result {
-        assert!(
-            err.code.family_prefix() == "CBKP",
-            "Expected CBKP family, got {:?}",
-            err.code
-        );
-    }
+    // B is valid only in edited-numeric PICs; inside an alphanumeric PIC
+    // the full-parse path reports CBKP101 (invalid PIC clause).
+    let err = result.expect_err("XXBXX must be rejected in an alphanumeric PIC");
+    assert_eq!(
+        err.code,
+        ErrorCode::CBKP101_INVALID_PIC,
+        "Expected CBKP101 for B in alphanumeric PIC, got {:?}",
+        err.code
+    );
 }
 
 /// CBKP101: Invalid PIC clause syntax

@@ -94,6 +94,11 @@ just ci
 and at minimum:
 
 ```bash
+just qualify
+just e2e-release
+bash scripts/ci/package-plan.sh --install-cli
+cargo run -p xtask -- docs sync-tests
+cargo run -p xtask -- docs verify-all
 cargo run -p xtask -- docs verify-support-matrix
 cargo run -p xtask -- publish plan --check
 cargo run -p xtask -- publish plan
@@ -201,16 +206,19 @@ VERSION="X.Y.Z"
 cargo install copybook-cli@${VERSION} --locked
 cargo install copybook-cli@${VERSION} --locked --features arrow
 ```
-For early local verification before crates are published, run:
+For early local verification before crates are published, pass the workspace
+binary explicitly; `RELEASE_SMOKE_DEPS=local` resolves only the fixture crate,
+not the CLI, which otherwise installs from crates.io:
 
 ```bash
+COPYBOOK_CLI_BIN="$(pwd)/target/release/copybook" \
 RELEASE_SMOKE_DEPS=local \
   bash scripts/ci/release_smoke.sh "v${VERSION}"
 ```
 
-This keeps the smoke workflow identical while resolving the smoke fixture crate
-dependencies from the workspace checkouts. Set `RELEASE_SMOKE_PYTHON` to
-`python3` or `python` if your shell requires a specific binary name.
+This produces a `workspace-assisted` receipt, not the registry-only post-release
+proof. Omit adapter feature flags in this local mode (the script requires
+registry mode for the advisory adapter smoke).
 
 Validate public visibility from `publish-plan.json` (all crates listed there, including `copybook` and
 `copybook-rs`) on both crates.io and docs.rs. Docs availability is checked

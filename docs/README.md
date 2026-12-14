@@ -13,7 +13,7 @@ Start with **[START_HERE.md](START_HERE.md)** for the hand-maintained navigation
 
 ### Reference
 - [COBOL Support Matrix](reference/COBOL_SUPPORT_MATRIX.md) -- feature coverage
-- [Error Codes](reference/ERROR_CODES.md) -- 10 families, 64 stable codes
+- [Error Codes](reference/ERROR_CODES.md) -- 10 families, 72 stable codes
 - [CLI Examples](reference/CLI_EXAMPLES.md) -- copy-paste command recipes
 
 ### Project
@@ -25,6 +25,7 @@ Start with **[START_HERE.md](START_HERE.md)** for the hand-maintained navigation
 - [Release Process](RELEASE_PROCESS.md) -- release workflow
 - [Migration 0.5 to 0.6](migration/0.6.md) -- breaking changes and package moves
 - [Migration 0.6 to 0.7](migration/0.7.md) -- removed facade aliases and shims
+- [Migration 0.8.1 to 0.9](migration/0.9.md) -- manifest v2, profile changes, record-length limits
 
 ### Architecture
 - [Architecture Decision Records](adr/) -- ADRs for significant decisions
@@ -36,6 +37,8 @@ Start with **[START_HERE.md](START_HERE.md)** for the hand-maintained navigation
 
 - [Fixed/RDW pipeline registry](evidence/fixed-rdw-pipeline.toml) -- current-main scenario and test-anchor evidence
 - [Stable error registry](evidence/stable-errors.toml) -- taxonomy coverage and reserved-code status
+- [v0.9.0 qualification](releases/v0.9.0-qualification.md) -- candidate identities, platform receipts, audit, publication plan, and recovery
+- [v0.9.0 follow-ups](releases/v0.9.0-follow-ups.md) -- bounded residuals, held PRs, and preserved worktrees
 
 ### Diataxis Framework
 Documentation follows [Diataxis](https://diataxis.fr/). Category indexes:

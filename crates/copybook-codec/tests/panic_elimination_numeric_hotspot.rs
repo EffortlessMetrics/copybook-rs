@@ -273,6 +273,7 @@ mod numeric_hotspot_safety {
                         ErrorCode::CBKE501_JSON_TYPE_MISMATCH
                             | ErrorCode::CBKD401_COMP3_INVALID_NIBBLE
                             | ErrorCode::CBKE505_SCALE_MISMATCH
+                            | ErrorCode::CBKE510_NUMERIC_OVERFLOW
                     ),
                     "Invalid encoding {} should use CBK* error code, got {:?}",
                     i,

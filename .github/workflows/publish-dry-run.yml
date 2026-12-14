@@ -64,54 +64,11 @@ jobs:
         echo "plan_json=${PLAN_JSON}" >> "${GITHUB_OUTPUT}"
         echo "plan_count=${PLAN_COUNT}" >> "${GITHUB_OUTPUT}"
 
-    - name: Dry run publish (publishable crates)
-      run: |
-        set -euo pipefail
-
-        echo "=== Dry-run publish for all publishable crates ==="
-        PLAN_JSON="${{ steps.publish-plan.outputs.plan_json }}"
-        mapfile -t PUBLISH_CRATES < <(python - "$PLAN_JSON" <<'PY'
-        import json
-        import sys
-
-        with open(sys.argv[1], encoding="utf-8") as handle:
-            for crate in json.load(handle):
-                print(crate["package"])
-        PY
-        )
-
-        if [ "${#PUBLISH_CRATES[@]}" -ne "${{ steps.publish-plan.outputs.plan_count }}" ]; then
-          echo "Publish plan count mismatch."
-          exit 1
-        fi
-
-        for crate in "${PUBLISH_CRATES[@]}"; do
-          echo "Testing ${crate}..."
-          cargo publish -p "${crate}" --dry-run
-          echo "  ${crate} dry-run successful"
-        done
+    - name: Package closure check (pre-publication)
+      run: bash scripts/ci/package-plan.sh --install-cli
 
     - name: Package manifest check (all publishable crates)
-      run: |
-        set -euo pipefail
-
-        echo "=== Package manifest check for all publishable crates ==="
-        PLAN_JSON="${{ steps.publish-plan.outputs.plan_json }}"
-        mapfile -t PUBLISH_CRATES < <(python - "$PLAN_JSON" <<'PY'
-        import json
-        import sys
-
-        with open(sys.argv[1], encoding="utf-8") as handle:
-            for crate in json.load(handle):
-                print(crate["package"])
-        PY
-        )
-
-        for crate in "${PUBLISH_CRATES[@]}"; do
-          echo "Checking ${crate}..."
-          cargo package -p "${crate}" --list > /dev/null
-          echo "  ${crate} package file list OK"
-        done
+      run: bash scripts/ci/package-plan.sh --hygiene-only
 
     - name: Summary
       if: success()
@@ -119,7 +76,8 @@ jobs:
         echo "Publish preflight checks passed!"
         echo ""
         echo "Validated ${{ steps.publish-plan.outputs.plan_count }} publishable crates:"
-        mapfile -t PUBLISH_CRATES < <(python - "${{ steps.publish-plan.outputs.plan_json }}" <<'PY'
+        PLAN_JSON="${{ steps.publish-plan.outputs.plan_json }}"
+        mapfile -t PUBLISH_CRATES < <(python - "$PLAN_JSON" <<'PY'
         import json
         import sys
 
@@ -132,5 +90,6 @@ jobs:
           echo "  - ${crate}"
         done
         echo ""
-        echo "Downstream publish dry-runs are run just-in-time in .github/workflows/publish.yml"
-        echo "after upstream crates exist on crates.io."
+        echo "Pre-publication package closure and installability checks passed."
+        echo "The tagged publish workflow runs real cargo publish in dependency order;"
+        echo "no pre-publication cargo publish --dry-run is possible against unpublished exact pins."

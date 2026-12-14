@@ -143,8 +143,9 @@ Two settings are never guessed and are worth getting right first:
   --codepage  cp037 (default), cp273, cp500, cp1047, cp1140, or ascii. A
               mismatch decodes without error but yields mojibake text.
 
-Exit codes: 0 success, 2 data errors (CBKD), 3 encode/schema errors (CBKE),
-4 file/record-format errors (CBKF), 5 internal errors (CBKI), 1 otherwise.
+Exit codes: 0 success, 2 data errors (CBKD), 3 validation/parse/schema/encode
+errors (CBKP/CBKS/CBKE), 4 file/record-format errors (CBKF/CBKR), 5 internal
+errors (CBKI), 1 otherwise.
 
 Error codes: docs/reference/ERROR_CODES.md
 Full CLI reference: docs/CLI_REFERENCE.md";
@@ -450,7 +451,7 @@ Field Projection:\n\
         after_help = "Enterprise audit capabilities including SOX, HIPAA, GDPR compliance validation, \
                       performance auditing, security monitoring, and data lineage tracking.\n\n\
                       Examples:\n\
-                      copybook audit validate --compliance sox,gdpr schema.cpy\n\
+                      copybook audit validate --compliance sox,gdpr schema.cpy -o validate.json\n\
                       copybook audit report --include-performance schema.cpy data.bin -o report.json\n\
                       copybook audit lineage source.cpy --source-system mainframe -o lineage.json"
     )]
@@ -463,8 +464,9 @@ Field Projection:\n\
     #[command(after_help = "\
 Exit codes:
   0 = valid data, no errors
-  3 = validation errors found
-  2 = fatal error (I/O, schema)
+  3 = one or more per-record validation/parse/schema/framing errors recorded
+  4 = unable to start or unreadable input (I/O framing)
+  5 = internal errors (CBKI)
 Report schema: docs/VERIFY_REPORT.schema.json
 
 Comments: inline (*>) allowed by default; use --strict-comments to disable.
@@ -638,8 +640,10 @@ Examples:
     #[command(after_help = "\
 Exit codes:
   0 = deterministic (hashes match)
-  2 = non-deterministic (drift detected)
+  2 = non-deterministic (drift detected) or data errors (CBKD)
   3 = codec/usage error (processing failure)
+  4 = format/record errors (CBKF/CBKR)
+  5 = internal errors (CBKI)
 
 Output formats:
   human = Default human-readable output with diff table
@@ -761,7 +765,7 @@ fn run() -> anyhow::Result<ExitCode> {
     let feature_flags = initialize_feature_flags(&cli.feature_flags)?;
 
     if cli.feature_flags.list_features {
-        list_all_features(&feature_flags);
+        list_all_features(&feature_flags)?;
         return Ok(ExitCode::Ok);
     }
 

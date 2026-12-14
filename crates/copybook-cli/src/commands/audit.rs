@@ -662,7 +662,7 @@ async fn run_audit_report(
     let mut overall_code = ExitCode::Ok;
     if !matches!(format, OutputFormat::Json) {
         write_stderr_line("Report format for audit report is currently limited to json")?;
-        return Ok(ExitCode::Data);
+        return Ok(ExitCode::Encode);
     }
 
     write_stdout_line("Generating comprehensive audit report...")?;
@@ -1374,8 +1374,10 @@ fn run_performance_audit_impl(
         ..DecodeOptions::default()
     };
 
-    let synthetic_records = 512usize.max(run_iterations as usize * 16);
-    let synthetic_data = generate_synthetic_benchmark_data(&schema, synthetic_records);
+    let synthetic_data = data_file.is_none().then(|| {
+        let synthetic_records = 512usize.max(run_iterations as usize * 16);
+        generate_synthetic_benchmark_data(&schema, synthetic_records)
+    });
     let mut run_summaries = Vec::new();
     let mut parse_issues = Vec::new();
 
@@ -1385,9 +1387,10 @@ fn run_performance_audit_impl(
             let reader = fs::File::open(path).map_err(io::Error::from)?;
             decode_file_to_jsonl(&schema, reader, &mut output_buffer, &decode_options)?
         } else {
+            let data = synthetic_data.as_deref().unwrap_or_default();
             decode_file_to_jsonl(
                 &schema,
-                Cursor::new(synthetic_data.as_slice()),
+                Cursor::new(data),
                 &mut output_buffer,
                 &decode_options,
             )?
@@ -2036,11 +2039,8 @@ fn run_audit_health_check_impl(
     write_stdout_line("Running audit health check (implemented)...")?;
 
     if audit_trail.is_none() && audit_log.is_none() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "one of --audit-trail or --audit-log is required",
-        )
-        .into());
+        write_stderr_line("one of --audit-trail or --audit-log is required")?;
+        return Ok(ExitCode::Encode);
     }
 
     let mut parse_issues = Vec::new();

@@ -157,16 +157,16 @@ pub const EXPLANATIONS: &[Explanation] = &[
     Explanation {
         code: "CBKE505_SCALE_MISMATCH",
         severity: "Fatal",
-        description: "Decimal scale mismatch during field encoding (JSON value has more fractional digits than the PIC clause allows)",
+        description: "Decimal scale mismatch during packed or zoned field encoding. The JSON fraction must match the field scale exactly and bare non-zero integers are only valid at scale 0; bare `\"0\"` (including `\"-0\"`) is accepted at any in-range scale, including negative scales. Edited-numeric encoding pads or truncates fractional digits instead and does not return this error.",
         context: "Field path, PIC scale, provided value scale",
-        resolution: "Round or reformat the JSON value to match the field's implied decimal scale (V position)",
+        resolution: "Round or reformat the JSON value to match the field's implied decimal scale (V position).",
     },
     Explanation {
         code: "CBKE510_NUMERIC_OVERFLOW",
         severity: "Fatal",
-        description: "Numeric value exceeds the field's digit capacity during encoding",
+        description: "Numeric value exceeds the field's digit capacity during encoding. Also returned by packed or zoned decimal parsing/encoding when the decimal scale magnitude exceeds the supported precision (`|scale| > 18`, since `10^18 < i64::MAX < 10^19`) or when a whole-value/padding scale multiplication would overflow the `i64` mantissa. All power-of-ten steps use checked arithmetic; edited-numeric encoding pads or truncates fractional digits and does not return this error.",
         context: "Field path, digit capacity, provided value",
-        resolution: "Reduce the value or widen the PIC clause digit count",
+        resolution: "Reduce the value or widen the PIC clause digit count. For scale-magnitude failures, keep `|scale| <= 18` (see `docs/migration/0.9.md`).",
     },
     Explanation {
         code: "CBKE515_STRING_LENGTH_VIOLATION",
@@ -271,7 +271,7 @@ pub const EXPLANATIONS: &[Explanation] = &[
         severity: "Fatal",
         description: "Iterator detected an invalid state (e.g., fixed-format without configured LRECL)",
         context: "Record format, iterator index, configuration hint",
-        resolution: "Set `schema.lrecl_fixed` or switch to `RecordFormat::Variable` before iterating",
+        resolution: "Set `schema.lrecl_fixed` or switch to `RecordFormat::RDW` (or another variable-length format) before iterating",
     },
     Explanation {
         code: "CBKI002_TOO_MANY_ERRORS",
@@ -318,9 +318,9 @@ pub const EXPLANATIONS: &[Explanation] = &[
     Explanation {
         code: "CBKP051_UNSUPPORTED_EDITED_PIC",
         severity: "Fatal",
-        description: "**unsupported edited PIC token**. Triggered only by Space (`B`) insertion, which remains unsupported. All other edited PIC patterns (Z, $, +/-, CR/DB, commas, asterisk, currency) are fully supported in E1/E2/E3 phases.",
-        context: "PIC clause, field path, unsupported token",
-        resolution: "Remove Space (`B`) insertion from PIC clause, or use alternative formatting",
+        description: "**legacy unsupported edited PIC path**. The only reachable case is a `SIGN` token embedded in a PIC string parsed directly; full copybook parsing rejects `SIGN` in the PIC clause with `CBKP001`. Space (`B`) insertion is supported since E3.7, as are the common edited patterns (Z, $, +/-, CR/DB, commas, asterisk, currency).",
+        context: "PIC clause, field path, direct `PicClause::parse` input",
+        resolution: "Remove `SIGN` from the PIC string; express sign placement with a `SIGN` clause or `+`/`-` editing. Full copybook parsing reports `CBKP001` for the same input.",
     },
     Explanation {
         code: "CBKP101_INVALID_PIC",

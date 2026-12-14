@@ -1017,11 +1017,15 @@ fn verify_anchor_at_commit(root: &Path, sha: &str, anchor: &str, scenario_id: &s
     // the file (prose, new tests) leave the row valid.
     let current_source = fs::read_to_string(root.join(path))
         .with_context(|| format!("loading test anchor `{anchor}` for scenario `{scenario_id}`"))?;
+    // Line endings are checkout-dependent (LF blob vs CRLF working tree
+    // on Windows); normalize before comparing anchored content.
     let bodies_match = match (
         declared_function_body(&claimed_source, symbol),
         declared_function_body(&current_source, symbol),
     ) {
-        (Some(claimed), Some(current)) => claimed == current,
+        (Some(claimed), Some(current)) => {
+            claimed.replace("\r\n", "\n") == current.replace("\r\n", "\n")
+        }
         (None, None) => true,
         _ => false,
     };
@@ -1890,8 +1894,9 @@ fn parse_jsonl_schema_inventory(source: &str) -> Result<(Vec<String>, Vec<String
     let pattern_properties = value
         .get("patternProperties")
         .and_then(|value| value.as_object())
-        .map(|object| object.keys().map(ToString::to_string).collect())
-        .unwrap_or_default();
+        .map_or_else(Default::default, |object| {
+            object.keys().map(ToString::to_string).collect()
+        });
 
     Ok((
         properties.keys().map(ToString::to_string).collect(),
@@ -4230,8 +4235,10 @@ fn collect_deprecated_api_inventory() -> Result<Vec<DiscoveredDeprecatedItem>> {
             let trimmed = line.trim();
             if let Some(current) = pending.as_mut() {
                 if let Some(c) = attr_since_re.captures(line) {
-                    current.since =
-                        Some(c.get(1).map(|m| m.as_str().to_string()).unwrap_or_default());
+                    current.since = Some(
+                        c.get(1)
+                            .map_or_else(String::new, |m| m.as_str().to_string()),
+                    );
                 }
 
                 if trimmed.is_empty()

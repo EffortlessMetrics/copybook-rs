@@ -397,7 +397,7 @@ copybook verify customer.cpy data.bin \
   --format fixed \
   --codepage cp037 \
   --report verification-report.json
-# Exit codes: 0 = ok, 3 = validation errors, 2 = fatal (I/O/schema)
+# Exit codes: 0 = ok, 3 = per-record validation/parse/schema/framing errors recorded, 4 = unable to start/unreadable input, 5 = internal
 # Report schema: docs/VERIFY_REPORT.schema.json
 
 # Validate only selected fields
@@ -594,10 +594,17 @@ copybook audit <SUBCOMMAND> [OPTIONS]
 - `report` - Generate comprehensive audit reports
 - `validate` - Validate compliance against regulatory frameworks
 - `lineage` - Analyze data lineage and transformation impact
+- `performance` - Audit decode performance (synthetic data when no data file is given)
+- `security` - Scan for security findings
+- `health` - Check audit-trail/log health (requires `--audit-trail` or `--audit-log`)
+
+**Exit codes:** 0 = success, 3 = usage/validation refusal (including a non-JSON
+`report --format` and `health` without a trail or log), 2/4/5 = data,
+framing/I-O, or internal failures.
 
 **Examples:**
 ```bash
-copybook audit validate --compliance sox,gdpr schema.cpy
+copybook audit validate --compliance sox,gdpr schema.cpy -o validate.json
 copybook audit report --include-performance schema.cpy data.bin -o report.json
 copybook audit lineage source.cpy --source-system mainframe -o lineage.json
 ```
@@ -771,7 +778,7 @@ Profile keys and their flag equivalents:
 
 | Profile key | Flag | Default without profile |
 | --- | --- | --- |
-| `framing.kind` (`fixed`, `rdw`, `vb`) | `--format` | none (`--format` required) |
+| `framing.kind` (`fixed`, `rdw`, `vb`, `text`) | `--format` | none (`--format` required) |
 | `representation.codepage` | `--codepage` | `cp037` |
 | `decode.unmappable` | `--on-decode-unmappable` | `error` |
 | `decode.json_numbers` (`decode` only) | `--json-number` | `lossless` |
@@ -853,7 +860,7 @@ Enforces normative validation and hard failures.
 
 - **ODO (OCCURS DEPENDING ON)**: Counter must exist, precede the array, and be in range. Violations → error.
 - **REDEFINES**: Single unambiguous view may encode; ambiguity → error.
-- **Edited PIC**: Fully supported (E1/E2/E3); only Space (`B`) insertion returns `CBKP051_UNSUPPORTED_EDITED_PIC`.
+- **Edited PIC**: Supported for the documented E1/E2/E3 tokens, including Space (`B`) insertion. Sign-edit uses `+`/`-` or `CR`/`DB`; `S` inside an edited picture is rejected with `CBKP101`.
 - **Fixed-form**: Column-7 continuation and sequence areas handled; tokens after the terminating `.` on the same line are ignored.
 
 ### Default (lenient)
@@ -861,7 +868,7 @@ Designed for exploration and ingestion of imperfect copybooks.
 
 - **ODO** out-of-range: clamped with a warning in encoder paths; schema still loads.
 - **REDEFINES** ambiguity: warn and refuse encoding, but schema loads.
-- **Edited PIC**: Fully supported (E1/E2/E3); only Space (`B`) insertion is unsupported.
+- **Edited PIC**: Supported for the documented E1/E2/E3 tokens, including Space (`B`) insertion. Sign-edit uses `+`/`-` or `CR`/`DB`; `S` inside an edited picture is rejected with `CBKP101`.
 
 ## Comment Modes
 
@@ -915,7 +922,7 @@ copybook decode legacy-schema.cpy data.bin --format fixed --strict-comments --ou
 | 4 | CBKF | Unreadable input file (`CBKF001`), or record format/RDW failure (also `CBKR*` fixed-record and RDW framing errors) |
 | 5 | CBKI | Internal orchestration error (including panics and otherwise unmapped errors) |
 
-Some subcommands document additional command-specific semantics: `verify` reports 3 for validation errors and 2 for fatal I/O/schema errors; `determinism` reports 0 for deterministic, 2 for drift detected, and 3 for codec/usage errors.
+Some subcommands document additional command-specific semantics: `verify` records any per-record data/validation/framing error as exit 3, reserves 4 for an unreadable/startup failure, and 5 for internal errors; `determinism` reports 0 for deterministic, 2 for drift detected, and otherwise follows the same table.
 
 ## Character Encodings
 

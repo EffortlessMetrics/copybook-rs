@@ -646,7 +646,7 @@ pub fn encode_edited_numeric(
     value: &str,
     pattern: &[PicToken],
     scale: u16,
-    _blank_when_zero: bool,
+    blank_when_zero: bool,
 ) -> Result<String> {
     // Parse the input value
     let parsed = parse_numeric_value(value)?;
@@ -704,6 +704,8 @@ pub fn encode_edited_numeric(
             adjusted_digits.pop();
         }
     }
+
+    let stored_is_zero = adjusted_digits.iter().all(|&d| d == 0);
 
     // Calculate integer and fractional parts
     let decimal_places = scale;
@@ -899,6 +901,10 @@ pub fn encode_edited_numeric(
                 result[char_pos] = ' ';
             }
         }
+    }
+
+    if blank_when_zero && stored_is_zero {
+        return Ok(" ".repeat(result.len()));
     }
 
     Ok(result.into_iter().collect())

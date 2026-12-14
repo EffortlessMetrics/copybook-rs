@@ -85,14 +85,8 @@ pub(super) fn build_dependency_graph(
             let Some(dep_name) = workspace_id_to_name.get(dep_id) else {
                 bail!("workspace dependency name missing for {dep_id}");
             };
-            let package_role = package_roles
-                .get(&package.name)
-                .map(String::as_str)
-                .unwrap_or_default();
-            let dependency_role = package_roles
-                .get(dep_name)
-                .map(String::as_str)
-                .unwrap_or_default();
+            let package_role = package_roles.get(&package.name).map_or("", String::as_str);
+            let dependency_role = package_roles.get(dep_name).map_or("", String::as_str);
             if enforce_role_policy
                 && package_role == "primary"
                 && matches!(dependency_role, "compat" | "retiring")

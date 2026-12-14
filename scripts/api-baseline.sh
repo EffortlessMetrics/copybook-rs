@@ -203,8 +203,8 @@ preflight() {
     print_compatibility_context
     require_rustdoc_toolchain
 
-    stable_packages="$(load_stable_packages | sort)"
-    workspace_packages="$(load_workspace_packages | sort)"
+    stable_packages="$(load_stable_packages | tr -d '\r' | sort)"
+    workspace_packages="$(load_workspace_packages | tr -d '\r' | sort)"
     validate_stable_workspace_alignment "$stable_packages" "$workspace_packages"
     exclude_args="$(build_exclude_args "$workspace_packages" "$stable_packages")"
     current_revision="$(cd "$PROJECT_ROOT" && git rev-parse HEAD)"
@@ -384,8 +384,8 @@ generate_baseline() {
     local exclude_args
     local baseline_revision
 
-    stable_packages="$(load_stable_packages | sort)"
-    workspace_packages="$(load_workspace_packages | sort)"
+    stable_packages="$(load_stable_packages | tr -d '\r' | sort)"
+    workspace_packages="$(load_workspace_packages | tr -d '\r' | sort)"
 
     validate_stable_workspace_alignment "$stable_packages" "$workspace_packages"
 
@@ -423,8 +423,8 @@ check_api() {
     baseline_version="$(cat "$BASELINE_VERSION_FILE")"
     baseline_timestamp="$(cat "$BASELINE_TIMESTAMP_FILE")"
     baseline_revision="$(cat "$BASELINE_REVISION_FILE")"
-    stable_packages="$(load_stable_packages | sort)"
-    workspace_packages="$(load_workspace_packages | sort)"
+    stable_packages="$(load_stable_packages | tr -d '\r' | sort)"
+    workspace_packages="$(load_workspace_packages | tr -d '\r' | sort)"
 
     validate_stable_workspace_alignment "$stable_packages" "$workspace_packages"
 

@@ -76,6 +76,7 @@ jobs:
           -A clippy::dbg_macro \
           -A clippy::print_stdout \
           -A clippy::print_stderr \
+          -A clippy::missing_inline_in_public_items \
           -A clippy::duplicated_attributes \
           -A deprecated
     - name: Fetch PR base for panic policy
@@ -136,7 +137,7 @@ jobs:
       if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable' && matrix.features == ''
       uses: taiki-e/install-action@v2
       with:
-        tool: nextest@0.9.11
+        tool: nextest@0.9.152
         checksum: true
     - name: Guard nextest pin
       if: ${{ runner.os == 'Linux' && matrix.rust == 'stable' && matrix.features == '' }}
@@ -145,9 +146,9 @@ jobs:
         set -euo pipefail
         export LC_ALL=C
         file=".github/workflows/ci.yml"
-        # Require explicit semver pin (e.g., nextest@0.9.11), disallow floating tags.
+        # Require explicit semver pin (e.g., nextest@0.9.152), disallow floating tags.
         if ! grep -Eq '^[[:space:]]*tool:[[:space:]]*nextest@[0-9]+\.[0-9]+\.[0-9]+[[:space:]]*$' "$file"; then
-          echo "::error::nextest must be pinned to an explicit semver (e.g., nextest@0.9.11) in $file"
+          echo "::error::nextest must be pinned to an explicit semver (e.g., nextest@0.9.152) in $file"
           exit 1
         fi
         echo "✅ nextest uses an explicit semver pin"
@@ -182,6 +183,9 @@ jobs:
       if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable' && matrix.features == ''
       run: |
         cargo nextest run --workspace --exclude copybook-bench --exclude copybook-bdd --profile ci --failure-output=immediate --status-level=fail
+    - name: Archive qualification evidence
+      if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable' && matrix.features == ''
+      run: bash scripts/ci/qualification-receipt.sh --archive
     - name: Sync test status to docs
       if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable' && matrix.features == ''
       continue-on-error: true
@@ -517,6 +521,14 @@ jobs:
     - uses: Swatinem/rust-cache@v2
     - name: Install cargo-llvm-cov
       uses: taiki-e/install-action@cargo-llvm-cov
+    # Cross-package E2E locates the CLI through CARGO_BIN_EXE_copybook; newer
+    # Cargo no longer provides assert_cmd's target-dir fallback (#1183).
+    - name: Provision copybook binary for cross-package E2E
+      shell: bash
+      run: |
+        set -euo pipefail
+        cargo build -p copybook-cli
+        echo "CARGO_BIN_EXE_copybook=$GITHUB_WORKSPACE/target/debug/copybook" >> "$GITHUB_ENV"
     - name: Generate code coverage
       run: cargo llvm-cov --workspace --exclude copybook-bench --exclude copybook-bdd --lcov --output-path lcov.info
     # Make upload non-blocking and always run

@@ -25,6 +25,37 @@ fn is_cobol_data_name(s: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
+/// True for a `B`-led identifier that continues a numeric PIC.
+///
+/// The lexer emits a blank-insertion run such as `B999`, `B9B9`, or
+/// `B99CR` as a single `Identifier`. `B`, digits, repeated `B`, one implied
+/// decimal `V` with a nonempty fractional run, and a trailing sign suffix
+/// (`+`, `-`, `CR`, `DB`) qualify, so ordinary identifiers (including
+/// `BALANCE`) still terminate PIC collection.
+fn is_blank_insertion_pic_part(id: &str) -> bool {
+    let mut chars = id.chars();
+    if !matches!(chars.next(), Some('B' | 'b')) {
+        return false;
+    }
+    let rest = chars.collect::<String>().to_ascii_uppercase();
+    let rest = rest
+        .strip_suffix('+')
+        .or_else(|| rest.strip_suffix('-'))
+        .unwrap_or(&rest);
+    let body = rest
+        .strip_suffix("CR")
+        .or_else(|| rest.strip_suffix("DB"))
+        .unwrap_or(rest);
+    let (integer, fraction) = match body.split_once('V') {
+        Some((integer, fraction)) => (integer, Some(fraction)),
+        None => (body, None),
+    };
+    integer.chars().all(|c| c == 'B' || c.is_ascii_digit())
+        && fraction.is_none_or(|digits| {
+            !digits.is_empty() && digits.chars().all(|c| c == 'B' || c.is_ascii_digit())
+        })
+}
+
 /// Extract a data name from a token, accepting `Identifier` directly and
 /// `EditedPic`/`PicClause` when the text is a valid COBOL data name.
 fn try_extract_data_name(token_pos: &TokenPos) -> Option<String> {
@@ -849,6 +880,15 @@ impl Parser {
                     pic_parts.push(id.clone());
                     self.advance();
                 }
+                // `B` / `B999` is blank insertion inside a numeric PIC. The
+                // lexer returns the run as an identifier, and stopping here
+                // would silently truncate `PIC 99B99` to `99`.
+                Token::Identifier(id) if is_blank_insertion_pic_part(id) => {
+                    require_pic_repetition_adjacency(previous_pic_end, token, id)?;
+                    previous_pic_end = Some(token.span.end);
+                    pic_parts.push(id.clone());
+                    self.advance();
+                }
                 // Collect sign-related identifiers (CR, DB, etc.)
                 Token::Identifier(id) => {
                     let id_upper = id.to_ascii_uppercase();
@@ -862,6 +902,30 @@ impl Parser {
                 }
                 _ => break,
             }
+        }
+
+        let unconsumed_pic_token = self.current_token().is_some_and(|token| {
+            token.line == token_line
+                && match &token.token {
+                    Token::Identifier(id) => {
+                        let id = id.to_ascii_uppercase();
+                        id != "JUSTIFIED" && id != "JUST"
+                    }
+                    Token::PicClause(_) | Token::EditedPic(_) | Token::Number(_) => true,
+                    _ => false,
+                }
+        });
+        if paren_depth == 0
+            && unconsumed_pic_token
+            && let Some(token) = self.current_token()
+        {
+            return Err(Error::new(
+                ErrorCode::CBKP101_INVALID_PIC,
+                format!(
+                    "Unexpected token after PIC clause: {:?}; the picture is incomplete or unsupported",
+                    token.token
+                ),
+            ));
         }
 
         let pic_str = pic_parts.join("");
@@ -1085,9 +1149,9 @@ impl Parser {
 
     /// Find DEPENDING token in the current clause (before the next field starts)
     fn find_depending_in_clause(&self) -> Option<usize> {
-        for i in self.current..self.tokens.len() {
-            match &self.tokens[i].token {
-                Token::Depending => return Some(i),
+        for (index, token) in self.tokens.iter().enumerate().skip(self.current) {
+            match &token.token {
+                Token::Depending => return Some(index),
                 // Stop looking when we hit the start of a new field
                 Token::Level(_) | Token::Level66 | Token::Level77 | Token::Level88 => break,
                 _ => {}

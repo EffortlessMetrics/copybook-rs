@@ -69,7 +69,7 @@ async fn then_field_raw_is_base64_of(
     expected_hex: String,
 ) {
     let record = world.first_decoded_record();
-    let raw_key = format!("{}__raw_b64", field_name);
+    let raw_key = format!("{}_raw_b64", field_name);
     let raw_b64 = record
         .get(&raw_key)
         .and_then(|v| v.as_str())

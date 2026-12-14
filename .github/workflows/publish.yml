@@ -70,6 +70,9 @@ jobs:
         # Verify workspace builds cleanly
         cargo build --workspace --release -j 2
 
+        # Release E2E must exercise the release CLI, not PR CI's debug binary.
+        echo "CARGO_BIN_EXE_copybook=${GITHUB_WORKSPACE}/target/release/copybook" >> "$GITHUB_ENV"
+
         # Run tests to ensure quality
         cargo test --workspace --exclude copybook-bench --exclude copybook-bdd --release -j 2
 
@@ -131,31 +134,11 @@ jobs:
                 print(f"  - {error}", file=sys.stderr)
             sys.exit(1)
 
-        print(f"Validated crates.io metadata for {checked} publishable workspace crates.")
+        print(f"Validated crates.io metadata for {checked} workspace crates with publish enabled (the release plan selects the published subset).")
         PY
 
-        # Verify a leaf crate packages cleanly.
-        cargo package -p copybook-error
-
-        # Verify publish manifests that intentionally keep path-only internal
-        # dev-dependencies for workspace tests strip cleanly for crates.io.
-        # NOTE: use --list, not a full `cargo package`: packaging resolves
-        # intra-workspace pins (e.g. copybook-codec =0.6.0) against the
-        # crates.io index, which can only succeed in dependency order at
-        # publish time. `--list` performs no resolution (same technique as
-        # publish-dry-run.yml, which is why dry-run stayed green).
-        # Check the cargo exit status explicitly: piping straight into grep
-        # would turn a `cargo package --list` failure into an empty grep
-        # input, which the `if` would read as "no tests/ payload" (fail-open).
-        if ! PACKAGE_FILES="$(cargo package -p copybook-determinism --list)"; then
-          echo "cargo package --list failed for copybook-determinism" >&2
-          exit 1
-        fi
-        if printf '%s\n' "${PACKAGE_FILES}" | grep -E '(^|/)tests/'; then
-          echo "copybook-determinism would publish workspace test files" >&2
-          exit 1
-        fi
-        echo "  copybook-determinism package file list OK (no tests/ payload)"
+        # Package hygiene for the plan is checked after the plan is built, so
+        # every crate that will actually publish is inspected.
 
     - name: Build publish plan
       id: publish-plan
@@ -192,6 +175,9 @@ jobs:
           echo "- packages: ${PLAN_COUNT}"
           echo "- sha256: \`${PLAN_SHA256}\`"
         } >> "${GITHUB_STEP_SUMMARY}"
+
+    - name: Package hygiene for the publish plan
+      run: bash scripts/ci/package-plan.sh --hygiene-only
 
     - name: Upload publish plan
       uses: actions/upload-artifact@v7
@@ -400,7 +386,7 @@ jobs:
 
   smoke-test-experimental:
     # Advisory only: Arrow and other experimental adapters are not part of the
-    # v0.6 stable-core promise. A failure here must produce a follow-up issue,
+    # 0.9.0 stable-core promise. A failure here must produce a follow-up issue,
     # not retroactively fail an already-correct stable-core release.
     runs-on: ubuntu-latest
     needs: publish

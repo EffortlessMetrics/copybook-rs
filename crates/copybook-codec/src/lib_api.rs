@@ -1494,6 +1494,7 @@ fn alias_covers_non_text(
             FieldKind::Group => alias_covers_non_text(&field.children, alias, is_member),
             FieldKind::PackedDecimal { .. }
             | FieldKind::BinaryInt { .. }
+            | FieldKind::BinaryDecimal { .. }
             | FieldKind::FloatSingle
             | FieldKind::FloatDouble => is_member,
             FieldKind::Alphanum { .. }
@@ -1651,6 +1652,16 @@ fn decode_scalar_field_value_standard(
                     options,
                 ))
             }
+        }
+        FieldKind::BinaryDecimal {
+            bits,
+            digits,
+            scale,
+            signed,
+        } => {
+            let decimal =
+                crate::numeric::decode_binary_decimal(field_data, *bits, *digits, *scale, *signed)?;
+            Ok(numeric_string_to_value(decimal.to_string(), options))
         }
         FieldKind::BinaryInt { bits, signed } => {
             let int_value = crate::numeric::decode_binary_int(field_data, *bits, *signed)?;
@@ -1901,6 +1912,16 @@ fn decode_scalar_field_value_with_scratch(
                 )?;
                 Ok(numeric_string_to_value(decimal_str, options))
             }
+        }
+        FieldKind::BinaryDecimal {
+            bits,
+            digits,
+            scale,
+            signed,
+        } => {
+            let decimal =
+                crate::numeric::decode_binary_decimal(field_data, *bits, *digits, *scale, *signed)?;
+            Ok(numeric_string_to_value(decimal.to_string(), options))
         }
         FieldKind::BinaryInt { bits, signed } => {
             let int_value = crate::numeric::decode_binary_int(field_data, *bits, *signed)?;
@@ -3418,6 +3439,25 @@ fn encode_single_field(
                 signed: *signed,
             },
         ),
+        FieldKind::BinaryDecimal {
+            bits,
+            digits,
+            scale,
+            signed,
+        } => {
+            if let Some(text) = encodable_text(
+                json_obj,
+                field,
+                field_names.json,
+                "a binary decimal string",
+                options.coerce_numbers,
+            )? {
+                let encoded =
+                    crate::numeric::encode_binary_decimal(&text, *bits, *digits, *scale, *signed)?;
+                write_encoded_field(field, &encoded, buffer, current_offset)?;
+            }
+            Ok(())
+        }
         FieldKind::BinaryInt { bits, signed } => encode_binary_int_field(
             field,
             field_names.json,

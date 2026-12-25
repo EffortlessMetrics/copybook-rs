@@ -195,7 +195,8 @@ async fn then_field_has_type(world: &mut CopybookWorld, field_name: String, expe
         copybook_core::FieldKind::Alphanum { .. } => "alphanumeric",
         copybook_core::FieldKind::ZonedDecimal { .. } => "zoned",
         copybook_core::FieldKind::PackedDecimal { .. } => "packed",
-        copybook_core::FieldKind::BinaryInt { .. } => "binary",
+        copybook_core::FieldKind::BinaryInt { .. }
+        | copybook_core::FieldKind::BinaryDecimal { .. } => "binary",
         copybook_core::FieldKind::EditedNumeric { .. } => "edited",
         copybook_core::FieldKind::FloatSingle => "float_single",
         copybook_core::FieldKind::FloatDouble => "float_double",

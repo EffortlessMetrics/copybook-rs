@@ -323,13 +323,13 @@ proptest! {
             let signed_flag = match &f_signed.kind {
                 FieldKind::ZonedDecimal { signed, .. }
                 | FieldKind::PackedDecimal { signed, .. }
-                | FieldKind::BinaryInt { signed, .. } => *signed,
+                | FieldKind::BinaryInt { signed, .. } | FieldKind::BinaryDecimal { signed, .. } => *signed,
                 _ => false,
             };
             let unsigned_flag = match &f_unsigned.kind {
                 FieldKind::ZonedDecimal { signed, .. }
                 | FieldKind::PackedDecimal { signed, .. }
-                | FieldKind::BinaryInt { signed, .. } => *signed,
+                | FieldKind::BinaryInt { signed, .. } | FieldKind::BinaryDecimal { signed, .. } => *signed,
                 _ => true,
             };
             prop_assert!(signed_flag && !unsigned_flag,

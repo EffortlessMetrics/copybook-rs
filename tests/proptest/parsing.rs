@@ -344,7 +344,7 @@ proptest! {
                     prop_assert!(pic.contains('9'),
                         "Zoned decimal fields should use PIC 9");
                 }
-                FieldKind::BinaryInt { .. } => {
+                FieldKind::BinaryInt { .. } | FieldKind::BinaryDecimal { .. } => {
                     prop_assert!(pic.contains("BINARY") || pic.contains("COMP"),
                         "Binary fields should use COMP/BINARY");
                 }

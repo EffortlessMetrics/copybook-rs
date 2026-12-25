@@ -846,6 +846,15 @@ fn render_type(kind: &FieldKind) -> String {
             }
             rendered
         }
+        FieldKind::BinaryDecimal {
+            bits,
+            digits,
+            scale,
+            signed,
+        } => format!(
+            "PIC {} COMP ({bits}-bit)",
+            numeric_picture(*digits, *scale, *signed)
+        ),
         FieldKind::BinaryInt { bits, signed } => {
             let signedness = if *signed { "signed" } else { "unsigned" };
             format!("COMP ({bits}-bit {signedness})")

@@ -406,6 +406,12 @@ fn representation_for(kind: &FieldKind) -> Option<String> {
             signed,
             ..
         } => Some(format!("{} (zoned)", pic_nines(*digits, *scale, *signed))),
+        FieldKind::BinaryDecimal {
+            digits,
+            scale,
+            signed,
+            ..
+        } => Some(format!("{} COMP", pic_nines(*digits, *scale, *signed))),
         FieldKind::BinaryInt { bits, signed } => {
             let digits = match bits {
                 16 => 4,

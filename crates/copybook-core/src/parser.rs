@@ -762,6 +762,7 @@ impl Parser {
             FieldKind::Alphanum { .. }
             | FieldKind::ZonedDecimal { .. }
             | FieldKind::BinaryInt { .. }
+            | FieldKind::BinaryDecimal { .. }
             | FieldKind::PackedDecimal { .. }
             | FieldKind::EditedNumeric { .. }
             | FieldKind::FloatSingle
@@ -1799,7 +1800,12 @@ impl Parser {
     fn convert_to_binary_field(&mut self, field: &mut Field) -> Result<()> {
         let explicit_bits = self.parse_explicit_binary_width()?;
         match &field.kind {
-            FieldKind::ZonedDecimal { digits, signed, .. } => {
+            FieldKind::ZonedDecimal {
+                digits,
+                signed,
+                scale,
+                ..
+            } => {
                 let inferred_bits = match digits {
                     1..=4 => 16,
                     5..=9 => 32,
@@ -1812,9 +1818,24 @@ impl Parser {
                     }
                 };
 
-                field.kind = FieldKind::BinaryInt {
-                    bits: explicit_bits.unwrap_or(inferred_bits),
-                    signed: *signed,
+                let bits = explicit_bits.unwrap_or(inferred_bits);
+                field.kind = if *scale == 0 {
+                    FieldKind::BinaryInt {
+                        bits,
+                        signed: *signed,
+                    }
+                } else if *scale > 0 && scale.unsigned_abs() <= *digits {
+                    FieldKind::BinaryDecimal {
+                        bits,
+                        digits: *digits,
+                        scale: *scale,
+                        signed: *signed,
+                    }
+                } else {
+                    return Err(Error::new(
+                        ErrorCode::CBKP011_UNSUPPORTED_CLAUSE,
+                        "COMP/BINARY requires an integer or an implied decimal picture",
+                    ));
                 };
             }
             _ => {

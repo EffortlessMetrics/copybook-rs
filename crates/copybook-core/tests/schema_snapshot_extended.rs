@@ -42,6 +42,16 @@ fn render_layout(fields: &[Field], indent: usize) -> String {
                 scale,
                 signed,
             } => format!("Packed(digits={digits}, scale={scale}, signed={signed})"),
+            FieldKind::BinaryDecimal {
+                bits,
+                digits,
+                scale,
+                signed,
+            } => {
+                format!(
+                    "BinaryDecimal(bits={bits}, digits={digits}, scale={scale}, signed={signed})"
+                )
+            }
             FieldKind::BinaryInt { bits, signed } => {
                 format!("Binary(bits={bits}, signed={signed})")
             }

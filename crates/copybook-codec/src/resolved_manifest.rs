@@ -1004,6 +1004,7 @@ fn kind_tag(kind: &FieldKind) -> &'static str {
         FieldKind::PackedDecimal { .. } => "packed_decimal",
         FieldKind::ZonedDecimal { .. } => "zoned_decimal",
         FieldKind::BinaryInt { .. } => "binary_int",
+        FieldKind::BinaryDecimal { .. } => "binary_decimal",
         FieldKind::FloatSingle => "float_single",
         FieldKind::FloatDouble => "float_double",
         FieldKind::Group => "group",
@@ -1041,6 +1042,17 @@ fn numeric_detail(path: &str, kind: &FieldKind) -> Option<ManifestNumericDetail>
             .to_owned();
             (u32::from(*digits), i32::from(*scale), *signed, encoding)
         }
+        FieldKind::BinaryDecimal {
+            bits,
+            digits,
+            scale,
+            signed,
+        } => (
+            u32::from(*digits),
+            i32::from(*scale),
+            *signed,
+            format!("binary-{bits}"),
+        ),
         FieldKind::BinaryInt { bits, signed } => {
             (u32::from(*bits), 0, *signed, format!("binary-{bits}"))
         }
@@ -1075,6 +1087,7 @@ fn kind_feature(kind: &FieldKind) -> Option<FeatureId> {
         | FieldKind::PackedDecimal { .. }
         | FieldKind::ZonedDecimal { .. }
         | FieldKind::BinaryInt { .. }
+        | FieldKind::BinaryDecimal { .. }
         | FieldKind::Group => None,
     }
 }

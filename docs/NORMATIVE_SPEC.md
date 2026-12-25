@@ -348,7 +348,12 @@ Becomes: `05 LONG-FIELD-NAME PIC X(100).`
 - ≤4 digits → 2 bytes (16-bit)
 - 5-9 digits → 4 bytes (32-bit)
 - 10-18 digits → 8 bytes (64-bit)
-- Explicit USAGE BINARY(n): accept n ∈ {1,2,4,8}
+- Explicit USAGE BINARY(n) accepts 2, 4 or 8 bytes. Unsupported widths fail with CBKP011.
+- A COMP or BINARY picture containing V stores the big-endian integer
+  coefficient. The digits after V determine the scale. For example, the two
+  bytes `04 D2` mean `12.34` for `PIC 99V99 COMP`. Validate the coefficient
+  against both the picture and the physical width. Reject excess precision
+  without rounding. Binary fields without V keep their integer representation.
 
 ### 8.4 Codepage Semantics
 

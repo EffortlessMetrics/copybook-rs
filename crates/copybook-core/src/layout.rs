@@ -380,7 +380,7 @@ fn calculate_field_size_and_alignment(kind: &FieldKind, synchronized: bool) -> (
             };
             (size, 1u64)
         }
-        FieldKind::BinaryInt { bits, .. } => {
+        FieldKind::BinaryInt { bits, .. } | FieldKind::BinaryDecimal { bits, .. } => {
             let bytes = u32::from(*bits) / 8;
             let alignment = if synchronized {
                 u64::from(bytes.min(4))

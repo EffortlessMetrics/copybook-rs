@@ -107,6 +107,17 @@ pub enum FieldKind {
         /// Whether field is signed
         signed: bool,
     },
+    /// Fixed-point COMP/BINARY with an implied decimal point.
+    BinaryDecimal {
+        /// Physical width in bits (16, 32 or 64).
+        bits: u16,
+        /// Total number of digit positions in the picture.
+        digits: u16,
+        /// Number of digit positions following V.
+        scale: i16,
+        /// Whether the stored coefficient is signed.
+        signed: bool,
+    },
     /// Packed decimal field (COMP-3)
     PackedDecimal {
         /// Total number of digits
@@ -341,6 +352,14 @@ impl Schema {
                 sign_separate,
             } => {
                 format!("ZonedDecimal({digits},{scale},{signed},{sign_separate:?})")
+            }
+            FieldKind::BinaryDecimal {
+                bits,
+                digits,
+                scale,
+                signed,
+            } => {
+                format!("BinaryDecimal({bits},{digits},{scale},{signed})")
             }
             FieldKind::BinaryInt { bits, signed } => {
                 format!("BinaryInt({bits},{signed})")
@@ -685,10 +704,13 @@ impl Field {
         matches!(self.kind, FieldKind::PackedDecimal { .. })
     }
 
-    /// Returns true if this is a binary integer (COMP/BINARY) field.
+    /// Returns true if this is a binary (COMP/BINARY) field.
     #[must_use]
     pub fn is_binary(&self) -> bool {
-        matches!(self.kind, FieldKind::BinaryInt { .. })
+        matches!(
+            self.kind,
+            FieldKind::BinaryInt { .. } | FieldKind::BinaryDecimal { .. }
+        )
     }
 
     /// Returns true if this field's name is FILLER (case-insensitive).

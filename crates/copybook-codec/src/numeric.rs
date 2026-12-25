@@ -15,8 +15,8 @@
 //! - **Packed Decimal** (`COMP-3`): Compact binary format where each byte contains
 //!   two decimal digits (nibbles), with the last nibble containing the sign.
 //!
-//! - **Binary Integer** (`COMP-4`, `COMP-5`, `BINARY`): Standard binary integer
-//!   encoding in big-endian byte order.
+//! - **Binary** (`COMP`, `BINARY`) stores a big-endian integer coefficient.
+//!   A V in the picture supplies its decimal scale.
 //!
 //! ## Module Organization
 //!
@@ -1815,6 +1815,64 @@ fn ensure_sign_representable(decimal: &SmallDecimal, signed: bool) -> Result<()>
         ));
     }
     Ok(())
+}
+
+/// Decode a big-endian COMP coefficient at the picture's implied decimal point.
+///
+/// # Errors
+/// Rejects invalid widths and values outside the declared picture.
+pub fn decode_binary_decimal(
+    data: &[u8],
+    bits: u16,
+    digits: u16,
+    scale: i16,
+    signed: bool,
+) -> Result<SmallDecimal> {
+    let value = decode_binary_int(data, bits, signed)?;
+    if !valid_binary_coefficient(value, digits, scale) {
+        return Err(Error::new(
+            ErrorCode::CBKD101_INVALID_FIELD_TYPE,
+            "Binary coefficient or scale exceeds the declared decimal picture",
+        ));
+    }
+    // At most 18 decimal digits, so the magnitude always fits in an i64.
+    Ok(SmallDecimal::new(value.saturating_abs(), scale, value < 0))
+}
+
+fn valid_binary_coefficient(value: i64, digits: u16, scale: i16) -> bool {
+    (1..=18).contains(&digits)
+        && scale > 0
+        && scale.unsigned_abs() <= digits
+        && value.unsigned_abs() < 10_u64.pow(u32::from(digits))
+}
+
+pub(crate) fn encode_binary_decimal(
+    value: &str,
+    bits: u16,
+    digits: u16,
+    scale: i16,
+    signed: bool,
+) -> Result<Vec<u8>> {
+    if value.trim().is_empty() {
+        return Err(Error::new(
+            ErrorCode::CBKE501_JSON_TYPE_MISMATCH,
+            "Empty binary decimal",
+        ));
+    }
+    let decimal = SmallDecimal::from_str(value, scale)?;
+    ensure_sign_representable(&decimal, signed)?;
+    if !valid_binary_coefficient(decimal.value, digits, scale) {
+        return Err(Error::new(
+            ErrorCode::CBKE510_NUMERIC_OVERFLOW,
+            "Binary coefficient or scale exceeds the declared decimal picture",
+        ));
+    }
+    let value = if decimal.negative {
+        -decimal.value
+    } else {
+        decimal.value
+    };
+    encode_binary_int(value, bits, signed)
 }
 
 /// Encode packed decimal (COMP-3) field

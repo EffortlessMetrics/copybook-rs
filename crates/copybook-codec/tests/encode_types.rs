@@ -306,18 +306,43 @@ fn field_may_share_its_record_name() {
 
 // --- Fields outside the record ---------------------------------------------
 
-/// Lay `TR` out after a variable-length table, as a group that ends in an ODO
-/// array and is followed by more storage would.
-fn schema_with_storage_after_odo(tail: &str) -> Schema {
+/// Place TR just after the maximum table extent. A valid layout reserves
+/// its bytes, while an inconsistent schema claims the table ends the record.
+fn schema_with_storage_after_odo(
+    tail: &str,
+    reserve_tail: bool,
+) -> Result<Schema, Box<dyn std::error::Error>> {
     let mut schema = parse_copybook(&format!(
         "01 R.\n 05 N PIC 9.\n 05 TR {tail}.\n 05 T PIC X(4) OCCURS 1 TO 5 DEPENDING ON N."
-    ))
-    .unwrap();
-    let fields = &mut schema.fields[0].children;
-    assert!(matches!(fields[2].occurs, Some(Occurs::ODO { .. })));
-    fields[2].offset = 1;
-    fields[1].offset = 21;
-    schema
+    ))?;
+    let [root] = schema.fields.as_mut_slice() else {
+        return Err("expected one root".into());
+    };
+    let [_, trailer, table] = root.children.as_mut_slice() else {
+        return Err("expected counter, trailer and table".into());
+    };
+    if !matches!(table.occurs, Some(Occurs::ODO { .. })) {
+        return Err("expected variable table".into());
+    }
+    table.offset = 1;
+    trailer.offset = 21;
+    if !reserve_tail {
+        schema.lrecl_fixed = Some(21);
+    }
+    Ok(schema)
+}
+
+#[test]
+fn variable_record_preserves_absolute_trailer_after_a_short_table()
+-> Result<(), Box<dyn std::error::Error>> {
+    let schema = schema_with_storage_after_odo("PIC X(2)", true)?;
+    let record = json!({"fields": {"N": "2", "T": ["AAAA", "BBBB"], "TR": "ZZ"}});
+    let bytes = encode_record(&schema, &record, &options(RecordFormat::RDW))?;
+    let expected = [b"\x00\x17\x00\x002AAAABBBB".as_slice(), &[0; 12], b"ZZ"].concat();
+    if bytes != expected {
+        return Err(format!("trailer lost or shifted: {bytes:?}").into());
+    }
+    Ok(())
 }
 
 const TAIL_FIELDS: [(&str, &str); 9] = [
@@ -333,9 +358,9 @@ const TAIL_FIELDS: [(&str, &str); 9] = [
 ];
 
 #[test]
-fn storage_beyond_a_short_variable_record_is_an_error() {
+fn storage_beyond_a_short_variable_record_is_an_error() -> Result<(), Box<dyn std::error::Error>> {
     for (tail, text) in TAIL_FIELDS {
-        let schema = schema_with_storage_after_odo(tail);
+        let schema = schema_with_storage_after_odo(tail, false)?;
         let value = if text.is_empty() {
             json!(["Y", "Z"])
         } else {
@@ -344,23 +369,35 @@ fn storage_beyond_a_short_variable_record_is_an_error() {
         let record = json!({"fields": {"N": "2", "T": ["AAAA", "BBBB"], "TR": value}});
         for format in [RecordFormat::RDW, RecordFormat::Vb] {
             let options = options(format).with_bwz_encode(true);
-            let error = encode_record(&schema, &record, &options).unwrap_err();
-            assert_eq!(error.code, ErrorCode::CBKE521_ARRAY_LEN_OOB, "{tail}");
+            let error = encode_record(&schema, &record, &options)
+                .err()
+                .ok_or("accepted out-of-bounds field")?;
+            if error.code != ErrorCode::CBKE521_ARRAY_LEN_OOB {
+                return Err(format!("{tail}: {error}").into());
+            }
         }
     }
+    Ok(())
 }
 
 #[test]
-fn binary_storage_beyond_a_short_variable_record_is_an_error() {
-    let schema = schema_with_storage_after_odo("PIC S9(4) COMP");
+fn binary_storage_beyond_a_short_variable_record_is_an_error()
+-> Result<(), Box<dyn std::error::Error>> {
+    let schema = schema_with_storage_after_odo("PIC S9(4) COMP", false)?;
     let record = json!({"fields": {"N": "2", "T": ["AAAA", "BBBB"], "TR": 7}});
-    let error = encode_record(&schema, &record, &options(RecordFormat::RDW)).unwrap_err();
-    assert_eq!(error.code, ErrorCode::CBKE521_ARRAY_LEN_OOB);
+    let error = encode_record(&schema, &record, &options(RecordFormat::RDW))
+        .err()
+        .ok_or("accepted out-of-bounds COMP")?;
+    if error.code != ErrorCode::CBKE521_ARRAY_LEN_OOB {
+        return Err(error.into());
+    }
+    Ok(())
 }
 
 #[test]
-fn worker_pool_reports_storage_beyond_the_record_without_hanging() {
-    let schema = schema_with_storage_after_odo("PIC S9(2) SIGN IS TRAILING SEPARATE");
+fn worker_pool_reports_storage_beyond_the_record_without_hanging()
+-> Result<(), Box<dyn std::error::Error>> {
+    let schema = schema_with_storage_after_odo("PIC S9(2) SIGN IS TRAILING SEPARATE", false)?;
     let line = r#"{"fields":{"N":"2","T":["AAAA","BBBB"],"TR":"-12"}}"#;
     let input = format!("{line}\n{line}\n{line}\n");
     let mut output = Vec::new();
@@ -369,11 +406,11 @@ fn worker_pool_reports_storage_beyond_the_record_without_hanging() {
         input.as_bytes(),
         &mut output,
         &options(RecordFormat::RDW).with_threads(2),
-    )
-    .unwrap();
-    assert_eq!(summary.records_with_errors, 3);
-    assert_eq!(summary.records_processed, 0);
-    assert!(output.is_empty());
+    )?;
+    if summary.records_with_errors != 3 || summary.records_processed != 0 || !output.is_empty() {
+        return Err(format!("invalid worker accounting: {summary:?}, output: {output:?}").into());
+    }
+    Ok(())
 }
 
 // --- Text framing ----------------------------------------------------------

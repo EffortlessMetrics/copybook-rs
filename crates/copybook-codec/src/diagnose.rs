@@ -5,7 +5,7 @@
 //! input bytes it stages the same checks a frustrated operator would run
 //! by hand (parse, record length, framing fit, codepage fit, trial decode)
 //! and records every outcome as a typed
-//! [`DiagnosisFinding`](crate::diagnose::DiagnosisFinding) with its
+//! [`crate::diagnose::DiagnosisFinding`] with its
 //! stable error identity, remediation from the shared explain table, and
 //! the exact next command to run. Callers render findings for humans and
 //! machines from this single result; no caller reimplements the probes.

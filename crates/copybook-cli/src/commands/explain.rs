@@ -318,6 +318,14 @@ fn render_absence(
         OccurrenceAbsence::BeyondEnd { requested, present } => {
             format!("Record {requested} does not exist; the input holds {present} record(s).")
         }
+        OccurrenceAbsence::Unreached {
+            requested,
+            stopped_at,
+            code,
+            message,
+        } => format!(
+            "Record {requested} was not reached; framing failed at record {stopped_at} with {code}: {message}"
+        ),
         OccurrenceAbsence::NotFound {
             scanned,
             limit,
@@ -342,7 +350,9 @@ fn render_absence(
     };
     let failing = matches!(
         absence,
-        OccurrenceAbsence::BeyondEnd { .. } | OccurrenceAbsence::NotFound { limit: Some(_), .. }
+        OccurrenceAbsence::BeyondEnd { .. }
+            | OccurrenceAbsence::Unreached { .. }
+            | OccurrenceAbsence::NotFound { limit: Some(_), .. }
     );
     // A filtered scope that saw real failures under other identities did
     // not establish cleanliness, even when the scan itself completed: the

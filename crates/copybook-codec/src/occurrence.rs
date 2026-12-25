@@ -11,9 +11,10 @@
 //! explained failure is the failure the operator saw. Anything that cannot
 //! be established stays unknown; nothing is fabricated.
 
+use crate::file::rdw::validate_payload_length;
 use crate::lib_api::decode_record_with_raw_data;
 use crate::{Codepage, DecodeOptions, RecordFormat, RecordIterator};
-use copybook_core::{FieldKind, Schema};
+use copybook_core::{ErrorCode, FieldKind, Schema};
 use std::io::Read;
 
 /// Records scanned without a target before the search stops scoped.
@@ -42,7 +43,8 @@ pub struct Occurrence {
     pub physical_offset: Option<u64>,
     /// Hierarchical field path from the error context, when present.
     pub field_path: Option<String>,
-    /// Record-relative byte range of the field from schema layout.
+    /// Record-relative `(start, length)` of the failing field; inside an
+    /// `OCCURS` table, of the occurrence that failed.
     pub field_range: Option<(u32, u32)>,
     /// Human representation of the field (`S9(7)V99 COMP-3`).
     pub representation: Option<String>,
@@ -72,6 +74,18 @@ pub enum OccurrenceAbsence {
         requested: u64,
         /// Records present.
         present: u64,
+    },
+    /// A framing failure ended the scan before the target record, so nothing
+    /// is known about the target.
+    Unreached {
+        /// Requested 1-based record.
+        requested: u64,
+        /// 1-based record whose framing failed.
+        stopped_at: u64,
+        /// Stable identity of the framing failure.
+        code: String,
+        /// Framing failure message.
+        message: String,
     },
     /// No failure (or none matching the filter) in the scanned scope.
     /// `limit` bounds the work; the file may hold later failures.
@@ -144,19 +158,9 @@ pub fn explain_occurrence<R: Read>(
                 ));
             }
             Err(error) => {
-                let occurrence =
-                    framing_occurrence(&error, scanned, rdw_offset, lrecl, options, scanned + 1);
-                if let Some(occurrence) = occurrence {
-                    return Ok(OccurrenceOutcome::Found(occurrence));
-                }
-                if !code_matches(&error, options.code_filter.as_deref()) {
-                    note_seen(&mut seen, &error);
-                }
-                return Ok(OccurrenceOutcome::Absent(OccurrenceAbsence::NotFound {
-                    scanned: scanned + 1,
-                    limit: None,
-                    seen,
-                }));
+                return Ok(framing_outcome(
+                    &error, scanned, rdw_offset, lrecl, options, seen,
+                ));
             }
             Ok(Some(payload)) => {
                 scanned += 1;
@@ -169,13 +173,17 @@ pub fn explain_occurrence<R: Read>(
                     RecordFormat::Vb | RecordFormat::Text => None,
                 };
                 rdw_offset += 4 + payload.len() as u64;
-                match decode_record_with_raw_data(
-                    schema,
-                    &payload,
-                    decode_options,
-                    None,
-                    record_index,
-                ) {
+                let decoded = validate_payload_length(schema, record_index, payload.len())
+                    .and_then(|()| {
+                        decode_record_with_raw_data(
+                            schema,
+                            &payload,
+                            decode_options,
+                            None,
+                            record_index,
+                        )
+                    });
+                match decoded {
                     Ok(_) => {
                         if options.target_record == Some(record_index) {
                             return Ok(OccurrenceOutcome::Absent(OccurrenceAbsence::CleanRecord {
@@ -272,33 +280,46 @@ fn code_matches(error: &copybook_core::Error, filter: Option<&str>) -> bool {
     }
 }
 
-/// Build an occurrence from a framing error, which carries no decoded
-/// field identity: field slots stay unknown.
-fn framing_occurrence(
+/// Terminal outcome when framing fails right after the `scanned` records.
+///
+/// A framing error carries no decoded field identity, so field slots stay
+/// unknown. A target past the failure was never reached, which is neither a
+/// clean record nor an explanation of it.
+fn framing_outcome(
     error: &copybook_core::Error,
     scanned: u64,
     rdw_offset: u64,
     lrecl: Option<u64>,
     options: &OccurrenceOptions,
-    record_index: u64,
-) -> Option<Occurrence> {
-    if !code_matches(error, options.code_filter.as_deref()) {
-        return None;
-    }
-    if let Some(target) = options.target_record
-        && target != record_index
+    mut seen: Vec<String>,
+) -> OccurrenceOutcome {
+    let record_index = scanned + 1;
+    if let Some(requested) = options.target_record
+        && requested > record_index
     {
-        return None;
+        return OccurrenceOutcome::Absent(OccurrenceAbsence::Unreached {
+            requested,
+            stopped_at: record_index,
+            code: error.code().to_string(),
+            message: error.message.clone(),
+        });
     }
-    let code = error.code().to_string();
-    Some(Occurrence {
+    if !code_matches(error, options.code_filter.as_deref()) {
+        note_seen(&mut seen, error);
+        return OccurrenceOutcome::Absent(OccurrenceAbsence::NotFound {
+            scanned: record_index,
+            limit: None,
+            seen,
+        });
+    }
+    OccurrenceOutcome::Found(Occurrence {
         record_index: error
             .context
             .as_ref()
             .and_then(|context| context.record_index)
             .unwrap_or(record_index),
         physical_offset: match options.format {
-            RecordFormat::Fixed => lrecl.map(|len| (record_index - 1) * len),
+            RecordFormat::Fixed => lrecl.map(|len| scanned * len),
             RecordFormat::RDW => Some(rdw_offset),
             // VB blocks and text terminators make stride arithmetic
             // unreliable; occurrence identity is the record index.
@@ -310,11 +331,11 @@ fn framing_occurrence(
             .and_then(|context| context.field_path.clone()),
         field_range: None,
         representation: None,
-        code,
+        code: error.code().to_string(),
         message: error.message.clone(),
         format: options.format,
         codepage: options.codepage,
-        records_scanned: scanned + 1,
+        records_scanned: record_index,
     })
 }
 
@@ -337,7 +358,7 @@ fn decode_occurrence(
         .and_then(|path| schema.find_field(path));
     let (field_range, representation) = match field {
         Some(field) => (
-            Some((field.offset, field.len)),
+            failing_offset(error).map(|start| (start, field.len)),
             representation_for(&field.kind),
         ),
         None => (None, None),
@@ -354,6 +375,18 @@ fn decode_occurrence(
         codepage: options.codepage,
         records_scanned: scanned,
     }
+}
+
+/// Record-relative start of the failing field, taken from the error rather
+/// than the schema: a field under `OCCURS` has one schema offset but many
+/// occurrences, and only the error knows which one failed.
+fn failing_offset(error: &copybook_core::Error) -> Option<u32> {
+    // An ODO count violation names the array but carries the counter's offset.
+    if error.code() == ErrorCode::CBKS301_ODO_CLIPPED {
+        return None;
+    }
+    let offset = error.context.as_ref()?.byte_offset?;
+    u32::try_from(offset).ok()
 }
 
 /// Human representation of a field kind (`S9(7)V99 COMP-3`).

@@ -37,6 +37,45 @@ pub fn validate_zero_length_record(schema: &Schema, record_index: u64) -> Result
     }))
 }
 
+/// Validate an RDW or VB payload length against a fixed-length schema.
+///
+/// Bulk decode, [`crate::RecordIterator`], occurrence explanation, and
+/// diagnosis share this guard, and callers that pair
+/// [`crate::RecordIterator::read_raw_record`] with their own decode step must
+/// apply it too. Without it a truncated payload decodes with short or missing
+/// trailing fields. Fixed and text payloads always hold `lrecl_fixed` bytes,
+/// so the guard accepts them.
+///
+/// A tail `OCCURS DEPENDING ON` schema is exempt: its `lrecl_fixed` holds the
+/// *maximum* allocation, so a shorter record is valid. The ODO-aware record
+/// decoder resolves the actual length and raises `CBKD301_RECORD_TOO_SHORT`
+/// when the payload is genuinely too short.
+///
+/// # Errors
+/// Returns `CBKF221_RDW_UNDERFLOW` naming `record_index` when the payload is
+/// shorter than the fixed record length.
+#[must_use = "handle the payload length validation result"]
+#[inline]
+pub fn validate_payload_length(
+    schema: &Schema,
+    record_index: u64,
+    payload_len: usize,
+) -> Result<()> {
+    if let Some(schema_lrecl) = schema.lrecl_fixed
+        && schema.tail_odo.is_none()
+        && payload_len < schema_lrecl as usize
+    {
+        return Err(Error::new(
+            ErrorCode::CBKF221_RDW_UNDERFLOW,
+            format!(
+                "RDW payload too short: {payload_len} bytes, schema requires {schema_lrecl} bytes"
+            ),
+        )
+        .with_record(record_index));
+    }
+    Ok(())
+}
+
 #[inline]
 fn schema_fixed_prefix(schema: &Schema) -> u32 {
     let mut first_odo_offset = None;

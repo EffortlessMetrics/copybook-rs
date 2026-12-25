@@ -969,7 +969,12 @@ fn process_array_field(
                     options,
                     scratch_buffers,
                 )
-                .map_err(|error| add_zoned_overflow_context(error, field, record_index))?;
+                .map_err(|error| {
+                    // Anchor the failure to this element, not to the array start.
+                    add_zoned_overflow_context(error, field, record_index)
+                        .with_field(field.path.clone())
+                        .with_offset(element_start as u64)
+                })?;
                 if options.preserve_zoned_encoding {
                     collect_array_zoned_encoding_info(field, element_data, options, encoding_acc);
                 }
@@ -3791,19 +3796,11 @@ fn process_rdw_records<R: Read, W: Write>(
             increment_warning_counter();
         }
 
-        // The fixed-length underflow guard only applies to genuinely
-        // fixed-length schemas. For variable-length records driven by a tail
-        // OCCURS DEPENDING ON, `lrecl_fixed` holds the *maximum* allocation
-        // (base prefix + max occurrences), so a valid record shorter than that
-        // maximum must not be rejected here. The ODO-aware record decoder below
-        // resolves the actual length from the counter and still raises
-        // `CBKD301_RECORD_TOO_SHORT` when the payload is genuinely too short.
-        if let Some(schema_lrecl) = schema.lrecl_fixed
-            && schema.tail_odo.is_none()
-            && rdw_record.payload.len() < schema_lrecl as usize
-        {
-            let error = rdw_underflow_error(schema_lrecl, rdw_record.payload.len());
-
+        if let Err(error) = crate::file::rdw::validate_payload_length(
+            schema,
+            record_index,
+            rdw_record.payload.len(),
+        ) {
             summary.note_failure(record_index, &error);
             telemetry::record_error(error.family_prefix());
             if options.strict_mode {
@@ -3870,17 +3867,9 @@ fn process_vb_records<R: Read, W: Write>(
             increment_warning_counter();
         }
 
-        // Same fixed-length underflow guard as the RDW path: it only applies
-        // to genuinely fixed-length schemas. For variable-length records
-        // driven by a tail OCCURS DEPENDING ON, `lrecl_fixed` holds the
-        // *maximum* allocation, so a valid record shorter than that maximum
-        // must not be rejected here.
-        if let Some(schema_lrecl) = schema.lrecl_fixed
-            && schema.tail_odo.is_none()
-            && vb_record.payload.len() < schema_lrecl as usize
+        if let Err(error) =
+            crate::file::rdw::validate_payload_length(schema, record_index, vb_record.payload.len())
         {
-            let error = rdw_underflow_error(schema_lrecl, vb_record.payload.len());
-
             summary.note_failure(record_index, &error);
             telemetry::record_error(error.family_prefix());
             if options.strict_mode {
@@ -3977,12 +3966,9 @@ fn process_vb_records_parallel<R: Read, W: Write>(
             increment_warning_counter();
         }
 
-        if let Some(schema_lrecl) = schema.lrecl_fixed
-            && schema.tail_odo.is_none()
-            && vb_record.payload.len() < schema_lrecl as usize
+        if let Err(error) =
+            crate::file::rdw::validate_payload_length(schema, record_index, vb_record.payload.len())
         {
-            let error = rdw_underflow_error(schema_lrecl, vb_record.payload.len());
-
             summary.note_failure(record_index, &error);
             telemetry::record_error(error.family_prefix());
             if options.strict_mode {
@@ -4046,13 +4032,6 @@ fn process_vb_records_parallel<R: Read, W: Write>(
     })
 }
 
-fn rdw_underflow_error(schema_lrecl: u32, payload_len: usize) -> Error {
-    Error::new(
-        ErrorCode::CBKF221_RDW_UNDERFLOW,
-        format!("RDW payload too short: {payload_len} bytes, schema requires {schema_lrecl} bytes"),
-    )
-}
-
 fn rdw_raw_data(
     record: &crate::record::RDWRecord,
     raw_mode: crate::options::RawMode,
@@ -4113,12 +4092,11 @@ fn process_rdw_records_parallel<R: Read, W: Write>(
             increment_warning_counter();
         }
 
-        if let Some(schema_lrecl) = schema.lrecl_fixed
-            && schema.tail_odo.is_none()
-            && rdw_record.payload.len() < schema_lrecl as usize
-        {
-            let error = rdw_underflow_error(schema_lrecl, rdw_record.payload.len());
-
+        if let Err(error) = crate::file::rdw::validate_payload_length(
+            schema,
+            record_index,
+            rdw_record.payload.len(),
+        ) {
             summary.note_failure(record_index, &error);
             telemetry::record_error(error.family_prefix());
             if options.strict_mode {

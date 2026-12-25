@@ -115,7 +115,25 @@ git diff -- \
 
 Review and, when useful, curate `.changes/v${VERSION}.md` before the final `changie merge`. That version file is the release-note candidate; edits remain explicit and reviewable rather than being regenerated from git history.
 
-When the target version file already exists (for example, a version bump merged ahead of its notes), `changie batch` refuses with "version already exists". In that case, transcribe the pending fragments into the version file in batch format (kind sections in configured order, `- {{.Body}}` bullets), delete the consumed fragment files so `unreleased/` is empty again, and prove the result with `changie merge --dry-run` against `CHANGELOG.md` before merging.
+If a fix lands after the workspace version has been batched, keep the follow-up
+PR free of product changes. Run `changie batch "v${VERSION}" --dry-run` with
+the same explicit version. Keep the existing notes, copy each rendered bullet
+under its matching kind in the version file, and update the heading date.
+Remove only the consumed fragments, retain `.gitkeep`, and run `changie merge`.
+Review the full diff, including the generated changelog.
+
+The late batch check renders the deleted fragments from the base revision with
+Changie. It verifies the exact added bullets by kind and count, the earlier
+bullets, an empty pending directory and the merged version section. Use one
+single-line bullet per fragment. Do not combine this operation with a different
+release. From the committed preparation branch, run the same comparison as CI
+with the current base and head.
+
+```bash
+git diff --name-status --find-renames origin/main HEAD |
+  python3 scripts/ci/changelog_gate.py --base origin/main --head HEAD
+python3 scripts/ci/test_changelog_gate.py
+```
 
 The finished release-preparation PR must leave:
 

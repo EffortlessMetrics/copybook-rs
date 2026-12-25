@@ -130,8 +130,8 @@ fn test_e3_1_basic_digit_zero() {
 
 #[test]
 fn test_e3_1_basic_digit_negative() {
-    // Digit patterns don't support signs, so negative values are encoded as positive
-    test_encode("999", "-123", 0, "123");
+    // The pattern has no sign symbol, so writing "123" would lose the sign
+    test_encode_error("999", "-123", 0, ErrorCode::CBKE501_JSON_TYPE_MISMATCH);
 }
 
 // ===== Zero Suppression Patterns =====
@@ -183,7 +183,8 @@ fn test_e3_1_zero_suppress_zzzzz() {
 
 #[test]
 fn test_e3_1_zero_suppress_zzzzz_zero() {
-    test_encode("ZZZZZ", "0", 0, "    0");
+    // Every digit position is suppressible, so zero is all spaces
+    test_encode("ZZZZZ", "0", 0, "     ");
 }
 
 // ===== Zero Insert Patterns =====
@@ -262,7 +263,7 @@ fn test_e3_1_decimal_zz_99() {
 
 #[test]
 fn test_e3_1_decimal_zz_99_zero() {
-    test_encode("ZZ.99", "0.00", 2, " 0.00");
+    test_encode("ZZ.99", "0.00", 2, "  .00");
 }
 
 #[test]
@@ -473,7 +474,7 @@ fn test_e3_1_edge_zero_value_digit() {
 
 #[test]
 fn test_e3_1_edge_zero_value_z() {
-    test_encode("ZZZ", "0", 0, "  0");
+    test_encode("ZZZ", "0", 0, "   ");
 }
 
 #[test]
@@ -713,9 +714,9 @@ fn test_e3_1_edge_multiple_decimals_in_value() {
 }
 
 #[test]
-fn test_e3_1_edge_scale_mismatch_truncate() {
-    // Value has more decimal places than scale, should truncate
-    test_encode("99.99", "12.3456", 2, "12.34");
+fn test_e3_1_edge_scale_mismatch_excess_decimals() {
+    // Truncating non-zero decimals would change the value
+    test_encode_error("99.99", "12.3456", 2, ErrorCode::CBKE505_SCALE_MISMATCH);
 }
 
 #[test]
@@ -988,8 +989,8 @@ fn test_e3_4_comma_basic() {
 
 #[test]
 fn test_e3_4_comma_zero_suppress() {
-    // Comma with zero suppression - comma preserved before significant digits
-    test_encode("ZZZ,ZZ9", "123", 0, "   ,123");
+    // Comma left of the first significant digit is suppressed too
+    test_encode("ZZZ,ZZ9", "123", 0, "    123");
 }
 
 #[test]
@@ -1025,13 +1026,13 @@ fn test_e3_4_comma_multiple_partial() {
 #[test]
 fn test_e3_4_comma_with_z_multiple() {
     // Multiple commas with zero suppression
-    test_encode("Z,ZZZ,ZZ9", "12345", 0, " , 12,345");
+    test_encode("Z,ZZZ,ZZ9", "12345", 0, "   12,345");
 }
 
 #[test]
 fn test_e3_4_comma_with_z_small_value() {
     // Small value with commas and zero suppression
-    test_encode("ZZZ,ZZ9", "12", 0, "   , 12");
+    test_encode("ZZZ,ZZ9", "12", 0, "     12");
 }
 
 #[test]
@@ -1060,7 +1061,7 @@ fn test_e3_4_slash_with_zero_insert() {
 
 #[test]
 fn test_e3_4_slash_with_z() {
-    // Slash with zero suppression (slashes always display)
+    // Slash with zero suppression, all digits significant
     test_encode("ZZ/ZZ/ZZ", "123199", 0, "12/31/99");
 }
 
@@ -1133,7 +1134,7 @@ fn test_e3_4_comma_large_value() {
 #[test]
 fn test_e3_4_comma_zero_suppression_partial() {
     // Zero suppression with partial value
-    test_encode("Z,ZZZ,ZZ9", "1234", 0, " ,  1,234");
+    test_encode("Z,ZZZ,ZZ9", "1234", 0, "    1,234");
 }
 // ===== E3.6: Currency Symbol ($) Tests =====
 
@@ -1185,7 +1186,7 @@ fn test_e3_6_currency_with_comma() {
 #[test]
 fn test_e3_6_currency_with_comma_small() {
     // Comma becomes space during zero suppression
-    test_encode("$Z,ZZ9.99", "5.67", 2, "$ ,  5.67");
+    test_encode("$Z,ZZ9.99", "5.67", 2, "$    5.67");
 }
 
 #[test]

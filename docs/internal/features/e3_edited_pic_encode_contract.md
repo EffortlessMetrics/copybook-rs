@@ -4,7 +4,7 @@
 **Version:** v0.5.0  
 **Feature:** Edited PIC Encode (E3)  
 **Status:** Implementation in progress  
-**Related Code:** `copybook-codec/src/edited_pic.rs:294-555` (E2 decode reference)
+**Related Code:** `copybook-codec/src/edited_pic.rs`
 
 ---
 
@@ -143,8 +143,11 @@ The encode implementation must maintain symmetry with the existing decode behavi
 - `-ZZZ,ZZ9` - Leading minus with comma
 
 **Behavior:**
-- Comma/slash positions are preserved regardless of digit values
-- Leading zeros before comma/slash are subject to suppression rules
+- An insertion character (`,` `/` `B`) inside or immediately right of a
+  suppression string takes the fill character (space or `*`) until the first
+  significant digit
+- Decode also accepts the literal `,` or `/` there, because releases before
+  0.9.0 wrote it; encode never writes it
 
 ---
 
@@ -185,11 +188,18 @@ The encode implementation must maintain symmetry with the existing decode behavi
 - `$ZZZ9` - Currency with zero suppression
 - `$***9` - Currency with asterisk fill
 - `$ZZZ,ZZ9.99` - Currency with comma and decimal
-- `$$$9` - Floating currency (if supported)
+- `$$$9` - Floating currency
+- `+++9`, `---9` - Floating sign, same rules
 
 **Behavior:**
-- Currency symbol is always displayed
-- For floating currency ($$$9), symbol floats to position of first non-zero digit
+- A single currency symbol is displayed at its fixed position
+- Two or more `$`, `+` or `-` symbols form a floating string of n - 1 digit
+  positions. One symbol is written immediately left of the first significant
+  digit, the first `9`, or the decimal point; everything left of it is blank
+- `,` `/` `B` inside or immediately right of a floating string belong to it
+- A floating `-` is blank for positive values; a floating `+` shows `+` or `-`
+- Decode requires exactly one symbol in that position and rejects repeated or
+  detached symbols (CBKD421, or CBKD422 for a missing `+`/`-`)
 
 ---
 
@@ -252,33 +262,33 @@ The encode implementation must maintain symmetry with the existing decode behavi
 
 | PIC Pattern | Input Value | Expected Output | Notes |
 |-------------|-------------|-----------------|-------|
-| `ZZZ,ZZ9` | 12345 | "12,345" | Comma separator |
-| `ZZZ,ZZ9` | 1234 | "01,234" | Comma with leading zero |
-| `ZZZ,ZZ9` | 123 | "00,123" | Comma with two leading zeros |
-| `ZZZ,ZZ9` | 0 | "   ,  0" | Comma with suppression |
-| `ZZZ/ZZ9` | 12345 | "12/345" | Slash separator |
-| `ZZZ/ZZ9` | 0 | "   /  0" | Slash with suppression |
+| `ZZZ,ZZ9` | 12345 | " 12,345" | Comma separator |
+| `ZZZ,ZZ9` | 1234 | "  1,234" | Comma with leading zeros |
+| `ZZZ,ZZ9` | 123 | "    123" | Suppressed comma |
+| `ZZZ,ZZ9` | 0 | "      0" | Zero, suppressed comma |
+| `ZZZ/ZZ9` | 12345 | " 12/345" | Slash separator |
+| `ZZZ/ZZ9` | 0 | "      0" | Zero, suppressed slash |
 | `000,009` | 12345 | "012,345" | Comma with zero insert |
 | `000/009` | 12345 | "012/345" | Slash with zero insert |
-| `+ZZZ,ZZ9` | 12345 | "+12,345" | Leading plus with comma |
-| `-ZZZ,ZZ9` | -12345 | "-12,345" | Leading minus with comma |
-| `ZZZ,ZZ9.99` | 12345.67 | "12,345.67" | Comma with decimal |
-| `ZZZ,ZZ9.99` | 0.00 | "   ,  0.00" | Zero with comma and decimal |
+| `+ZZZ,ZZ9` | 12345 | "+ 12,345" | Leading plus with comma |
+| `-ZZZ,ZZ9` | -12345 | "- 12,345" | Leading minus with comma |
+| `ZZZ,ZZ9.99` | 12345.67 | " 12,345.67" | Comma with decimal |
+| `ZZZ,ZZ9.99` | 0.00 | "      0.00" | Zero with comma and decimal |
 
 ### E3.5 Test Cases
 
 | PIC Pattern | Input Value | Expected Output | Notes |
 |-------------|-------------|-----------------|-------|
-| `***9` | 123 | "***123" | Asterisk fill |
+| `***9` | 123 | "*123" | Asterisk fill |
 | `***9` | 1 | "***1" | Single digit |
 | `***9` | 0 | "***0" | Zero |
-| `****9` | 123 | "****123" | Four asterisks |
-| `***,**9` | 12345 | "**,***123" | Asterisk with comma |
-| `***,**9` | 1234 | "**,**1234" | Asterisk with comma partial |
-| `***,**9` | 0 | "***,**0" | Zero with comma |
-| `+***9` | 123 | "+***123" | Leading plus with asterisk |
-| `-***9` | -123 | "-***123" | Leading minus with asterisk |
-| `***9.99` | 123.45 | "***123.45" | Asterisk with decimal |
+| `****9` | 123 | "**123" | Four asterisks |
+| `***,**9` | 12345 | "*12,345" | Asterisk with comma |
+| `***,**9` | 1234 | "**1,234" | Asterisk with comma partial |
+| `***,**9` | 0 | "******0" | Zero, suppressed comma |
+| `+***9` | 123 | "+*123" | Leading plus with asterisk |
+| `-***9` | -123 | "-*123" | Leading minus with asterisk |
+| `***9.99` | 123.45 | "*123.45" | Asterisk with decimal |
 | `***9.99` | 0.00 | "***0.00" | Zero with decimal |
 
 ### E3.6 Test Cases
@@ -289,13 +299,15 @@ The encode implementation must maintain symmetry with the existing decode behavi
 | `$999` | 0 | "$000" | Zero with currency |
 | `$ZZZ9` | 123 | "$ 123" | Currency with Z |
 | `$ZZZ9` | 0 | "$   0" | Zero with currency and Z |
-| `$***9` | 123 | "$***123" | Currency with asterisk |
+| `$***9` | 123 | "$*123" | Currency with asterisk |
 | `$***9` | 0 | "$***0" | Zero with currency and asterisk |
-| `$ZZZ,ZZ9.99` | 12345.67 | "$12,345.67" | Currency with comma and decimal |
-| `$ZZZ,ZZ9.99` | 0.00 | "$   ,  0.00" | Zero with full formatting |
-| `$$$9` | 123 | "$123" | Floating currency (if supported) |
-| `$$$9` | 1 | "$  1" | Floating currency single digit |
-| `$$$9` | 0 | "$   0" | Floating currency zero |
+| `$ZZZ,ZZ9.99` | 12345.67 | "$ 12,345.67" | Currency with comma and decimal |
+| `$ZZZ,ZZ9.99` | 0.00 | "$      0.00" | Zero with full formatting |
+| `$$$9` | 123 | "$123" | Floating currency |
+| `$$$9` | 1 | "  $1" | Floating currency single digit |
+| `$$$9` | 0 | "  $0" | Floating currency zero |
+| `$$,$$9.99` | 123.45 | "  $123.45" | Symbol takes the suppressed comma position |
+| `---9` | -5 | "  -5" | Floating minus |
 
 ---
 
@@ -305,6 +317,7 @@ The following patterns are explicitly NOT supported in v0.5.0 and should return 
 
 | Pattern | Reason | Error Code | Error Message Shape |
 |---------|--------|------------|---------------------|
+| `$$$.$$`, `+99+`, `$$ZZ9`, `+$$$+9` | Repeated `$`/`+`/`-` that is not one floating string left of the `9` positions and the decimal point | CBKP051 | "Repeated '$' is supported only as one floating string left of the 9 positions and the decimal point" |
 | `PIC S9(5) EDITED` | SIGN clause not supported for edited PIC | CBKP051 | "SIGN clause not supported with EDITED PIC clause" |
 | `PIC P(5)` | P scaling not supported | CBKP051 | "P scaling not supported in EDITED PIC" |
 | `PIC 9(5)V99` with editing | V in edited patterns not supported | CBKP051 | "V (implicit decimal) not supported in EDITED PIC - use explicit decimal point" |
@@ -328,15 +341,17 @@ The following patterns are explicitly NOT supported in v0.5.0 and should return 
 | `CBKD302_EDITED_PIC_NOT_IMPLEMENTED` | Legacy identifier retained for compatibility; no current encode or decode path emits it | Not emitted | Historical Phase E1/E3 implementation boundary |
 | `CBKD421_EDITED_PIC_INVALID_FORMAT` | Input doesn't match pattern | Error | When input value cannot be encoded to the pattern |
 | `CBKD422_EDITED_PIC_SIGN_MISMATCH` | Sign editing symbol mismatch | Error | When sign handling fails |
+| `CBKE505_SCALE_MISMATCH` | Non-zero decimals beyond the pattern | Error | When truncation would change the value |
+| `CBKE501_JSON_TYPE_MISMATCH` | Negative value, no sign symbol | Error | When the pattern cannot show the sign |
 | `CBKD423_EDITED_PIC_BLANK_WHEN_ZERO` | Field is blank (warning) | Warning | When decoding blank fields (E2 only) |
 
 ### New Error Codes for E3
 
 | Code | Description | Severity | Usage |
 |------|-------------|----------|-------|
-| `CBKP051_UNSUPPORTED_EDITED_PIC` | Unsupported edited PIC token | Error | Reserved for future unsupported patterns (all tokens now supported) |
+| `CBKP051_UNSUPPORTED_EDITED_PIC` | Unsupported edited PIC token | Error | Repeated `$`/`+`/`-` that is not a supported floating string |
 
-**Note (v0.4.2+):** Space (B) insertion is now fully supported in E3.7. This error code is reserved for potential future unsupported tokens.
+**Note (v0.4.2+):** Space (B) insertion is now fully supported in E3.7. CBKP051 is raised when a field with an unsupported repeated-symbol picture is encoded or decoded.
 
 ---
 
@@ -432,15 +447,20 @@ The following patterns are explicitly NOT supported in v0.5.0 and should return 
 
 ### Negative Zero Handling
 - If all digits are '0', sign is forced to Positive
-- This matches E2 decode behavior (lines 546-548 in edited_pic.rs)
+- This matches E2 decode behavior
 
 ### Zero Suppression Edge Cases
-- Last digit in Z pattern is never suppressed (becomes '0')
-- All-zero values: Z pattern produces spaces except last position
+- A `9` or the decimal point ends suppression, so `ZZZ9` shows zero as "   0"
+- Zero in a pattern whose digit positions are all suppressible (`ZZZZ`,
+  `ZZZ.ZZ`, `$$$$`) is all spaces, including any sign or currency symbol; with
+  `*` it is all asterisks except for the decimal point (`***.**`)
+- Leading zeros in the input value ("0012") are not significant
+- Decode rejects a fill character after a digit ("1 2" for `ZZ9`)
 
 ### Scale and Rounding
 - Scale parameter from schema determines decimal placement
-- Rounding behavior must match E2 decode expectations
+- Values are never rounded or truncated: non-zero decimals beyond the scale
+  return CBKE505
 
 ### BLANK WHEN ZERO (Future)
 - Not supported in v0.5.0
@@ -450,8 +470,7 @@ The following patterns are explicitly NOT supported in v0.5.0 and should return 
 
 ## References
 
-- **E2 Decode Implementation:** `copybook-codec/src/edited_pic.rs:294-555`
-- **PicToken Enum:** `copybook-codec/src/edited_pic.rs:14-82`
+- **Decode, encode and PicToken:** `copybook-codec/src/edited_pic.rs`
 - **Error Codes:** Defined in `copybook-codec/src/error.rs`
 - **Schema Format:** See `schemas/copybook-schema.json`
 

@@ -473,8 +473,7 @@ fn encode_z_single() {
 
 #[test]
 fn encode_z_zero_gives_space() {
-    // Single Z: zero suppression still produces the digit "0" (only position)
-    assert_eq!(encode("Z", "0", 0), "0");
+    assert_eq!(encode("Z", "0", 0), " ");
 }
 
 #[test]
@@ -489,8 +488,8 @@ fn encode_zzz_value() {
 
 #[test]
 fn encode_zzzz_zero() {
-    // All-Z with value 0: last digit position still shows '0'
-    assert_eq!(encode("ZZZZ", "0", 0), "   0");
+    // Zero in an all-Z picture is all spaces
+    assert_eq!(encode("ZZZZ", "0", 0), "    ");
 }
 
 #[test]

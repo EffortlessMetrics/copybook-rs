@@ -1,5 +1,9 @@
 .gitattributes text eol=lf
 *.md text eol=lf
+LICENSE text eol=lf
+COPYING text eol=lf
+Cargo.lock text eol=lf
+fixtures/data/simple.bin binary
 *.rs text eol=lf
 *.cpy text eol=lf
 *.sh text eol=lf

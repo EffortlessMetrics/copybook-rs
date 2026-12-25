@@ -15,6 +15,8 @@ the generated publish plan win.
 | Changelog fragments and assembly | `.changie.yaml`, `.changes/`, `CHANGELOG.md` |
 | Publishable package set and order | `cargo run -p xtask -- publish plan` |
 | What the release automation does | `.github/workflows/publish.yml` |
+| Hosted evidence for the release commit | [release_readiness.py](../scripts/ci/release_readiness.py) |
+| Approved tag, source, dependency and toolchain identities | [release_preflight.py](../scripts/ci/release_preflight.py) |
 | What the post-publish smoke proves | `scripts/ci/release_smoke.sh` |
 | Versioning and compatibility policy | [STABILITY_GUARANTEES.md](STABILITY_GUARANTEES.md) |
 
@@ -25,7 +27,7 @@ come from the plan output — never from a hand-maintained list in documentation
 If documentation and the plan disagree, the plan is correct and the
 documentation is stale.
 
-For the current 0.5.x patch and security-release line, the planner preserves
+For the 0.5.x maintenance line, the planner preserves
 the established manifest-driven package set and dependency order. The
 role-aware registry policy is applied to the 0.6 target line, so convergence
 preconditions cannot block a supported 0.5.x release.
@@ -78,25 +80,61 @@ The changelog gate is target-specific rather than global-latest-specific. That
 keeps supported 0.5.x maintenance releases valid after a newer release line has
 already been recorded.
 
+### Hosted checks before tagging
+
+Run **Publish Dry Run** manually on `main` for the selected commit. If path
+filters omitted **Publish Plan Check**, dispatch it on the same commit too.
+If **CI Quick** skipped its test job, run
+`gh workflow run ci-quick.yml --ref main` while `main` still points to that
+commit. Manual dispatch runs the tests even for a documentation-only change.
+Use a checkout of that commit with authenticated, read-only Actions access
+to check the results and record the JSON output in the release ticket.
+
+```bash
+python3 scripts/ci/release_readiness.py --repo EffortlessMetrics/copybook-rs \
+  --sha "$(git rev-parse HEAD)"
+```
+
+The checker resolves the active workflow IDs by their files in the repository.
+For each file it selects the highest run number from pushes or manual runs on
+`main` at that SHA. Both the run and every required job in its latest attempt
+must have completed successfully.
+
+| Workflow | Required evidence |
+| --- | --- |
+| CI Quick | Path classification, the actual test job and its summary. A skipped test is insufficient. |
+| CI | All non-advisory jobs, including each operating system, toolchain and feature combination in the test matrix. |
+| Changelog | Change classification and Changie validation. |
+| Publish Plan Check | Publish plan validation. |
+| Publish Dry Run | Package rehearsal, archive matrix and native archive smoke tests for every [release target](../scripts/ci/release_assets.py). |
+
+Missing, incomplete or unavailable evidence blocks the release. A rerun of
+failed jobs alone can omit successful jobs from the latest attempt. In that
+case rerun the entire workflow on the same commit. A new run or attempt during
+verification also requires another check. Save the source SHA, workflow IDs,
+run IDs and attempt numbers together. These results establish technical
+readiness only. The approved annotated tag remains a separate requirement.
+
 ## Automated release flow
 
 A release is a single automated pipeline driven by
 `.github/workflows/publish.yml`:
 
-1. **Trigger**: push an annotated, signed `v*` tag from `main` (for example
-   `v0.6.0`). Publishing is tag-only; a failed run is retried from that same
-   tag-push workflow run in GitHub Actions rather than through a separate manual
-   dispatch entrance.
-2. **Tag-identity validation**: the tag must match
-   `vMAJOR.MINOR.PATCH[-prerelease]`, must equal `[workspace.package].version`,
-   and the checked-out commit must be the tagged commit. Any mismatch fails the
-   run before anything is published.
-3. **Preflight**: release build of the workspace, workspace tests (excluding
-   `copybook-bench` and `copybook-bdd`), crates.io metadata validation
-   (keywords/categories limits), and packaging spot-checks.
+1. **Trigger**. Push the protected annotated `v*` tag using the recorded
+   approval from the [runbook](RELEASE_RUNBOOK.md). Retry failures from that
+   same tag-push run.
+2. **Hosted evidence**. The read-only `readiness` job repeats the checks above
+   for the checked-out commit. The `publish` job depends on its success.
+3. **Preflight**. Verify the tag, mainline ancestry, approved commit, workspace
+   version, lockfile and clean checkout. Build and test the locked release
+   workspace with the approved compiler, excluding `copybook-bench` and
+   `copybook-bdd` from tests. Validate package metadata and rehearse the
+   registry smoke tests.
 4. **Publish plan**: `xtask publish plan --check` regenerates and validates the
    plan; the JSON plan (package set, order, count, sha256) is archived as a
-   workflow artifact and is the recovery reference for resumes.
+   workflow artifact and is the recovery reference for resumes. Check the
+   plan digest and revalidate the source, lockfile and compiler against the
+   approval before exposing the registry credential.
 5. **Publication**: crates publish in generated dependency order. The publisher
    honors crates.io rate limits (HTTP 429) with backoff derived from the
    registry's retry-after hint, treats an "already exists" response as a
@@ -113,11 +151,11 @@ A release is a single automated pipeline driven by
    Arrow and other experimental adapters are not part of the stable-core
    promise, so this job is non-blocking: a failure produces a follow-up issue,
    not a failed release.
-8. **GitHub release**: created (or updated) only after publication and the
-   blocking smoke pass, with per-crate crates.io/docs.rs links generated from
-   the archived plan. crates.io publication is irreversible; the GitHub release
-   is not, so it comes last. docs.rs links are informational — docs.rs builds
-   asynchronously.
+8. **GitHub release**. Stage a draft after the registry smoke, docs availability
+   check and native builds. Verify each attached archive and checksum before
+   making the release public. The registry receipt, documentation status and
+   archive checks prove separate outcomes. A later failure cannot undo
+   crates.io publication.
 
 The publish job still targets the `production` environment for continuity and
 secrets scoping, but that environment has no required reviewers. The active

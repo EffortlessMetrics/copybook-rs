@@ -39,10 +39,14 @@ class WorkflowLintRoutingTests(unittest.TestCase):
         self.assertIn("**/action.yml", self.patterns)
         self.assertIn("**/action.yaml", self.patterns)
 
-    def test_filter_output_controls_the_job_that_runs_lint(self) -> None:
+    def test_manual_dispatch_runs_checks_even_when_the_path_filter_is_empty(self) -> None:
+        self.assertIn("\n  workflow_dispatch:\n", self.workflow)
         self.assertIn("rust: ${{ steps.filter.outputs.rust }}", self.workflow)
         job = self.workflow.split("\n  test:\n", 1)[1].split("\n  testExpected:", 1)[0]
-        self.assertIn("if: needs.changes.outputs.rust == 'true'", job)
+        self.assertIn(
+            "    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.rust == 'true'\n",
+            job,
+        )
         self.assertIn("uses: jdx/jactionlint@", job)
 
 

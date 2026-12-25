@@ -46,7 +46,7 @@ jobs:
               - '.github/jactionlint.yaml'
 
   test:
-    if: needs.changes.outputs.rust == 'true'
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.rust == 'true'
     needs: changes
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -90,6 +90,8 @@ jobs:
           python3 scripts/ci/test_leak_result.py
           python3 scripts/ci/test_docs_availability.py
           python3 scripts/ci/test_release_path.py
+          python3 scripts/ci/test_release_assets.py
+          python3 scripts/ci/test_release_readiness.py
           python3 scripts/ci/test_check_rustdoc_targets.py
           python3 scripts/ci/test_security_scan_result.py
           python3 scripts/ci/test_e2e_binary_provisioning.py

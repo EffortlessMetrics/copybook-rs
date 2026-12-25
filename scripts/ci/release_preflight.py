@@ -91,6 +91,8 @@ def build_facts(plan_path: str, rustc_version: str, version: str) -> dict[str, s
     release = RUSTC_RE.match(rustc_version)
     if release is None:
         raise Rejected(f"not a stable rustc version: {rustc_version!r}")
+    if release.group(1) != "1.98.1":
+        raise Rejected("compiler differs from the 1.98.1 Publish Dry Run toolchain")
     return {
         "Approved-Plan-SHA256": hashlib.sha256(raw).hexdigest(),
         "Approved-Rustc": release.group(1),

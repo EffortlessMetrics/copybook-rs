@@ -207,6 +207,16 @@ on_exit() {
 
 trap 'on_exit' EXIT
 
+verify_cli_version() {
+  local actual
+  actual="$("$1" --version)"
+  if [ "${actual}" != "copybook ${VERSION}" ]; then
+    printf 'expected copybook %s, got %s\n' "${VERSION}" "${actual}" >&2
+    exit 1
+  fi
+  printf '%s\n' "${actual}"
+}
+
 install_copybook_cli() {
   local features="$1"
   local target_root="$2"
@@ -549,7 +559,7 @@ emit_acceptance_receipt() {
   plan_digest="not-computed"
   if [ "${OPERATOR_BIN:-0}" = "1" ] || [ "${SMOKE_MODE:-registry}" = "local" ]; then
     plan_digest="not-applicable (workspace-assisted execution)"
-  elif (cargo run -q -p xtask -- publish plan --format json > "${RUN_DIR}/plan.json" 2>/dev/null); then
+  elif (cargo run --locked -q -p xtask -- publish plan --format json > "${RUN_DIR}/plan.json" 2>/dev/null); then
     plan_digest="$(sha256_file "${RUN_DIR}/plan.json")"
   fi
   RECEIPT_STATUS="${status}" RECEIPT_END="${SMOKE_END_EPOCH}" \
@@ -594,7 +604,9 @@ receipt = {
     },
     "mode": os.environ.get("SMOKE_MODE", "registry"),
     "execution_kind": ("workspace-assisted (operator COPYBOOK_CLI_BIN)"
-                       if os.environ.get("OPERATOR_BIN") == "1" else "registry-only"),
+                       if os.environ.get("OPERATOR_BIN") == "1" else
+                       "workspace-assisted (local dependencies)"
+                       if os.environ.get("SMOKE_MODE") == "local" else "registry-only"),
     "toolchain": os.environ["RECEIPT_RUSTC"],
     "executable": {
         "path": durable(os.environ.get("COPYBOOK_CLI_BIN", "registry-installed")),
@@ -654,12 +666,12 @@ if [ "${RELEASE_SMOKE_ADVISORY:-0}" = "1" ]; then
   INSTALL_ARROW="${RUN_DIR}/copybook-arrow"
   echo "Installing copybook-cli@${VERSION} (arrow feature, advisory)"
   install_copybook_cli "arrow" "${INSTALL_ARROW}"
-  "${INSTALL_ARROW}/bin/copybook" --version
+  verify_cli_version "${INSTALL_ARROW}/bin/copybook"
 
   INSTALL_AUDIT="${RUN_DIR}/copybook-audit"
   echo "Installing copybook-cli@${VERSION} (audit feature, advisory)"
   install_copybook_cli "audit" "${INSTALL_AUDIT}"
-  "${INSTALL_AUDIT}/bin/copybook" --version
+  verify_cli_version "${INSTALL_AUDIT}/bin/copybook"
   "${INSTALL_AUDIT}/bin/copybook" audit --help >/dev/null
 
   echo "Advisory experimental-adapter smoke completed successfully."
@@ -687,7 +699,7 @@ fi
 # receipt must not infer the execution kind from its presence.
 export COPYBOOK_CLI_BIN OPERATOR_BIN
 
-"${COPYBOOK_CLI_BIN}" --version
+verify_cli_version "${COPYBOOK_CLI_BIN}"
 "${COPYBOOK_CLI_BIN}" --help >/dev/null
 
 emit_smoke_manifest "${PROJECT_DIR}/Cargo.toml" "${SMOKE_MODE}"

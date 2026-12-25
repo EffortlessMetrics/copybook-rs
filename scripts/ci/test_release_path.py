@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import zipfile
 import tempfile
 import textwrap
 import tomllib
@@ -26,6 +27,7 @@ from pathlib import Path
 
 from bash_support import BASH, bash_path
 from docs_availability import check_plan
+from release_assets import TARGETS, names as archive_names
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / "scripts" / "ci"
@@ -159,7 +161,7 @@ class PublishGateTests(ReleaseCase):
                       echo "error: crate ${package}@0.9.0 already exists on crates.io index" >&2
                       exit 101
                     fi
-                    printf '{"name":"%s","vers":"0.9.0","cksum":"%064d"}\\n' "${package}" 0 \\
+                    printf '{"name":"%s","vers":"0.9.0","yanked":false,"cksum":"%064d"}\\n' "${package}" 0 \\
                       > "${INDEX}/${package}"
                     ;;
                   package)
@@ -351,11 +353,11 @@ class PublishGateTests(ReleaseCase):
     def test_another_compiler(self) -> None:
         self.tag(self.approval())
         self.rustc = "rustc 1.99.0 (000000000 2026-10-15)"
-        self.assert_rejected("Approved-Rustc is 1.98.1, but this build has 1.99.0")
+        self.assert_rejected("compiler differs from the 1.98.1 Publish Dry Run toolchain")
 
     def published(self, package: str, source: str) -> None:
         checksum = hashlib.sha256(source.encode()).hexdigest()
-        line = json.dumps({"name": package, "vers": "0.9.0", "cksum": checksum}, separators=(",", ":"))
+        line = json.dumps({"name": package, "vers": "0.9.0", "yanked": False, "cksum": checksum}, separators=(",", ":"))
         (self.index / package).write_text(line + "\n", newline="\n")
 
     def test_resume_skips_a_crate_from_the_same_source(self) -> None:
@@ -375,6 +377,38 @@ class PublishGateTests(ReleaseCase):
         self.assertNotIn("cargo publish --locked -p demo-cli", self.called("cargo"))
 
 
+class SmokeIdentityTests(ReleaseCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.receipt = self.tmp / "receipt.json"
+        write_stub(self.stubs, "rustc", "echo rustc")
+        # Stop at --help so no facade build or live installation is needed.
+        write_stub(self.stubs, "copybook", 'test "$1" = --version || exit 44\necho "copybook $FAKE_VERSION"')
+        write_stub(self.stubs, "cargo", 'test "$1" = install || exit 99\nmkdir -p "$5/bin"\ncp "$FAKE_BIN" "$5/bin/copybook"')
+
+    def smoke(self, version: str, operator: bool) -> subprocess.CompletedProcess[str]:
+        binary = (self.stubs / "copybook").as_posix()
+        return self.run_script(
+            f'bash "{(SCRIPTS / "release_smoke.sh").as_posix()}" v0.9.0',
+            self.tmp, RELEASE_SMOKE_DEPS="local", RELEASE_SMOKE_ADVISORY="0",
+            RECEIPT_OUT=self.receipt.as_posix(), FAKE_BIN=binary, FAKE_VERSION=version,
+            COPYBOOK_CLI_BIN=binary if operator else "",
+        )
+
+    def test_rejects_stale_operator_binary(self) -> None:
+        result = self.smoke("0.9.01", True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("expected copybook 0.9.0, got copybook 0.9.01", result.stderr)
+
+    def test_local_dependencies_are_workspace_assisted_with_installed_cli(self) -> None:
+        result = self.smoke("0.9.0", False)
+        self.assertEqual(result.returncode, 44, result.stderr)
+        receipt = json.loads(self.receipt.read_bytes())
+        self.assertEqual(receipt["execution_kind"], "workspace-assisted (local dependencies)")
+        self.assertEqual(receipt["mode"], "local")
+        self.assertFalse(receipt["completed"])
+
+
 class CompletionTests(ReleaseCase):
     """Release notes, archives and the final success message."""
 
@@ -385,27 +419,15 @@ class CompletionTests(ReleaseCase):
             self.stubs,
             "gh",
             'echo "gh $*" >> "${CALLS}"\n'
-            f'if [[ " $* " == *" --json assets "* ]]; then cat "{listing.as_posix()}"; fi',
+            f'if [[ " $* " == *" --json assets "* ]]; then cat "{listing.as_posix()}"; fi\n'
+            'if [[ " $* " == *" --json isDraft "* ]]; then echo true; fi',
         )
 
-    def complete(self, assets: list[str]) -> subprocess.CompletedProcess[str]:
-        self.gh_stub(assets)
-        return self.run_script(
-            script("notify-success", "Require every binary asset on the release"), self.tmp
-        )
-
-    def test_success_requires_every_archive_and_checksum(self) -> None:
-        expected = [
-            f"copybook-0.9.0-{triple}.tar.gz{suffix}" for triple in TRIPLES for suffix in ("", ".sha256")
-        ]
-        result = self.complete(expected)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        for absent in expected:
-            with self.subTest(absent):
-                result = self.complete([asset for asset in expected if asset != absent])
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn(f"missing {absent}\n", result.stderr)
-        self.assertNotEqual(self.complete([]).returncode, 0)
+    def test_finalizer_precedes_notification(self) -> None:
+        self.assertIn("release_assets.py finish", step("notify-success", "Require every binary asset on the release"))
+        self.assertIn("attached-binaries", JOBS["notify-success"])
+        self.assertNotIn("--clobber", WORKFLOW)
+        self.assertIn("--draft --verify-tag", step("github-release", "Create GitHub Release"))
 
     def test_release_notes_name_every_archive(self) -> None:
         self.gh_stub([])
@@ -429,7 +451,8 @@ class CompletionTests(ReleaseCase):
             self.assertIn(f"`{triple}`", notes)
 
     def test_archive_carries_binary_and_license_texts(self) -> None:
-        for triple, binary in ((TRIPLES[0], "copybook"), (TRIPLES[3], "copybook.exe")):
+        for triple in TRIPLES:
+            filename, binary = archive_names("0.9.0", triple)
             with self.subTest(triple):
                 (self.tmp / binary).write_bytes(b"binary")
                 command = " ".join(
@@ -437,9 +460,15 @@ class CompletionTests(ReleaseCase):
                 )
                 result = self.run_script(command, self.tmp)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                with tarfile.open(self.tmp / f"copybook-0.9.0-{triple}.tar.gz") as archive:
-                    names = archive.getnames()
-                    self.assertEqual(archive.extractfile("LICENSE").read(), (ROOT / "LICENSE").read_bytes())
+                path = self.tmp / filename
+                if filename.endswith(".zip"):
+                    with zipfile.ZipFile(path) as archive:
+                        names = archive.namelist()
+                        self.assertEqual(archive.read("LICENSE"), (ROOT / "LICENSE").read_bytes())
+                else:
+                    with tarfile.open(path) as archive:
+                        names = archive.getnames()
+                        self.assertEqual(archive.extractfile("LICENSE").read(), (ROOT / "LICENSE").read_bytes())
                 self.assertEqual(
                     sorted(names),
                     sorted([binary, "README.md", "LICENSE", "COPYING", "THIRD_PARTY_NOTICES.md"]),
@@ -482,7 +511,11 @@ class WorkflowWiringTests(unittest.TestCase):
         self.assertIn("    defaults:\n      run:\n        shell: bash\n", job)
         self.assertIsNone(re.search(r"(?m)^      shell:", job))
         self.assertIn("ref: ${{ needs.publish.outputs.commit }}", job)
-        self.assertCountEqual(re.findall(r"(?m)^ +triple: (\S+)$", job), TRIPLES)
+        self.assertCountEqual(TARGETS, TRIPLES)
+        self.assertIn("fromJSON(needs.publish.outputs.matrix)", job)
+        self.assertIn("release_assets.py matrix", JOBS["publish"])
+        self.assertIn("needs: readiness", JOBS["publish"])
+        self.assertIn("release_readiness.py", JOBS["readiness"])
 
     def test_binaries_use_the_approved_compiler_and_leave_the_source_clean(self) -> None:
         # No later step compares the compiler of the binaries with the approval.

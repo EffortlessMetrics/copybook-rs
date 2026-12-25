@@ -28,7 +28,7 @@ HELPER = ROOT / "scripts" / "ci" / "crates_index_ready.sh"
 def entry(*versions: str) -> str:
     # Compact separators, matching real sparse-index files.
     return "".join(
-        json.dumps({"name": "demo", "vers": v, "cksum": "0" * 64}, separators=(",", ":"))
+        json.dumps({"name": "demo", "vers": v, "yanked": False, "cksum": "0" * 64}, separators=(",", ":"))
         + "\n"
         for v in versions
     )
@@ -84,7 +84,7 @@ def make_curl_sequence(tmp: Path, bodies: list[str | None]) -> Path:
         f"n=$(cat {state.as_posix()})\n"
         f"echo $((n + 1)) > {state.as_posix()}\n"
         "i=0\n"
-        + "".join(f'[ "$n" -eq {k} ] && printf %s {b!r} && exit 0\n' for k, b in enumerate(bodies) if b is not None)
+        + "".join(f'[ "$n" -eq {k} ] && printf %s {shlex.quote(b)} && exit 0\n' for k, b in enumerate(bodies) if b is not None)
         + "exit 22\n",
         newline="\n",
     )
@@ -101,6 +101,19 @@ class IndexReadinessTests(unittest.TestCase):
             write_index(idx, "demo", entry("0.8.0", "0.8.1"))
             proc = run_helper("probe_package_version", ["demo", "0.8.1"], idx)
         self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_yanked_or_ambiguous_version_is_not_ready(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            idx = Path(tmp) / "index"
+            available = entry("0.8.1")
+            yanked = available.replace("false", "true")
+            for body in (entry("0.8.0") + yanked, yanked + available,
+                         available.replace("false", '"false"'), available.replace('"yanked":false,', ""),
+                         available.replace("demo", "another")):
+                with self.subTest(body=body):
+                    write_index(idx, "demo", body)
+                    proc = run_helper("probe_package_version", ["demo", "0.8.1"], idx)
+                    self.assertEqual(proc.returncode, 1, proc.stderr)
 
     def test_absent_version_is_not_ready(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

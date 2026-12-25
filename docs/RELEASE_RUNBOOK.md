@@ -210,9 +210,18 @@ The workflow installs the approved compiler release, so a newer patch release
 does not invalidate a candidate. The binary jobs build the approved commit with
 the same compiler and with `--locked`.
 
-Two points remain manual. The workflow does not read check runs, because its
-token has no permission to do so: confirm in section 2 that the required CI runs
-succeeded on the exact commit. The lockfile digest covers workspace builds and
+The read-only readiness job verifies the selected main workflows before the
+production job starts. It has only Actions and contents read access. Keep
+the identities in the release ticket, including the manual Publish Dry Run
+for the exact main commit. Use the same Rust 1.98.1 release as the dry run. Dispatch that run with
+`gh workflow run publish-dry-run.yml --ref main`. It packages the plan and
+smokes the native archives on all four target runners. If a path-filtered
+Publish Plan Check did not run on that commit, dispatch it on main too.
+Recheck `git rev-parse HEAD` against the selected main SHA and run
+`python3 scripts/ci/release_readiness.py --sha "$(git rev-parse HEAD)" --repo EffortlessMetrics/copybook-rs`
+before recording the approval.
+
+The lockfile digest covers workspace builds and
 the binaries. Each `cargo publish --locked` also resolves its own package
 against the registry, where earlier crates of the plan now exist; the root
 lockfile does not prove what a downstream consumer will resolve.
@@ -300,8 +309,8 @@ both as release assets: the release is the durable archive, independent of
 Actions retention.
 
 Completion states are distinct — published, accepted, docs available,
-archived, closed — and each is recorded, none inferred. The release notes
-embed the acceptance and docs states (see the `github-release` job).
+archived, closed — and each is recorded, none inferred. The draft notes
+record acceptance and documentation. Pending documentation blocks promotion.
 
 Retrieve the record after the local run directory is gone and after
 Actions retention expires:
@@ -322,32 +331,48 @@ retagging, or a yank.
 
 ## 6c) Prebuilt CLI binaries
 
-The `release-binaries` publish job builds `copybook-cli` in release mode
-for four triples — `x86_64-unknown-linux-gnu` (ubuntu),
-`aarch64-apple-darwin` (macOS Apple Silicon), `x86_64-apple-darwin`
-(macOS Intel), `x86_64-pc-windows-msvc` (Windows) — and
-attaches `copybook-<version>-<triple>.tar.gz` plus `.sha256` to the GitHub
-release after `github-release` creates it. Each archive holds the executable,
-`README.md`, `LICENSE`, `COPYING` and `THIRD_PARTY_NOTICES.md`. Every target,
-Windows included, uses `.tar.gz`; there is no ZIP and no aggregate
-`SHA256SUMS`. Each leg packages with
-`scripts/ci/package_binaries.sh`, verifies the checksum, extracts, and
-smokes its own binary (`--version`, `explain`, `doctor` and `decode` over
-the bundled demo fixtures) before `gh release upload --clobber`.
+The target list in [release_assets.py](../scripts/ci/release_assets.py)
+drives the rehearsal and the tag build. The Linux x86_64 and macOS Intel
+and Apple Silicon archives use tar.gz. Windows x86_64 uses ZIP. Each
+archive contains the executable, README, LICENSE, COPYING and third-party
+notices. The release carries a checksum beside each archive and an aggregate
+`SHA256SUMS`.
 
-Verify an asset after download:
+On Linux, verify the archives in an empty directory before installation.
 
 ```bash
-TAG="vX.Y.Z"
-gh release download "${TAG}" --pattern 'copybook-*.tar.gz*'
-sha256sum -c copybook-*.tar.gz.sha256
+TAG=v0.9.0
+gh release download "$TAG" --repo EffortlessMetrics/copybook-rs \
+  --pattern 'copybook-*.tar.gz*' --pattern 'copybook-*.zip*' --pattern SHA256SUMS
+sha256sum -c SHA256SUMS
+for sidecar in *.sha256; do sha256sum -c "$sidecar"; done
+tar -xzf copybook-0.9.0-x86_64-unknown-linux-gnu.tar.gz
+./copybook --version
 ```
 
-A failed binaries leg never blocks or reopens publication: rerun the
-failed matrix legs from the publish workflow run. Missing legs stay
-missing (and visible) until rerun; the release notes name the intended
-matrix regardless. `notify-success` reports success only after every leg has
-passed and all four archives and their checksums are on the release.
+On Windows, use the ZIP after comparing both checksum records.
+
+```powershell
+$zip = 'copybook-0.9.0-x86_64-pc-windows-msvc.zip'
+gh release download v0.9.0 --repo EffortlessMetrics/copybook-rs --pattern "$zip*" --pattern SHA256SUMS
+$line = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant() + '  ' + $zip
+if ((Get-Content -LiteralPath "$zip.sha256") -cne $line -or (Get-Content SHA256SUMS) -cnotcontains $line) { throw 'Checksum mismatch' }
+Expand-Archive -LiteralPath $zip -DestinationPath .\copybook-cli
+.\copybook-cli\copybook.exe --version
+```
+
+The tagged workflow retains the verified builds as transport artifacts,
+stages a draft and downloads the attached bytes on each native runner.
+The demo conversion must match the explicit expected values outside the
+checkout. Completion requires all four attached smoke receipts, a matching
+plan, registry-only acceptance and ready documentation. The workflow reads
+back the published evidence before promoting the draft. Retrieve
+`completion-v0.9.0.json` alongside the acceptance and docs receipts.
+
+Use **Re-run failed jobs** to resume pending docs or a missing native
+result. Reuse the retained builds. Upload skips an existing asset only after
+a byte comparison. A conflict stops the run for investigation. Leave the
+draft incomplete until all required receipts are available.
 
 ---
 

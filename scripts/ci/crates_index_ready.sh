@@ -15,9 +15,9 @@
 #
 # Usage:
 #   probe_package_version <package> <version>
-#     exit 0  exact version is listed for the package
+#     exit 0  exact version is listed and not yanked
 #     exit 1  reachable index, exact version not listed (absent, different
-#             version, or malformed entry) — readiness unconfirmed
+#             version, yanked version, or malformed entry) — readiness unconfirmed
 #     exit 2  lookup/tool failure (index unreachable, curl missing/failed
 #             for transport reasons) — readiness unknown. A crate's first
 #             publish also looks like this: the index answers 404 until the
@@ -59,6 +59,7 @@ probe_package_version() {
   local version="$2"
   local path
   local body
+  INDEX_ENTRY=""
   if ! path="$(index_path_for "${package}")"; then
     printf 'probe: refusing empty package name\n' >&2
     return 2
@@ -71,17 +72,26 @@ probe_package_version() {
     printf 'probe: empty index entry for %s\n' "${package}" >&2
     return 1
   fi
-  # Sparse-index entries are newline-delimited JSON objects, one per version,
-  # each carrying a "vers" field. Match the exact version string only: a
-  # prefix or substring match (e.g. 0.8.1 vs 0.8.10) is not readiness.
-  # Dots are escaped so the version cannot act as a regex; surrounding
-  # whitespace is tolerated because only the version string is exact.
-  local version_pattern
-  version_pattern="$(printf '%s' "${version}" | sed 's/\./\\./g')"
-  if INDEX_ENTRY="$(printf '%s\n' "${body}" | grep -E "\"vers\"[[:space:]]*:[[:space:]]*\"${version_pattern}\"")"; then
+  # Cargo cannot resolve a yanked version for a new dependency. Bind the
+  # checksum to the same unique, available package/version row on resume.
+  if INDEX_ENTRY="$(printf '%s\n' "${body}" | python3 -c '
+import json
+import sys
+
+package, version = sys.argv[1:]
+try:
+    rows = [json.loads(line) for line in sys.stdin]
+except ValueError:
+    sys.exit(1)
+matches = [row for row in rows if isinstance(row, dict)
+           and row.get("name") == package and row.get("vers") == version]
+if len(matches) != 1 or matches[0].get("yanked") is not False:
+    sys.exit(1)
+print(json.dumps(matches[0]))
+' "${package}" "${version}")"; then
     return 0
   fi
-  printf 'probe: %s@%s not listed in index entry\n' "${package}" "${version}" >&2
+  printf 'probe: %s@%s missing, yanked or invalid in index\n' "${package}" "${version}" >&2
   return 1
 }
 

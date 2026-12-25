@@ -3,11 +3,6 @@ name: Publish Dry Run
 
 on:
   workflow_dispatch:
-    inputs:
-      tag:
-        description: 'Tag to test (e.g., v0.3.1)'
-        required: false
-        type: string
 
 permissions:
   contents: read
@@ -17,6 +12,49 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  matrix:
+    name: Archive matrix
+    runs-on: ubuntu-latest
+    outputs:
+      targets: ${{ steps.targets.outputs.matrix }}
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+    - id: targets
+      run: |
+        matrix="$(python3 scripts/ci/release_assets.py matrix)"
+        echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  native:
+    name: Native archive (${{ matrix.triple }})
+    needs: matrix
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.matrix.outputs.targets) }}
+    runs-on: ${{ matrix.runner }}
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+    - uses: Swatinem/rust-cache@v2
+      with:
+        key: release-binaries-${{ matrix.triple }}
+    - name: Smoke the native archive outside the checkout
+      shell: bash
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+        rustup toolchain install 1.98.1 --profile minimal --target "${{ matrix.triple }}" --no-self-update
+        export RUSTUP_TOOLCHAIN=1.98.1
+        bash scripts/ci/witness_toolchain.sh 1.98.1
+        cargo build --locked --release -p copybook-cli --target "${{ matrix.triple }}"
+        version="$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+        python scripts/ci/release_assets.py package --version "$version" --triple "${{ matrix.triple }}" \
+          --bindir "target/${{ matrix.triple }}/release" --dir dist
+        python scripts/ci/release_assets.py smoke --version "$version" --triple "${{ matrix.triple }}" --dir dist
+        git diff --exit-code
+
   publish-dry-run:
     name: Publish Dry Run
     runs-on: ubuntu-latest
@@ -24,9 +62,14 @@ jobs:
     - uses: actions/checkout@v7
       with:
         fetch-depth: 0
-        ref: ${{ inputs.tag || github.ref }}
+        ref: ${{ github.sha }}
 
-    - uses: dtolnay/rust-toolchain@stable
+    - name: Install the rehearsal compiler
+      run: |
+        rustup toolchain install 1.98.1 --profile minimal --no-self-update
+        echo "RUSTUP_TOOLCHAIN=1.98.1" >> "$GITHUB_ENV"
+    - name: Witness the rehearsal compiler
+      run: bash scripts/ci/witness_toolchain.sh 1.98.1
 
     - uses: Swatinem/rust-cache@v2
       with:
@@ -34,7 +77,7 @@ jobs:
 
     - name: Verify ref context
       run: |
-        echo "Testing publish preflight for ref: ${{ inputs.tag || github.ref_name }}"
+        echo "Testing publish preflight for ref: ${{ github.sha }}"
         git rev-parse HEAD
         git describe --tags --always
 

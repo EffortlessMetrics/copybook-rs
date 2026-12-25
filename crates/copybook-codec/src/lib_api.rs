@@ -1126,9 +1126,6 @@ fn process_array_field_with_scratch(
     Ok(())
 }
 
-<<<<<<< HEAD
-/// Scratch buffers of either decode traversal, for reading ODO counters
-=======
 /// Record-relative offset of the first array element that a payload of
 /// `available` bytes does not hold in full.
 fn first_missing_element_offset(field: &copybook_core::Field, available: usize) -> u64 {
@@ -1139,7 +1136,6 @@ fn first_missing_element_offset(field: &copybook_core::Field, available: usize) 
 }
 
 /// Scratch storage available while an array's element count is resolved
->>>>>>> fix/090-codec-aux
 enum ArrayScratch<'a> {
     Optional(&'a mut Option<crate::memory::ScratchBuffers>),
     Direct(&'a mut crate::memory::ScratchBuffers),
@@ -1169,30 +1165,17 @@ fn resolve_array_count(
                 }
                 ArrayScratch::Direct(value) => value,
             };
-<<<<<<< HEAD
             let counter_field =
                 find_counter_field(counter_path, &field.path, siblings, &schema.fields)?;
             let counter_value = read_counter_field(
                 counter_field,
                 counter_path,
-=======
-            let counter_field = find_field_by_path(all_fields, counter_path)?;
-            // An unusable counter is the counter's fault, so the error names
-            // it rather than the array whose length it was meant to give.
-            let counter_value = read_counter_field(
-                counter_path,
-                counter_field,
->>>>>>> fix/090-codec-aux
                 data,
                 options,
                 scratch,
                 record_index,
-<<<<<<< HEAD
-            )?;
-=======
             )
             .map_err(|error| with_field_identity(error, counter_field))?;
->>>>>>> fix/090-codec-aux
             let validation_context = crate::odo_redefines::OdoValidationContext {
                 field_path: field.path.clone(),
                 counter_path: counter_path.clone(),
@@ -1221,7 +1204,6 @@ fn resolve_array_count(
     }
 }
 
-<<<<<<< HEAD
 /// Whether `array` is the ODO array that `tail` describes.
 ///
 /// `tail` records a bare name, which arrays of several records can share. The
@@ -1273,21 +1255,11 @@ fn find_counter_field<'a>(
 fn read_counter_field(
     counter_field: &copybook_core::Field,
     counter_path: &str,
-=======
-/// Read the value of a counter field for ODO arrays
-fn read_counter_field(
-    counter_path: &str,
-    counter_field: &copybook_core::Field,
->>>>>>> fix/090-codec-aux
     data: &[u8],
     options: &DecodeOptions,
     scratch: &mut crate::memory::ScratchBuffers,
     record_index: u64,
 ) -> Result<u32> {
-<<<<<<< HEAD
-=======
-    // Read the counter field value
->>>>>>> fix/090-codec-aux
     let field_start = counter_field.offset as usize;
     let field_end = field_start + counter_field.len as usize;
 
@@ -2450,7 +2422,6 @@ fn validate_redefines_views(
     Ok(())
 }
 
-<<<<<<< HEAD
 fn contains_redefines(field: &copybook_core::Field) -> bool {
     field.redefines_of.is_some() || field.children.iter().any(contains_redefines)
 }
@@ -2480,22 +2451,6 @@ fn redefines_clusters(fields: &[copybook_core::Field]) -> Vec<Vec<&copybook_core
         clusters.push(owner.into_iter().chain([view]).collect());
     }
     clusters
-=======
-/// Whether the schema still holds its tail ODO array.
-///
-/// A projection can leave the array out while the schema keeps recording that
-/// the layout ends in one; there is then no array to validate.
-fn holds_tail_odo_array(schema: &Schema, tail_odo: &copybook_core::TailODO) -> bool {
-    let array_name = tail_odo
-        .array_path
-        .rsplit('.')
-        .next()
-        .unwrap_or(&tail_odo.array_path);
-    schema.all_fields().into_iter().any(|field| {
-        matches!(field.occurs, Some(copybook_core::Occurs::ODO { .. }))
-            && field.name.eq_ignore_ascii_case(array_name)
-    })
->>>>>>> fix/090-codec-aux
 }
 
 /// Validate ODO encoding constraints for direct `lib_api` encoding.
@@ -2508,26 +2463,6 @@ fn validate_lib_api_odo_encoding(
         return Ok(());
     };
 
-<<<<<<< HEAD
-=======
-    if !holds_tail_odo_array(schema, tail_odo) {
-        return Ok(());
-    }
-
-    let fields_value = json_value.get("fields").unwrap_or(json_value);
-
-    let has_wrapper = json_value.get("fields").is_some();
-    if !fields_value.is_object() {
-        if has_wrapper {
-            return Err(Error::new(
-                ErrorCode::CBKE501_JSON_TYPE_MISMATCH,
-                "`fields` must be a JSON object",
-            ));
-        }
-        return Ok(());
-    }
-
->>>>>>> fix/090-codec-aux
     let array_field =
         crate::odo_redefines::find_field_by_path_or_unique_name(schema, &tail_odo.array_path)
             .ok_or_else(|| {

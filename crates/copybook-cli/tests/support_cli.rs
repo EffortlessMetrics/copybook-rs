@@ -352,7 +352,7 @@ fn support_advise_missing_file_is_typed_error() {
 #[test]
 fn support_advise_renames_reports_supported_with_limits() {
     let copybook = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/copybooks/renames_r4_redefines.cpy");
+        .join("../../fixtures/copybooks/renames_r6_level88.cpy");
     let output = Command::new(env!("CARGO_BIN_EXE_copybook"))
         .args([
             "support",
@@ -375,6 +375,33 @@ fn support_advise_renames_reports_supported_with_limits() {
             .iter()
             .any(|s| s["scenario_id"] == "struct.renames.r1_r3"),
         "expected renames scenario, got: {value}"
+    );
+}
+
+#[test]
+fn support_advise_renames_over_nested_redefines_is_invalid() {
+    // docs/RENAMES_R4_R6.md rejects this R4 copybook with CBKS609 while the
+    // feature flag is off. The nested form used to slip past that check.
+    let copybook = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/copybooks/renames_r4_redefines.cpy");
+    let output = Command::new(env!("CARGO_BIN_EXE_copybook"))
+        .args([
+            "support",
+            "--advise",
+            &copybook.to_string_lossy(),
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("failed to execute command");
+
+    assert_eq!(output.status.code(), Some(3));
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .expect("support --advise --format json should emit valid JSON");
+    assert_eq!(value["verdict"], "invalid-input");
+    assert_eq!(
+        value["scenarios"][0]["error_identity"],
+        "CBKS609_RENAME_OVER_REDEFINES"
     );
 }
 

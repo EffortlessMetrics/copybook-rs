@@ -1174,7 +1174,8 @@ fn parse_two_field_copybook_has_correct_field_count() -> TestResult<()> {
 
     assert!(output.status.success());
     let json: serde_json::Value = serde_json::from_slice(&output.stdout)?;
-    let fields = json["fields"].as_array().unwrap();
+    assert_eq!(json["fields"].as_array().unwrap().len(), 1);
+    let fields = json["fields"][0]["children"].as_array().unwrap();
     assert_eq!(fields.len(), 2);
     assert_eq!(fields[0]["name"], "NAME");
     assert_eq!(fields[1]["name"], "AMOUNT");

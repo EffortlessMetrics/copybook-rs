@@ -389,14 +389,33 @@ fn is_digit_position(pattern: &[PicToken], run: Option<FloatingRun>, idx: usize)
     }
 }
 
+/// Whether the token at `idx` is a `0` with `Z` or `*` still to come before the
+/// next `9` or decimal point. Such a `0` does not end zero suppression.
+fn is_suppressible_zero_insert(pattern: &[PicToken], idx: usize) -> bool {
+    pattern[idx] == PicToken::ZeroInsert
+        && pattern[idx..]
+            .iter()
+            .find(|token| {
+                matches!(
+                    token,
+                    PicToken::Digit
+                        | PicToken::ZeroSuppress
+                        | PicToken::AsteriskFill
+                        | PicToken::DecimalPoint
+                )
+            })
+            .is_some_and(|token| matches!(token, PicToken::ZeroSuppress | PicToken::AsteriskFill))
+}
+
 /// Image of zero when every digit position can be suppressed: all spaces, or
 /// all asterisks except for the decimal point. Signs and currency are replaced
 /// too. `None` when the pattern always shows a digit.
 fn fully_suppressed_zero(pattern: &[PicToken], run: Option<FloatingRun>) -> Option<String> {
-    if pattern
-        .iter()
-        .any(|token| matches!(token, PicToken::Digit | PicToken::ZeroInsert))
-        || !(0..pattern.len()).any(|idx| is_digit_position(pattern, run, idx))
+    if pattern.iter().enumerate().any(|(idx, token)| match token {
+        PicToken::Digit => true,
+        PicToken::ZeroInsert => !is_suppressible_zero_insert(pattern, idx),
+        _ => false,
+    }) || !(0..pattern.len()).any(|idx| is_digit_position(pattern, run, idx))
     {
         return None;
     }
@@ -514,11 +533,12 @@ pub fn decode_edited_numeric(
 
         let input_char = input_chars[input_idx];
 
-        // Floating string, up to the first digit: blanks, then one symbol
+        // Floating string, up to the first digit: blanks, then one symbol.
+        // A `9` always shows a digit, so it is never part of the string.
         if let Some(run) = run
             && pattern_idx >= run.first
             && suppression != Suppression::Ended
-            && !matches!(token, PicToken::DecimalPoint)
+            && !matches!(token, PicToken::Digit | PicToken::DecimalPoint)
             && !input_char.is_ascii_digit()
         {
             let is_symbol = input_char == run.symbol || (run.symbol == '+' && input_char == '-');
@@ -549,7 +569,9 @@ pub fn decode_edited_numeric(
 
         if is_digit_position(pattern, run, pattern_idx) {
             if input_char.is_ascii_digit() {
-                suppression = end_suppression(suppression, run, input_idx)?;
+                if input_char != '0' || !is_suppressible_zero_insert(pattern, pattern_idx) {
+                    suppression = end_suppression(suppression, run, input_idx)?;
+                }
                 digits.push(input_char);
             } else if input_char == ' ' || input_char == '*' {
                 // Fill characters stand for leading zeros only
@@ -559,7 +581,13 @@ pub fn decode_edited_numeric(
                         format!("Expected digit but found '{input_char}' at position {input_idx}"),
                     ));
                 }
-                if input_char == '*' && !matches!(token, PicToken::AsteriskFill) {
+                // A `0` right of a `*` string shares its fill character
+                let asterisk_allowed = match token {
+                    PicToken::AsteriskFill => true,
+                    PicToken::ZeroInsert => suppression == Suppression::Filled('*'),
+                    _ => false,
+                };
+                if input_char == '*' && !asterisk_allowed {
                     return Err(Error::new(
                         ErrorCode::CBKD421_EDITED_PIC_INVALID_FORMAT,
                         format!("Unexpected asterisk at position {input_idx}"),
@@ -966,13 +994,12 @@ pub fn encode_edited_numeric(
 
         // The first significant digit or the decimal point ends suppression
         // and puts the floating symbol in the position just before it.
-        if !significant
-            && (digit != 0
-                || matches!(
-                    token,
-                    PicToken::Digit | PicToken::ZeroInsert | PicToken::DecimalPoint
-                ))
-        {
+        let suppressible_zero_insert = is_suppressible_zero_insert(pattern, idx);
+        let always_shown = matches!(
+            token,
+            PicToken::Digit | PicToken::ZeroInsert | PicToken::DecimalPoint
+        ) && !suppressible_zero_insert;
+        if !significant && (digit != 0 || always_shown) {
             significant = true;
             if let Some(run) = run {
                 result.pop();
@@ -983,6 +1010,9 @@ pub fn encode_edited_numeric(
         if is_digit {
             if significant {
                 result.push(char::from(b'0' + digit));
+            } else if suppressible_zero_insert {
+                // Left of the suppression string a `0` is written as is
+                result.push(fill.unwrap_or('0'));
             } else {
                 let fill_char = if *token == PicToken::AsteriskFill {
                     '*'

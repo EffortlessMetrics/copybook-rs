@@ -64,7 +64,7 @@ The encode implementation must maintain symmetry with the existing decode behavi
 | `Digit` | `9` | Numeric digit placeholder |
 | `DecimalPoint` | `.` | Decimal point separator |
 | `ZeroSuppress` | `Z` | Replace leading zeros with spaces |
-| `ZeroInsert` | `0` | Always display '0' for each position |
+| `ZeroInsert` | `0` | Display '0' for each position, or the fill character inside a `Z`/`*` string |
 | `LeadingPlus` | `+` | Leading plus sign (positive values) |
 | `LeadingMinus` | `-` | Leading minus sign (negative values) |
 
@@ -75,6 +75,13 @@ The encode implementation must maintain symmetry with the existing decode behavi
 - `0009` - Zero insert
 - `+999` - Leading plus
 - `-999` - Leading minus
+
+**Behavior:**
+- A `0` does not end zero suppression while a `Z` or `*` still follows it before
+  the next `9` or the decimal point: left of the suppression string it is
+  written as `0`, inside the string it takes the fill character
+- Decode also accepts a literal `0` inside the string, because releases before
+  0.9.0 wrote it
 
 ---
 
@@ -198,6 +205,7 @@ The encode implementation must maintain symmetry with the existing decode behavi
   digit, the first `9`, or the decimal point; everything left of it is blank
 - `,` `/` `B` inside or immediately right of a floating string belong to it
 - A floating `-` is blank for positive values; a floating `+` shows `+` or `-`
+- Decode requires a digit in every `9` position (CBKD421)
 - Decode requires exactly one symbol in that position and rejects repeated or
   detached symbols (CBKD421, or CBKD422 for a missing `+`/`-`)
 
@@ -308,6 +316,8 @@ The encode implementation must maintain symmetry with the existing decode behavi
 | `$$$9` | 0 | "  $0" | Floating currency zero |
 | `$$,$$9.99` | 123.45 | "  $123.45" | Symbol takes the suppressed comma position |
 | `---9` | -5 | "  -5" | Floating minus |
+| `0ZZ9` | 5 | "0  5" | Zero insert left of a suppression string |
+| `ZZ0ZZ9` | 5 | "     5" | Suppressed zero insert |
 
 ---
 

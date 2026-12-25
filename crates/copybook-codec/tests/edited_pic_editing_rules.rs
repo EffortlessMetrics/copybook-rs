@@ -153,6 +153,81 @@ fn malformed_floating_images_are_rejected() {
 }
 
 #[test]
+fn floating_pictures_require_a_digit_in_each_9_position() {
+    for (picture, scale, image) in [
+        ("---99", 0, "    5"),
+        ("---99", 0, "   -5"),
+        ("---9.99", 2, "    .50"),
+        ("$$99", 0, "  $5"),
+        ("+++99", 0, "   +5"),
+        ("--,-99", 0, "     5"),
+    ] {
+        assert_eq!(
+            decode(picture, image, scale).unwrap_err().code,
+            ErrorCode::CBKD421_EDITED_PIC_INVALID_FORMAT,
+            "{picture} {image:?}"
+        );
+    }
+    assert_images(&[
+        ("---99", 0, "5", "   05"),
+        ("---99", 0, "-5", "  -05"),
+        ("---9.99", 2, "0.50", "   0.50"),
+        ("$$99", 0, "5", " $05"),
+    ]);
+}
+
+#[test]
+fn blank_zero_insert_right_of_a_floating_string_is_accepted() {
+    // `0` immediately right of a floating string belongs to it, so COBOL
+    // blanks it, or places the symbol in it.
+    assert_eq!(decode("---09", "    5", 0).unwrap(), "5");
+    assert_eq!(decode("---09", "   -5", 0).unwrap(), "-5");
+}
+
+#[test]
+fn zero_insert_does_not_end_zero_suppression() {
+    assert_images(&[
+        ("0ZZ9", 0, "5", "0  5"),
+        ("0ZZ9", 0, "123", "0123"),
+        ("0ZZ9", 0, "0", "0  0"),
+        ("0**9", 0, "5", "0**5"),
+        ("$0ZZ9", 0, "5", "$0  5"),
+        ("0/ZZ9", 0, "5", "0/  5"),
+        ("ZZ0ZZ9", 0, "5", "     5"),
+        ("ZZ0,ZZ9", 0, "5", "      5"),
+        ("**0**9", 0, "5", "*****5"),
+        ("0ZZ", 0, "0", "   "),
+        ("**0**", 0, "0", "*****"),
+        // `0` is still shown when a `9` or nothing suppressible follows it.
+        ("0009", 0, "5", "0005"),
+        ("**009", 0, "5", "**005"),
+        ("$$09", 0, "5", " $05"),
+        ("ZZ0.99", 2, "0.05", "  0.05"),
+    ]);
+    // Written by earlier releases.
+    assert_eq!(decode("ZZ0ZZ9", "  0  5", 0).unwrap(), "5");
+    assert_eq!(decode("0ZZ", "0  ", 0).unwrap(), "0");
+    // The suppressed `0` that COBOL writes right of a `*` string.
+    assert_eq!(decode("**09", "***5", 0).unwrap(), "5");
+}
+
+#[test]
+fn fill_right_of_a_digit_in_a_zero_insert_picture_is_rejected() {
+    for (picture, image) in [
+        ("0ZZ9", "1  5"),
+        ("0ZZ9", "01 5"),
+        ("ZZ0ZZ9", " 10  5"),
+        ("ZZ0ZZ9", "  * 05"),
+    ] {
+        assert_eq!(
+            decode(picture, image, 0).unwrap_err().code,
+            ErrorCode::CBKD421_EDITED_PIC_INVALID_FORMAT,
+            "{picture} {image:?}"
+        );
+    }
+}
+
+#[test]
 fn unsupported_repeated_symbols_are_rejected_in_both_directions() {
     for picture in [
         "$$$.$$", "+99+", "99++", "$$ZZ9", "$$**9", "$9$", "++$$9", "---$9",
@@ -285,7 +360,7 @@ fn ebcdic_records_round_trip_through_the_public_api() {
 fn every_value_round_trips() {
     for picture in [
         "-Z,ZZZ", "+*,**9", "Z/ZZ9CR", "$Z,ZZZ-", "--,---", "++,++9", "$$,$$9DB", "+$$,$$$",
-        "-$BZZZ9", "9999-",
+        "-$BZZZ9", "9999-", "-0Z,ZZ9", "-ZZ0ZZ", "-**0**9", "--,--09",
     ] {
         for value in -9999..=9999 {
             let value = value.to_string();

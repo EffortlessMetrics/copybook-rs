@@ -44,8 +44,8 @@ jobs:
         set -euo pipefail
 
         PLAN_JSON="${{ runner.temp }}/publish-plan.json"
-        cargo run -p xtask -- publish plan --check
-        cargo run -p xtask -- publish plan --format json > "${PLAN_JSON}"
+        cargo run --locked -p xtask -- publish plan --check
+        cargo run --locked -p xtask -- publish plan --format json > "${PLAN_JSON}"
 
         PLAN_COUNT=$(python - "${PLAN_JSON}" <<'PY'
         import json
@@ -63,6 +63,14 @@ jobs:
 
         echo "plan_json=${PLAN_JSON}" >> "${GITHUB_OUTPUT}"
         echo "plan_count=${PLAN_COUNT}" >> "${GITHUB_OUTPUT}"
+
+    - name: Rehearse the registry smoke against the release build
+      run: |
+        set -euo pipefail
+        cargo build --locked --release -p copybook-cli
+        COPYBOOK_CLI_BIN="${GITHUB_WORKSPACE}/target/release/copybook" \
+          RELEASE_SMOKE_DEPS=local \
+          bash scripts/ci/release_smoke.sh "$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
 
     - name: Package closure check (pre-publication)
       run: bash scripts/ci/package-plan.sh --install-cli

@@ -46,27 +46,30 @@ work_dir="$(mktemp -d "${TMPDIR:-/tmp}/copybook-package-plan.XXXXXX")"
 trap 'rm -rf "$work_dir"' EXIT
 
 plan_json="$work_dir/plan.json"
-cargo run -p xtask -- publish plan --format json > "$plan_json"
+cargo run --locked -p xtask -- publish plan --format json > "$plan_json"
 
 target_dir_file="$work_dir/target-dir"
 rows=()
 while IFS= read -r row; do rows+=("$row"); done < <("$PYTHON" - "$plan_json" "$target_dir_file" <<'PY'
 import json
-import os
 import subprocess
 import sys
+from pathlib import Path
 
+# Rows go to bash and into TOML strings: keep LF endings and forward slashes
+# on Windows too.
+sys.stdout.reconfigure(newline="\n")
 with open(sys.argv[1], encoding="utf-8") as handle:
     plan = json.load(handle)
 metadata = json.loads(
     subprocess.check_output(
-        ["cargo", "metadata", "--format-version", "1", "--no-deps"], text=True
+        ["cargo", "metadata", "--locked", "--format-version", "1", "--no-deps"], text=True
     )
 )
 with open(sys.argv[2], "w", encoding="utf-8") as handle:
-    handle.write(metadata["target_directory"])
+    handle.write(Path(metadata["target_directory"]).as_posix())
 dirs = {
-    package["name"]: os.path.dirname(package["manifest_path"])
+    package["name"]: Path(package["manifest_path"]).parent.as_posix()
     for package in metadata["packages"]
 }
 for entry in plan:
@@ -103,7 +106,7 @@ patch_args_for() {
 
 echo "=== Plan hygiene (${#names[@]} crates) ==="
 for name in "${names[@]}"; do
-  if ! files="$(cargo package -p "$name" --list --allow-dirty)"; then
+  if ! files="$(cargo package --locked -p "$name" --list --allow-dirty)"; then
     echo "error: cargo package --list failed for $name" >&2
     exit 1
   fi
@@ -120,6 +123,8 @@ if [ "$mode" = "hygiene" ]; then
   exit 0
 fi
 
+# No --locked here: the [patch] overrides change resolution by design. The
+# real upload runs `cargo publish --locked` without overrides.
 echo "=== Package closure (${#names[@]} crates) ==="
 for name in "${names[@]}"; do
   patches=()
@@ -151,7 +156,8 @@ PY
     echo "error: packaged CLI archive not found at $crate_archive" >&2
     exit 1
   fi
-  tar -xf "$crate_archive" -C "$install_dir"
+  # Read from stdin: GNU tar takes a "C:/..." archive name for a remote host.
+  tar -xzf - -C "$install_dir" < "$crate_archive"
   patches=()
   while IFS= read -r arg; do patches+=("$arg"); done < <(patch_args_for "copybook-cli")
   cargo install \

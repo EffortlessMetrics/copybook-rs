@@ -7,11 +7,13 @@ from __future__ import annotations
 import os
 import json
 from pathlib import Path
-import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
+
+from bash_support import BASH, bash_path
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -23,8 +25,7 @@ class ApiBaselinePreflightTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.bash = shutil.which("bash")
-        if cls.bash is None:
+        if BASH is None:
             raise unittest.SkipTest("bash is required for API baseline preflight tests")
 
     def run_preflight(self, tool: str | None) -> subprocess.CompletedProcess[str]:
@@ -81,6 +82,11 @@ fi
 exit 99
 """,
             )
+            # The isolated PATH has no python on Windows.
+            self.write_tool(
+                temp_path / "python3",
+                f'#!/usr/bin/env bash\nexec "{Path(sys.executable).as_posix()}" "$@"\n',
+            )
             if tool is not None:
                 self.write_tool(temp_path / "cargo-semver-checks", tool)
 
@@ -89,10 +95,10 @@ exit 99
             # In particular, hosted runners install cargo-semver-checks in
             # $CARGO_HOME/bin; retaining the ambient PATH would make the
             # missing-tool negative control pass through the real tool.
-            env["PATH"] = f"{temp}{os.pathsep}{os.defpath}"
+            env["PATH"] = bash_path(temp, ambient=os.defpath)
             env["HOME"] = temp
             return subprocess.run(
-                [self.bash, "scripts/api-baseline.sh", "preflight"],
+                [BASH, "scripts/api-baseline.sh", "preflight"],
                 cwd=ROOT,
                 env=env,
                 capture_output=True,

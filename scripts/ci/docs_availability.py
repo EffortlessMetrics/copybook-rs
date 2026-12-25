@@ -14,7 +14,9 @@ For every package@version in the publish plan, probes the crate page
                       (binary-only crates) or still building (libraries).
                       Pending discovery remains pending: never pass, never
                       proven failure;
-- ``crate-missing``   the crate page itself 404s after retries, which
+- ``crate-missing``   the crate page still 404s once the wait budget is
+                      spent. docs.rs ingests new versions asynchronously, so
+                      an early 404 is waited out; only a lasting one
                       contradicts a successful publish and blocks;
 - ``unknown``         fetch error or timeout. A timeout yields a resumable
                       incomplete state: it never triggers republishing,
@@ -37,6 +39,7 @@ import argparse
 import datetime
 import json
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -73,9 +76,15 @@ def classify_docs(package: str, version: str, final_url: str | None) -> tuple[st
 
 
 def check_plan(plan: list[dict], fetch, workspace: Path,
-               timeout: float, retries: int, base_url: str) -> dict:
-    """Assess every plan entry. `fetch(url, timeout)` is injected (stubbed in tests)."""
+               timeout: float, wait_budget: float, base_url: str,
+               poll_interval: float = 30.0, sleep=time.sleep) -> dict:
+    """Assess every plan entry. `fetch(url, timeout)` and `sleep` are injected in tests.
+
+    `wait_budget` seconds are shared by the whole plan, so the wait stays
+    bounded no matter how many crate pages are still missing.
+    """
     crates = []
+    waited = 0.0
     for entry in plan:
         package = entry["package"]
         version = entry["version"]
@@ -84,17 +93,20 @@ def check_plan(plan: list[dict], fetch, workspace: Path,
         docs_url = f"{base_url}/{package}/{version}"
 
         crate_status: int | None = None
-        for _ in range(retries + 1):
+        while True:
             crate_status, _ = fetch(crate_url, timeout)
-            if crate_status != 404:
+            if crate_status != 404 or waited >= wait_budget:
                 break
+            delay = min(poll_interval, wait_budget - waited)
+            sleep(delay)
+            waited += delay
         if crate_status == 404:
             crates.append({
                 "package": package, "version": version,
                 "expected_docs": expected_docs,
                 "crate_page": "missing", "docs": "not-checked",
                 "status": "crate-missing",
-                "reason": f"crate page 404 after {retries + 1} attempts: {crate_url}",
+                "reason": f"crate page still 404 after waiting {waited:.0f}s: {crate_url}",
             })
             continue
         if crate_status != 200:
@@ -160,7 +172,10 @@ def main(argv: list[str]) -> int:
                         help="workspace checkout (default: script's repository root)")
     parser.add_argument("--out", default=None, help="write the result JSON here")
     parser.add_argument("--timeout", type=float, default=20.0, help="per-request seconds")
-    parser.add_argument("--retries", type=int, default=3, help="extra crate-page attempts")
+    parser.add_argument("--wait-budget", type=float, default=600.0,
+                        help="total seconds to wait for docs.rs to ingest crate pages")
+    parser.add_argument("--poll-interval", type=float, default=30.0,
+                        help="seconds between crate-page attempts")
     parser.add_argument("--base-url", default="https://docs.rs")
     args = parser.parse_args(argv)
 
@@ -175,7 +190,8 @@ def main(argv: list[str]) -> int:
         return EXIT_FAILED
 
     workspace = Path(args.workspace) if args.workspace else Path(__file__).resolve().parents[2]
-    result = check_plan(plan, http_fetch, workspace, args.timeout, args.retries, args.base_url)
+    result = check_plan(plan, http_fetch, workspace, args.timeout, args.wait_budget,
+                        args.base_url, args.poll_interval)
 
     text = json.dumps(result, indent=2, sort_keys=True)
     if args.out:

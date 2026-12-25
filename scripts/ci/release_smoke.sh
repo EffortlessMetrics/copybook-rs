@@ -359,6 +359,11 @@ emit_smoke_manifest() {
   local mode="$2"
 
   if [ "${mode}" = "local" ]; then
+    local repo_path="${REPO_ROOT}"
+    # Cargo on Windows cannot open an MSYS "/c/..." path.
+    if command -v cygpath >/dev/null 2>&1; then
+      repo_path="$(cygpath -m "${REPO_ROOT}")"
+    fi
     cat > "${manifest_path}" <<EOF
 [package]
 name = "copybook-smoke"
@@ -366,8 +371,8 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-copybook = { path = "${REPO_ROOT}/crates/copybook" }
-copybook-rs = { path = "${REPO_ROOT}/crates/copybook-rs" }
+copybook = { path = "${repo_path}/crates/copybook" }
+copybook-rs = { path = "${repo_path}/crates/copybook-rs" }
 EOF
     return
   fi
@@ -496,11 +501,14 @@ run_advise_probes() {
   json_assert assert "${dir}/advise_fixed.json" "effective_options.format" "fixed"
   json_assert refute "${dir}/advise_fixed.json" "verdict" "partial-unknown"
 
-  # VB flows into effective options literally.
-  expect_exit 0 -- "${copybook_cli}" support --advise "${dir}/tail_odo.cpy" \
+  # VB flows into effective options literally. No ledger evidence covers these
+  # constructs under VB, so the honest verdict is partial-unknown (exit 3).
+  expect_exit 3 -- "${copybook_cli}" support --advise "${dir}/tail_odo.cpy" \
     --record-format vb --format json > "${dir}/advise_vb.json"
   validate_advise_envelope "${dir}/advise_vb.json"
   json_assert assert "${dir}/advise_vb.json" "effective_options.format" "vb"
+  json_assert assert "${dir}/advise_vb.json" "verdict" "partial-unknown"
+  json_assert refute "${dir}/advise_vb.json" "verdict" "supported"
 
   # Invalid input: exit 3 with the actionable parse identity, schema-valid.
   expect_exit 3 -- "${copybook_cli}" support --advise "${dir}/nontail_odo.cpy" \
@@ -518,12 +526,13 @@ run_advise_probes() {
   validate_advise_envelope "${dir}/advise_corpus.json"
   json_assert assert "${dir}/advise_corpus.json" "verdict" "invalid-input"
 
-  # Ordinary mixed-construct case: honest non-supported literal, never inflated.
-  expect_exit 3 -- "${copybook_cli}" support --advise "${FIXTURE_COPYBOOK}" \
+  # Ordinary mixed-construct case (alphanumeric, display, packed): every
+  # construct has ledger evidence under the fixed format.
+  expect_exit 0 -- "${copybook_cli}" support --advise "${FIXTURE_COPYBOOK}" \
     --format json > "${dir}/advise_mixed.json"
   validate_advise_envelope "${dir}/advise_mixed.json"
-  json_assert assert "${dir}/advise_mixed.json" "verdict" "partial-unknown"
-  json_assert refute "${dir}/advise_mixed.json" "verdict" "supported"
+  json_assert assert "${dir}/advise_mixed.json" "verdict" "supported"
+  json_assert refute "${dir}/advise_mixed.json" "verdict" "partial-unknown"
 }
 
 # Bounded, sanitized acceptance receipt (#988): hashes and outcomes only,

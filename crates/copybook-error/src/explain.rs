@@ -39,7 +39,7 @@ pub const EXPLANATIONS: &[Explanation] = &[
         code: "CBKC301_INVALID_EBCDIC_BYTE",
         severity: "Warning on replacement or skip. Unrecovered conversion errors stop strict processing and count as errors in lenient mode.",
         description: "Unmappable EBCDIC character or malformed UTF-8 in an ASCII field",
-        context: "Record number, field path, byte offset, hex value",
+        context: "ASCII errors include the byte offset within the field. Verify also reports the record and field path when available.",
         resolution: "Fix data corruption or use replacement mode",
     },
     Explanation {

@@ -377,14 +377,11 @@ I/O Error: No space left on device (os error 28)
 #### CBKC301_INVALID_EBCDIC_BYTE
 **Description**: Unmappable EBCDIC character or malformed UTF-8 in an ASCII field
 **Severity**: Warning on replacement or skip. Unrecovered conversion errors stop strict processing and count as errors in lenient mode.
-**Context**: Record number, field path, byte offset, hex value
+**Context**: ASCII errors include the byte offset within the field. Verify also reports the record and field path when available.
 **Resolution**: Fix data corruption or use replacement mode
 
 ```
-Warning: CBKC301_INVALID_EBCDIC_BYTE at record 300
-Field: ROOT.CUSTOMER.NAME
-Offset: 15, byte: 0x00 (unmappable in CP037)
-Replaced with: U+FFFD
+Record 1: CBKC301_INVALID_EBCDIC_BYTE - Invalid UTF-8 in ASCII field at byte offset 3 [field R.NAME] [record byte offset 0]
 ```
 
 ### Data Decoding Errors (CBKD*)
@@ -920,7 +917,7 @@ The complete command-level table, including `CBK?` and command-specific
 - Use `--emit-raw` to inspect raw bytes
 
 #### "CBKC301_INVALID_EBCDIC_BYTE"
-**Problem**: Invalid EBCDIC characters
+**Problem**: Unmappable EBCDIC characters or malformed UTF-8 in ASCII mode
 **Solutions**:
 - Verify correct codepage (`--codepage`)
 - Use `--on-decode-unmappable replace` for tolerance
@@ -1048,7 +1045,7 @@ All 72 stable error codes across 10 families:
 | CBKR202 | Record | Fatal | RDW write error |
 | CBKR211 | Record | Warning/Fatal | RDW reserved non-zero |
 | CBKC201 | Charset | Fatal | JSON write error |
-| CBKC301 | Charset | Warning/Fatal | Invalid EBCDIC byte |
+| CBKC301 | Charset | Warning/Error/Fatal | Unmappable text or malformed UTF-8 in ASCII mode |
 | CBKD101 | Decode | Fatal | Invalid field type |
 | CBKD301 | Decode | Fatal | Record too short |
 | CBKD302 | Decode | Error | Edited PIC not implemented (legacy identifier, not emitted) |

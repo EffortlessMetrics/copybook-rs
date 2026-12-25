@@ -39,6 +39,9 @@ struct Scope {
     parent: Option<usize>,
     /// Offset of the first byte of the scope.
     start: u64,
+    /// Offset that SYNCHRONIZED boundaries are measured from: the start of the
+    /// enclosing level-01 record.
+    origin: u64,
     /// Whether an enclosing level-01 item carries SYNCHRONIZED.
     synchronized: bool,
 }
@@ -174,6 +177,7 @@ pub(crate) fn resolve_layout_with_feature_flags(
     let scope = Scope {
         parent: None,
         start: 0,
+        origin: 0,
         synchronized: false,
     };
     let record_size = layout_siblings(&mut schema.fields, &mut context, scope)?.end;
@@ -246,7 +250,18 @@ fn layout_field(
         Some(target) => context.redefines_target(target, &field.name, scope)?,
         None => next_free,
     };
-    let offset = apply_alignment(base, leading_alignment(field, children_synchronized));
+    // A level-01 or level-77 item is aligned storage of its own, so it takes no
+    // slack bytes and restarts the boundaries for the items inside it.
+    let origin = if matches!(field.level, 1 | 77) {
+        base
+    } else {
+        scope.origin
+    };
+    let offset = origin
+        + apply_alignment(
+            base - origin,
+            leading_alignment(field, children_synchronized),
+        );
     field.sync_padding = if offset > base {
         Some(bounds::u64_to_u16(
             offset - base,
@@ -292,6 +307,7 @@ fn layout_field(
             Scope {
                 parent: Some(placed_index),
                 start: offset,
+                origin,
                 synchronized: children_synchronized,
             },
         )?;
@@ -570,6 +586,9 @@ fn find_field_chain<'a>(fields: &'a [Field], name: &str) -> Option<Vec<&'a Field
 }
 
 /// Apply the R4/R5 checks to a RENAMES target nested inside other groups.
+///
+/// An enclosing table matters because it repeats the target. An enclosing
+/// REDEFINES view does not: the alias covers only the target's own storage.
 fn validate_nested_renames_target(
     alias: &Field,
     target: &Field,
@@ -607,9 +626,7 @@ fn validate_nested_renames_target(
         }
     }
 
-    if !r4_r6_enabled
-        && (field_has_redefines(target) || enclosing.iter().any(|group| field_is_redefines(group)))
-    {
+    if !r4_r6_enabled && field_has_redefines(target) {
         return Err(error!(
             ErrorCode::CBKS609_RENAME_OVER_REDEFINES,
             "RENAMES alias '{}' spans REDEFINES field(s). Enable RenamesR4R6 feature flag to support this pattern.",
@@ -999,12 +1016,13 @@ mod tests {
 
         // Add a char field first to create misalignment
         let char_field =
-            Field::with_kind(1, "CHAR-FIELD".to_string(), FieldKind::Alphanum { len: 1 });
-        schema.fields.push(char_field);
+            Field::with_kind(5, "CHAR-FIELD".to_string(), FieldKind::Alphanum { len: 1 });
+        let mut record = Field::with_kind(1, "RECORD".to_string(), FieldKind::Group);
+        record.children.push(char_field);
 
         // Add synchronized binary field
         let mut binary_field = Field::with_kind(
-            1,
+            5,
             "BINARY-FIELD".to_string(),
             FieldKind::BinaryInt {
                 bits: 32,
@@ -1012,15 +1030,16 @@ mod tests {
             },
         );
         binary_field.synchronized = true;
-        schema.fields.push(binary_field);
+        record.children.push(binary_field);
+        schema.fields.push(record);
 
         resolve_layout(&mut schema, TEST_DIALECT).unwrap();
 
-        let char_field = &schema.fields[0];
+        let char_field = &schema.fields[0].children[0];
         assert_eq!(char_field.offset, 0);
         assert_eq!(char_field.len, 1);
 
-        let binary_field = &schema.fields[1];
+        let binary_field = &schema.fields[0].children[1];
         assert_eq!(binary_field.offset, 4); // Aligned to 4-byte boundary
         assert_eq!(binary_field.len, 4);
         assert_eq!(binary_field.sync_padding, Some(3)); // 3 padding bytes

@@ -365,6 +365,55 @@ fn level_01_synchronized_applies_to_every_elementary_item() {
 }
 
 #[test]
+fn synchronized_boundaries_are_measured_from_each_level_01_record() {
+    assert_layout(
+        r"
+       01 A PIC X(5).
+       01 B.
+          05 X PIC X.
+          05 C PIC S9(8) COMP SYNC.
+    ",
+        13,
+        &[("B", 5, 8), ("B.X", 5, 1), ("B.C", 9, 4)],
+    );
+    // Slack inside a table is measured from the same origin.
+    assert_layout(
+        r"
+       01 A PIC X(5).
+       01 B.
+          05 X PIC X.
+          05 T OCCURS 2 TIMES.
+             10 N PIC S9(8) COMP SYNC.
+             10 Y PIC X.
+    ",
+        25,
+        &[("B", 5, 20), ("B.T", 9, 8), ("B.T.N", 9, 4)],
+    );
+}
+
+#[test]
+fn level_01_and_77_items_take_no_leading_slack() {
+    assert_layout(
+        r"
+       01 A PIC X(5).
+       01 B PIC X(8).
+       01 C REDEFINES B.
+          05 N PIC S9(8) COMP SYNC.
+          05 M PIC X(4).
+       77 D PIC S9(8) COMP SYNC.
+    ",
+        17,
+        &[
+            ("B", 5, 8),
+            ("C", 5, 8),
+            ("C.N", 5, 4),
+            ("C.M", 9, 4),
+            ("D", 13, 4),
+        ],
+    );
+}
+
+#[test]
 fn tables_without_synchronized_items_have_no_slack() {
     assert_layout(
         r"
@@ -446,6 +495,47 @@ fn nested_renames_applies_the_same_checks_as_a_sibling_range() {
     assert_eq!(
         error_code(NESTED_ODO),
         ErrorCode::CBKS612_RENAME_ODO_NOT_SUPPORTED
+    );
+}
+
+#[test]
+fn nested_renames_of_a_plain_group_inside_a_redefines_view() {
+    // Neither C nor its children redefine anything, so this is a plain R3 alias.
+    let schema = parse_copybook(
+        r"
+       01 R.
+          05 T PIC X.
+          05 A PIC X(8).
+          05 B REDEFINES A.
+             10 C.
+                15 C1 PIC X(2).
+                15 C2 PIC X(2).
+             10 D PIC X(4).
+          66 AL RENAMES C.
+    ",
+    )
+    .unwrap();
+    let alias = schema.find_field_or_alias("AL").unwrap();
+    let resolved = alias.resolved_renames.as_ref().unwrap();
+    assert_eq!((resolved.offset, resolved.length), (1, 4));
+    assert_eq!(resolved.members, ["R.B.C.C1", "R.B.C.C2"]);
+}
+
+#[test]
+fn renames_range_over_slack_from_a_level_01_synchronized_is_rejected() {
+    // ERROR_CODES.md: CBKS603 rejects positive alignment gaps. The slack byte
+    // before B counts whether SYNC is on B or on the record.
+    assert_eq!(
+        error_code(
+            r"
+       01 REC SYNC.
+          05 A PIC X(3).
+          05 B PIC S9(4) COMP.
+          05 C PIC X.
+          66 AL RENAMES A THRU B.
+    "
+        ),
+        ErrorCode::CBKS603_RENAME_NOT_CONTIGUOUS
     );
 }
 

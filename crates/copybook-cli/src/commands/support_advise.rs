@@ -11,7 +11,10 @@
 
 use crate::commands::support::OutputFormat;
 use crate::exit_codes::ExitCode;
-use copybook::core::{Field, FieldKind, Occurs, Schema, parse_copybook};
+use copybook::core::{
+    Dialect, FeatureFlags, Field, FieldKind, Occurs, ParseOptions, Schema,
+    parse_copybook_with_feature_flags,
+};
 use copybook::support_matrix::advise::{
     AdviseConstruct, AdviseInput, AdviseResult, ConstructKind, EffectiveOptions, Verdict, analyze,
 };
@@ -26,18 +29,13 @@ pub(crate) fn analyze_copybook(
     copybook: &Path,
     format: &str,
     codepage: &str,
-    dialect: Option<crate::cli_config::DialectPreference>,
+    dialect: Dialect,
+    feature_flags: &FeatureFlags,
 ) -> anyhow::Result<AdviseResult> {
-    use crate::cli_config::DialectPreference;
-    let core_dialect = match dialect {
-        None | Some(DialectPreference::N) => copybook::core::Dialect::Normative,
-        Some(DialectPreference::Zero) => copybook::core::Dialect::ZeroTolerant,
-        Some(DialectPreference::One) => copybook::core::Dialect::OneTolerant,
-    };
-    let dialect_str = match core_dialect {
-        copybook::core::Dialect::Normative => "normative",
-        copybook::core::Dialect::ZeroTolerant => "zero-tolerant",
-        copybook::core::Dialect::OneTolerant => "one-tolerant",
+    let dialect_str = match dialect {
+        Dialect::Normative => "normative",
+        Dialect::ZeroTolerant => "zero-tolerant",
+        Dialect::OneTolerant => "one-tolerant",
     };
     let source = std::fs::read_to_string(copybook).map_err(|error| {
         copybook::core::Error::new(
@@ -51,7 +49,7 @@ pub(crate) fn analyze_copybook(
     // machine field carries `error.code()` (never regex over `Display`),
     // while prose stays human-readable and free to change.
     let (schema, parse_error, parse_error_identity) =
-        match parse_resolved_schema_source(&source, core_dialect) {
+        match parse_resolved_schema_source(&source, dialect, feature_flags) {
             Ok(schema) => (Some(schema), None, None),
             Err(error) => (
                 None,
@@ -88,21 +86,16 @@ pub(crate) fn analyze_copybook(
 /// record, never the raw text.
 pub(crate) fn parse_resolved_schema(
     copybook: &Path,
-    dialect: Option<crate::cli_config::DialectPreference>,
+    dialect: Dialect,
+    feature_flags: &FeatureFlags,
 ) -> anyhow::Result<Schema> {
-    use crate::cli_config::DialectPreference;
-    let core_dialect = match dialect {
-        None | Some(DialectPreference::N) => copybook::core::Dialect::Normative,
-        Some(DialectPreference::Zero) => copybook::core::Dialect::ZeroTolerant,
-        Some(DialectPreference::One) => copybook::core::Dialect::OneTolerant,
-    };
     let source = std::fs::read_to_string(copybook).map_err(|error| {
         copybook::core::Error::new(
             copybook::core::ErrorCode::CBKF001_FILE_READ_ERROR,
             format!("Cannot read copybook {}: {error}", copybook.display()),
         )
     })?;
-    parse_resolved_schema_source(&source, core_dialect).map_err(anyhow::Error::from)
+    parse_resolved_schema_source(&source, dialect, feature_flags).map_err(anyhow::Error::from)
 }
 
 /// Parse and layout-resolve copybook source under the dialect.
@@ -110,10 +103,14 @@ pub(crate) fn parse_resolved_schema(
 /// failure is malformed input, never a tool failure.
 fn parse_resolved_schema_source(
     source: &str,
-    dialect: copybook::core::Dialect,
+    dialect: Dialect,
+    feature_flags: &FeatureFlags,
 ) -> copybook::core::Result<Schema> {
-    let mut schema = parse_copybook(source)?;
-    copybook::core::layout::resolve_layout(&mut schema, dialect)?;
+    let options = ParseOptions {
+        dialect,
+        ..ParseOptions::default()
+    };
+    let mut schema = parse_copybook_with_feature_flags(source, &options, feature_flags)?;
     schema.calculate_fingerprint();
     Ok(schema)
 }
@@ -126,10 +123,11 @@ pub fn run_advise(
     copybook: &Path,
     format: &str,
     codepage: &str,
-    dialect: Option<crate::cli_config::DialectPreference>,
+    dialect: Dialect,
     output: OutputFormat,
+    feature_flags: &FeatureFlags,
 ) -> anyhow::Result<ExitCode> {
-    let result = analyze_copybook(copybook, format, codepage, dialect)?;
+    let result = analyze_copybook(copybook, format, codepage, dialect, feature_flags)?;
 
     match output {
         OutputFormat::Table => {

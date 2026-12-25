@@ -147,9 +147,8 @@ fn dispatch_fixed_partial_record_propagates_underflow() {
 fn dispatch_rdw_incomplete_header_propagates_error() {
     let data = vec![0x00, 0x0A, 0x00]; // only 3 bytes of header
     let mut cursor = Cursor::new(data);
-    // In lenient mode, incomplete header at EOF is treated as EOF (None)
-    let result = read_record(&mut cursor, RecordFormat::RDW, None).unwrap();
-    assert!(result.is_none());
+    let err = read_record(&mut cursor, RecordFormat::RDW, None).unwrap_err();
+    assert_eq!(err.code, ErrorCode::CBKF221_RDW_UNDERFLOW);
 }
 
 #[test]

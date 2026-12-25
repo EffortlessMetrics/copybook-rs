@@ -1,0 +1,321 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Output files: a failed or mistaken run never destroys input or good output.
+#![allow(clippy::expect_used)]
+
+mod cli_output;
+
+use cli_output::Workdir;
+
+const TWO_FIELDS: &str =
+    "       01  REC.\n           05  ID-N  PIC 9(3).\n           05  NM  PIC X(3).\n";
+
+/// Record 2 holds letters in a numeric field, so encoding it fails.
+const SECOND_RECORD_BAD: &str =
+    "{\"ID-N\":\"001\",\"NM\":\"ABC\"}\n{\"ID-N\":\"XYZ\",\"NM\":\"DEF\"}\n";
+
+fn encode_workdir() -> Workdir {
+    let dir = Workdir::new();
+    dir.write("c.cpy", TWO_FIELDS);
+    dir.write("in.jsonl", SECOND_RECORD_BAD);
+    dir
+}
+
+#[test]
+fn failed_encode_keeps_the_previous_output() {
+    let dir = encode_workdir();
+    dir.write("out.bin", "good earlier run");
+
+    let run = dir.run(&[
+        "encode",
+        "c.cpy",
+        "in.jsonl",
+        "-o",
+        "out.bin",
+        "--format",
+        "fixed",
+        "--codepage",
+        "ascii",
+    ]);
+
+    assert_eq!(run.code, 3, "{}", run.stderr);
+    assert_eq!(dir.read("out.bin"), b"good earlier run");
+    assert!(run.stderr.contains("record 2"), "{}", run.stderr);
+    assert!(
+        run.stderr.contains("No output file was written."),
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn failed_encode_creates_no_output() {
+    let dir = encode_workdir();
+
+    let run = dir.run(&[
+        "encode",
+        "c.cpy",
+        "in.jsonl",
+        "-o",
+        "out.bin",
+        "--format",
+        "fixed",
+        "--codepage",
+        "ascii",
+    ]);
+
+    assert_eq!(run.code, 3, "{}", run.stderr);
+    assert_eq!(dir.names(), ["c.cpy", "in.jsonl"]);
+}
+
+#[test]
+fn lenient_encode_still_publishes_the_good_records() {
+    let dir = encode_workdir();
+    dir.write("out.bin", "good earlier run");
+
+    let run = dir.run(&[
+        "encode",
+        "c.cpy",
+        "in.jsonl",
+        "-o",
+        "out.bin",
+        "--format",
+        "fixed",
+        "--codepage",
+        "ascii",
+        "--no-fail-fast",
+    ]);
+
+    assert_eq!(run.code, 3, "{}", run.stderr);
+    assert_eq!(dir.read("out.bin"), b"001ABC");
+}
+
+/// Every command that writes a file refuses to write it over one of its own
+/// inputs, however the path is spelled.
+#[test]
+fn output_naming_an_input_is_refused() {
+    let dir = Workdir::new();
+    let files = [
+        ("c.cpy", TWO_FIELDS),
+        ("data.bin", "001ABC"),
+        ("in.jsonl", "{\"ID-N\":\"001\",\"NM\":\"ABC\"}\n"),
+        ("p.toml", cli_output::FIXED_ASCII_PROFILE),
+    ];
+    for (name, contents) in files {
+        dir.write(name, contents);
+    }
+    std::fs::create_dir(dir.path("sub")).expect("subdirectory");
+
+    let direct = ["--format", "fixed", "--codepage", "ascii"];
+    let cases: &[(&[&str], &[&str])] = &[
+        (&["decode", "c.cpy", "data.bin", "-o", "data.bin"], &direct),
+        (
+            &["decode", "c.cpy", "data.bin", "-o", "./sub/../data.bin"],
+            &direct,
+        ),
+        (&["decode", "c.cpy", "data.bin", "-o", "c.cpy"], &direct),
+        (
+            &["decode", "c.cpy", "data.bin", "-o", "p.toml"],
+            &["--profile", "p.toml"],
+        ),
+        (&["encode", "c.cpy", "in.jsonl", "-o", "in.jsonl"], &direct),
+        (&["encode", "c.cpy", "in.jsonl", "-o", "c.cpy"], &direct),
+        (
+            &["encode", "c.cpy", "in.jsonl", "-o", "p.toml"],
+            &["--profile", "p.toml"],
+        ),
+        (&["parse", "c.cpy", "-o", "c.cpy"], &[]),
+        (
+            &["verify", "c.cpy", "data.bin", "--report", "data.bin"],
+            &direct,
+        ),
+        (
+            &["verify", "c.cpy", "data.bin", "--report", "c.cpy"],
+            &direct,
+        ),
+        (
+            &[
+                "inspect",
+                "c.cpy",
+                "--emit-manifest",
+                "c.cpy",
+                "--overwrite-manifest",
+            ],
+            &["--profile", "p.toml"],
+        ),
+        (
+            &[
+                "inspect",
+                "c.cpy",
+                "--emit-manifest",
+                "p.toml",
+                "--overwrite-manifest",
+            ],
+            &["--profile", "p.toml"],
+        ),
+        (
+            &[
+                "doctor",
+                "c.cpy",
+                "data.bin",
+                "--emit-profile",
+                "c.cpy",
+                "--overwrite-profile",
+            ],
+            &direct,
+        ),
+        (
+            &[
+                "doctor",
+                "c.cpy",
+                "data.bin",
+                "--emit-profile",
+                "data.bin",
+                "--overwrite-profile",
+            ],
+            &direct,
+        ),
+    ];
+
+    for (command, options) in cases {
+        let args = [*command, *options].concat();
+        let run = dir.run(&args);
+        assert_eq!(run.code, 3, "{args:?}: {}", run.stderr);
+        assert!(
+            run.stderr.contains("refusing to write") && run.stderr.contains("subcode=404"),
+            "{args:?}: {}",
+            run.stderr
+        );
+        for (name, contents) in files {
+            assert_eq!(
+                dir.read(name),
+                contents.as_bytes(),
+                "{args:?} changed {name}"
+            );
+        }
+    }
+}
+
+/// The null device is documented as a decode target for validation runs.
+#[test]
+fn null_device_is_written_not_replaced() {
+    let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let dir = Workdir::new();
+    dir.write("c.cpy", TWO_FIELDS);
+    dir.write("data.bin", "001ABC");
+
+    let run = dir.run(&[
+        "decode",
+        "c.cpy",
+        "data.bin",
+        "-o",
+        null,
+        "--format",
+        "fixed",
+        "--codepage",
+        "ascii",
+        "--strict",
+    ]);
+
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert_eq!(dir.names(), ["c.cpy", "data.bin"]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt as _;
+        let kind = std::fs::metadata(null).expect("null device").file_type();
+        assert!(kind.is_char_device());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn output_keeps_ordinary_permissions_and_follows_symlinks() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = Workdir::new();
+    dir.write("c.cpy", TWO_FIELDS);
+    dir.write("data.bin", "001ABC");
+    let decode = |output: &str| {
+        let run = dir.run(&[
+            "decode",
+            "c.cpy",
+            "data.bin",
+            "-o",
+            output,
+            "--format",
+            "fixed",
+            "--codepage",
+            "ascii",
+        ]);
+        assert_eq!(run.code, 0, "{}", run.stderr);
+    };
+    let mode = |name: &str| {
+        let metadata = std::fs::metadata(dir.path(name)).expect("metadata");
+        metadata.permissions().mode() & 0o777
+    };
+
+    // A new file gets the mode any other new file gets here.
+    decode("new.jsonl");
+    assert_eq!(mode("new.jsonl"), mode("data.bin"));
+
+    // An existing file keeps its own.
+    dir.write("shared.jsonl", "old");
+    std::fs::set_permissions(
+        dir.path("shared.jsonl"),
+        std::fs::Permissions::from_mode(0o664),
+    )
+    .expect("chmod");
+    std::os::unix::fs::symlink("shared.jsonl", dir.path("link.jsonl")).expect("symlink");
+    decode("link.jsonl");
+    assert_eq!(mode("shared.jsonl"), 0o664);
+    assert_eq!(dir.read("shared.jsonl"), dir.read("new.jsonl"));
+    assert!(
+        std::fs::symlink_metadata(dir.path("link.jsonl"))
+            .expect("link")
+            .is_symlink()
+    );
+
+    // A dangling link is filled in, not replaced.
+    std::os::unix::fs::symlink("later.jsonl", dir.path("dangling.jsonl")).expect("symlink");
+    decode("dangling.jsonl");
+    assert_eq!(dir.read("later.jsonl"), dir.read("new.jsonl"));
+}
+
+/// `decode --emit-filler` output carries every byte, so encoding it unchanged
+/// restores the record.
+#[test]
+fn emitted_filler_is_encoded_back() {
+    let dir = Workdir::new();
+    dir.write(
+        "c.cpy",
+        "       01  REC.\n           05  X  PIC X(3).\n           05  FILLER  PIC X(3).\n           05  Y  PIC X(2).\n",
+    );
+    dir.write("data.bin", "AB1XYZCD");
+
+    let decode = dir.run(&[
+        "decode",
+        "c.cpy",
+        "data.bin",
+        "-o",
+        "d.jsonl",
+        "--format",
+        "fixed",
+        "--codepage",
+        "ascii",
+        "--emit-filler",
+    ]);
+    assert_eq!(decode.code, 0, "{}", decode.stderr);
+    let encode = dir.run(&[
+        "encode",
+        "c.cpy",
+        "d.jsonl",
+        "-o",
+        "e.bin",
+        "--format",
+        "fixed",
+        "--codepage",
+        "ascii",
+    ]);
+
+    assert_eq!(encode.code, 0, "{}", encode.stderr);
+    assert_eq!(dir.read("e.bin"), b"AB1XYZCD");
+}

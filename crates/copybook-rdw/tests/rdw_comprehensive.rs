@@ -300,7 +300,8 @@ fn invalid_rdw_max_length_no_payload() {
 fn invalid_rdw_incomplete_header_1_byte_lenient() {
     let data = vec![0x00];
     let mut reader = RDWRecordReader::new(Cursor::new(data), false);
-    assert!(reader.read_record().unwrap().is_none());
+    let err = reader.read_record().unwrap_err();
+    assert_eq!(err.code, ErrorCode::CBKF221_RDW_UNDERFLOW);
 }
 
 #[test]
@@ -315,7 +316,8 @@ fn invalid_rdw_incomplete_header_1_byte_strict() {
 fn invalid_rdw_incomplete_header_2_bytes_lenient() {
     let data = vec![0x00, 0x05];
     let mut reader = RDWRecordReader::new(Cursor::new(data), false);
-    assert!(reader.read_record().unwrap().is_none());
+    let err = reader.read_record().unwrap_err();
+    assert_eq!(err.code, ErrorCode::CBKF221_RDW_UNDERFLOW);
 }
 
 #[test]
@@ -330,7 +332,8 @@ fn invalid_rdw_incomplete_header_2_bytes_strict() {
 fn invalid_rdw_incomplete_header_3_bytes_lenient() {
     let data = vec![0x00, 0x05, 0x00];
     let mut reader = RDWRecordReader::new(Cursor::new(data), false);
-    assert!(reader.read_record().unwrap().is_none());
+    let err = reader.read_record().unwrap_err();
+    assert_eq!(err.code, ErrorCode::CBKF221_RDW_UNDERFLOW);
 }
 
 #[test]
@@ -582,11 +585,12 @@ fn empty_input_repeated_reads_all_none() {
 // ====================================================================
 
 #[test]
-fn ascii_corruption_detected_when_length_bytes_are_digits() {
+fn ascii_corruption_detected_when_digit_length_exceeds_stream() {
     // Both length bytes are ASCII digits: '1' (0x31) and '2' (0x32)
-    // 0x3132 = 12594 in big-endian
+    // 0x3132 = 12594 in big-endian, which is also a legal binary length: it
+    // is corruption only because the stream holds one byte too few.
     let mut data = vec![0x31, 0x32, 0x00, 0x00];
-    data.extend(vec![b'X'; 0x3132]);
+    data.extend(vec![b'X'; 0x3132 - 1]);
     let mut reader = RDWRecordReader::new(Cursor::new(data), false);
     let err = reader.read_record().unwrap_err();
     assert_eq!(err.code, ErrorCode::CBKF104_RDW_SUSPECT_ASCII);

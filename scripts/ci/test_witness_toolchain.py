@@ -15,6 +15,8 @@ import subprocess
 import unittest
 from pathlib import Path
 
+from bash_support import BASH, bash_path
+
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "ci" / "witness_toolchain.sh"
@@ -23,10 +25,11 @@ SCRIPT = ROOT / "scripts" / "ci" / "witness_toolchain.sh"
 def run_witness(extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     env.pop("RUSTUP_TOOLCHAIN", None)
+    env["PATH"] = bash_path()
     if extra_env:
         env.update(extra_env)
     return subprocess.run(
-        ["bash", str(SCRIPT), "test-selector"],
+        [BASH, SCRIPT.as_posix(), "test-selector"],
         cwd=ROOT,
         env=env,
         capture_output=True,
@@ -35,7 +38,7 @@ def run_witness(extra_env: dict[str, str] | None = None) -> subprocess.Completed
     )
 
 
-@unittest.skipUnless(shutil.which("bash"), "bash is required")
+@unittest.skipUnless(BASH, "bash is required")
 @unittest.skipUnless(shutil.which("rustup"), "rustup is required")
 class WitnessToolchainTests(unittest.TestCase):
     def test_file_pin_fails_closed(self) -> None:

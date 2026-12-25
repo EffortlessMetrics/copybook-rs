@@ -19,6 +19,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from bash_support import BASH, bash_path
+
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "check_no_new_test_panic.sh"
@@ -46,10 +48,11 @@ def git(repo: Path, *args: str) -> None:
 
 def run_gate(repo: Path, base_sha: str, head_sha: str = "HEAD") -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
+    env["PATH"] = bash_path()
     env["BASE_SHA"] = base_sha
     env["HEAD_SHA"] = head_sha
     return subprocess.run(
-        ["bash", str(SCRIPT)],
+        [BASH, SCRIPT.as_posix()],
         cwd=repo,
         env=env,
         capture_output=True,
@@ -70,7 +73,7 @@ def init_repo(path: Path, files: dict[str, str]) -> Path:
 
 
 @unittest.skipUnless(shutil.which("git"), "git is required")
-@unittest.skipUnless(shutil.which("bash"), "bash is required")
+@unittest.skipUnless(BASH, "bash is required")
 class PanicPolicyBaselineTests(unittest.TestCase):
     def test_missing_baseline_fails_loudly(self) -> None:
         """A depth-1 clone (no HEAD~1) must error, never silently pass."""

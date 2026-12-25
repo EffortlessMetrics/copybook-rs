@@ -24,6 +24,14 @@ use std::path::{Path, PathBuf};
 /// scope is part of the rendered result.
 const INPUT_PREFIX_CAP: u64 = 1_048_576;
 
+/// Where `doctor --emit-profile` writes its draft.
+pub struct ProfileEmission {
+    /// Destination path for the drafted profile.
+    pub path: PathBuf,
+    /// Replace the destination when it already exists.
+    pub overwrite: bool,
+}
+
 /// Diagnose a copybook and optional data file.
 ///
 /// Doctor speaks through findings, never through speculative probe logs:
@@ -43,7 +51,7 @@ pub fn run(
     strict_comments: bool,
     dialect: crate::DialectPreference,
     verbose: bool,
-    emit_profile: Option<PathBuf>,
+    emit_profile: Option<ProfileEmission>,
     dialect_flag: Option<crate::DialectPreference>,
 ) -> anyhow::Result<ExitCode> {
     if verbose {
@@ -91,7 +99,7 @@ fn run_inner(
     json: bool,
     strict_comments: bool,
     dialect: crate::DialectPreference,
-    emit_profile: Option<PathBuf>,
+    emit_profile: Option<ProfileEmission>,
     dialect_flag: Option<crate::DialectPreference>,
 ) -> anyhow::Result<ExitCode> {
     let core_dialect = match dialect {
@@ -164,8 +172,8 @@ fn run_inner(
     };
     let mut diagnosis = diagnose(&copybook_text, copybook, input_view, &options);
     let mut emit_failed = false;
-    if let Some(path) = emit_profile {
-        emit_failed = !emit_drafted_profile(&diagnosis, dialect_flag, &path);
+    if let Some(emission) = emit_profile {
+        emit_failed = !emit_drafted_profile(&diagnosis, dialect_flag, &emission);
     }
     preload.findings.append(&mut diagnosis.findings);
     let exit = finish(&preload.findings, json)?;
@@ -183,11 +191,17 @@ fn run_inner(
 /// unestablished framing/codepage) and write errors report to stderr and
 /// return `false`; the diagnosis exit code is left to [`finish`], except
 /// that a failed write escalates a healthy verdict (see [`run_inner`]).
+///
+/// The draft is a small text file for people to review and share, so it is
+/// written directly rather than through a private temporary file: a new file
+/// gets the usual umask permissions, and an overwrite keeps the target's mode
+/// and follows symlinks.
 fn emit_drafted_profile(
     diagnosis: &Diagnosis,
     dialect_flag: Option<crate::DialectPreference>,
-    path: &Path,
+    emission: &ProfileEmission,
 ) -> bool {
+    let path = emission.path.as_path();
     if diagnosis.has_failures() {
         eprintln!("profile not emitted: diagnosis has failures; fix them and rerun");
         return false;
@@ -197,7 +211,12 @@ fn emit_drafted_profile(
         return false;
     };
     let rendered = crate::profile_generate::render(&drafted);
-    match std::fs::write(path, rendered) {
+    let written = if emission.overwrite {
+        std::fs::write(path, &rendered)
+    } else {
+        write_new_file(path, rendered.as_bytes())
+    };
+    match written {
         Ok(()) => {
             if drafted.needs_review {
                 eprintln!(
@@ -222,6 +241,25 @@ fn emit_drafted_profile(
             false
         }
     }
+}
+
+/// Create `path` with `contents`, failing if anything already exists there.
+///
+/// `create_new` keeps the no-clobber promise for dangling symlinks and for a
+/// target that appears after dispatch's pre-check. A file this call created
+/// but could not fill is removed, so a retry is not refused.
+fn write_new_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    let written = std::io::Write::write_all(&mut file, contents);
+    drop(file);
+    if written.is_err() {
+        // Best effort: the write error is the one worth reporting.
+        let _ = std::fs::remove_file(path);
+    }
+    written
 }
 
 /// Read file metadata plus a bounded leading prefix: diagnosis probes the
@@ -301,4 +339,24 @@ fn finish(findings: &[DiagnosisFinding], json: bool) -> anyhow::Result<ExitCode>
         write_stdout_all(out.as_bytes())?;
     }
     Ok(exit)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::write_new_file;
+
+    /// The race dispatch's pre-check cannot see: the target already exists by
+    /// the time the draft is written.
+    #[test]
+    fn write_new_file_never_replaces_an_existing_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.toml");
+
+        write_new_file(&path, b"first").unwrap();
+        let error = write_new_file(&path, b"second").unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+    }
 }

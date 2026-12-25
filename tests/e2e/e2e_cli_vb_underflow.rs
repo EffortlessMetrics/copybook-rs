@@ -87,7 +87,8 @@ fn varied_blocks_short_middle_record_is_per_record_error() {
     let dir = TempDir::new().unwrap();
     let (assertion, out) = decode_vb(&dir, &varied_blocks());
     let output = assertion.get_output();
-    assert_eq!(output.status.code(), Some(2), "data error exits 2");
+    // CBKF maps to 4 whether or not the run continues past the record.
+    assert_eq!(output.status.code(), Some(4), "CBKF221 exits 4");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("CBKF221"),

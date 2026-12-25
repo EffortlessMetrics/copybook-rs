@@ -691,6 +691,29 @@ fn support_advise_corpus_nontail_odo_reports_invalid_input() {
 }
 
 #[test]
+fn support_advise_simple_fixture_is_supported() {
+    // `scripts/ci/release_smoke.sh` asserts this verdict, and the release tag
+    // fixes that script. If this verdict changes, update the script with it.
+    let copybook = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/copybooks/simple.cpy");
+    let output = Command::new(env!("CARGO_BIN_EXE_copybook"))
+        .args([
+            "support",
+            "--advise",
+            &copybook.to_string_lossy(),
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("failed to execute command");
+
+    assert_eq!(output.status.code(), Some(0));
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("advise JSON must parse");
+    assert_eq!(value["verdict"], "supported");
+}
+
+#[test]
 fn support_advise_json_emits_no_filesystem_paths() {
     // Redaction posture is a boundary invariant: machine output carries
     // ledger IDs, fingerprints, and bounded diagnostics, never the input

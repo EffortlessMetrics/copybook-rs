@@ -10,9 +10,7 @@ use copybook::core::{
 use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::path::Path;
-#[cfg(test)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 use tracing::{debug, info};
 
@@ -112,7 +110,10 @@ pub fn apply_field_projection(schema: Schema, select_args: &[String]) -> anyhow:
         selectors.len()
     );
     copybook::core::project_schema(&schema, &selectors).map_err(|err| {
-        anyhow::anyhow!("Failed to apply field projection with selectors {selectors:?}: {err}")
+        // Keep the typed error in the chain: its family decides the exit code.
+        let message =
+            format!("Failed to apply field projection with selectors {selectors:?}: {err}");
+        anyhow::Error::new(err).context(message)
     })
 }
 
@@ -140,42 +141,86 @@ pub fn build_parse_options(config: &ParseOptionsConfig) -> ParseOptions {
     }
 }
 
+/// Whether an output path names an existing file that the run also reads.
+///
+/// Both sides are resolved first, so `./data.bin`, a symlink, or different
+/// case on a case-insensitive filesystem still counts as the same file.
+/// Devices are not files that writing would destroy, and `-` is stdout.
+pub fn same_file(output: &Path, input: &Path) -> bool {
+    output != Path::new("-")
+        && fs::canonicalize(output).is_ok_and(|output| {
+            output.is_file() && fs::canonicalize(input).is_ok_and(|input| input == output)
+        })
+}
+
+/// Stdout that remembers whether its reader went away.
+struct StdoutStream {
+    stdout: io::StdoutLock<'static>,
+    consumer_closed: bool,
+}
+
+impl StdoutStream {
+    fn note<T>(&mut self, result: io::Result<T>) -> io::Result<T> {
+        self.consumer_closed |= result.as_ref().is_err_and(crate::is_consumer_closed);
+        result
+    }
+}
+
+impl Write for StdoutStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let result = self.stdout.write(buf);
+        self.note(result)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let result = self.stdout.flush();
+        self.note(result)
+    }
+}
+
 /// Run a streaming transformation, writing either to stdout (`-`) or atomically to a file.
+///
+/// A file target is only replaced when `publish` accepts the result; otherwise
+/// the output is discarded and the target stays as it was.
+///
+/// Returns the result and whether it went to stdout, or `None` when the stdout
+/// reader closed the pipe: the consumer has all it wants, so the run stops
+/// early without being a failure.
 ///
 /// # Errors
 ///
 /// Returns an error when input cannot be opened, the transformation fails, or the
-/// output cannot be written atomically.
-pub fn run_with_output<T, F>(
+/// output cannot be written.
+pub fn run_with_output<T, F, P>(
     input: &Path,
     output: &Path,
-    mut process: F,
-) -> anyhow::Result<(T, bool)>
+    process: F,
+    publish: P,
+) -> anyhow::Result<Option<(T, bool)>>
 where
-    F: FnMut(fs::File, &mut dyn Write) -> anyhow::Result<T>,
+    F: FnOnce(fs::File, &mut dyn Write) -> anyhow::Result<T>,
+    P: FnOnce(&T) -> bool,
 {
-    let write_to_stdout = output == Path::new("-");
+    let input_file =
+        fs::File::open(input).map_err(|e| file_read_error(InputRole::Input, input, &e))?;
 
-    if write_to_stdout {
-        let input_file =
-            fs::File::open(input).map_err(|e| file_read_error(InputRole::Input, input, &e))?;
-        let mut stdout = std::io::stdout().lock();
-        return Ok((process(input_file, &mut stdout)?, true));
+    if output == Path::new("-") {
+        let mut stream = StdoutStream {
+            stdout: io::stdout().lock(),
+            consumer_closed: false,
+        };
+        let result = process(input_file, &mut stream).and_then(|value| {
+            stream.flush()?;
+            Ok((value, true))
+        });
+        if stream.consumer_closed {
+            return Ok(None);
+        }
+        return result.map(Some);
     }
 
-    let mut summary = None;
-    atomic_write(output, |output_writer| {
-        let input_file = fs::File::open(input)
-            .map_err(|e| std::io::Error::other(file_read_error(InputRole::Input, input, &e)))?;
-        let run_summary = process(input_file, output_writer).map_err(std::io::Error::other)?;
-        summary = Some(run_summary);
-        Ok(())
-    })?;
-
-    let summary = summary.ok_or_else(|| {
-        anyhow::anyhow!("Internal error: summary not populated after successful processing")
-    })?;
-    Ok((summary, false))
+    let value = write_output(output, |writer| process(input_file, writer), publish)?;
+    Ok(Some((value, false)))
 }
 
 /// Controls how issue counts are printed in a processing summary.
@@ -264,26 +309,102 @@ pub fn atomic_write<P: AsRef<Path>, F>(path: P, write_fn: F) -> io::Result<()>
 where
     F: FnOnce(&mut dyn Write) -> io::Result<()>,
 {
-    let path = path.as_ref();
+    write_output(path.as_ref(), write_fn, |()| true)
+}
 
-    // Create temporary file in the same directory as the target
-    let temp_dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut temp_file = NamedTempFile::new_in(temp_dir)?;
+/// Write an output file through a sibling temporary file, replacing `path`
+/// only when `write_fn` succeeds and `publish` accepts its result.
+///
+/// Devices and pipes hold no content to protect and must not be replaced by a
+/// regular file, so they are written directly.
+fn write_output<T, E, F, P>(path: &Path, write_fn: F, publish: P) -> Result<T, E>
+where
+    E: From<io::Error>,
+    F: FnOnce(&mut dyn Write) -> Result<T, E>,
+    P: FnOnce(&T) -> bool,
+{
+    if is_device(path) {
+        debug!("Writing directly to device: {path:?}");
+        let mut device = fs::OpenOptions::new().write(true).open(path)?;
+        let value = write_fn(&mut device)?;
+        device.flush()?;
+        return Ok(value);
+    }
+
+    let target = follow_links(path);
+    let mut temp_file = temp_file_beside(&target)?;
 
     debug!("Writing to temporary file: {:?}", temp_file.path());
 
     // Write data to temporary file
-    write_fn(&mut temp_file)?;
+    let value = write_fn(&mut temp_file)?;
+    if !publish(&value) {
+        return Ok(value);
+    }
 
     // Ensure all data is written to disk
     temp_file.flush()?;
     temp_file.as_file().sync_all()?;
 
-    // Atomically rename temporary file to target
-    debug!("Renaming {:?} to {:?}", temp_file.path(), path);
-    temp_file.persist(path)?;
+    // An overwritten file keeps its mode, as it would with a shell redirection.
+    #[cfg(unix)]
+    if let Ok(existing) = fs::metadata(&target) {
+        temp_file
+            .as_file()
+            .set_permissions(existing.permissions())?;
+    }
 
-    Ok(())
+    // Atomically rename temporary file to target
+    debug!("Renaming {:?} to {:?}", temp_file.path(), target);
+    temp_file.persist(&target).map_err(|error| error.error)?;
+
+    Ok(value)
+}
+
+/// Whether `path` is an existing device or pipe such as `/dev/null`.
+///
+/// Windows cannot report metadata for its device names (`NUL`), so there any
+/// failure other than a missing or inaccessible file means a device.
+fn is_device(path: &Path) -> bool {
+    match fs::metadata(path) {
+        Ok(metadata) => !metadata.is_file() && !metadata.is_dir(),
+        Err(error) => {
+            cfg!(windows)
+                && !matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                )
+        }
+    }
+}
+
+/// Resolve symlinks, so that writing through a link updates its target. The
+/// target need not exist.
+fn follow_links(path: &Path) -> PathBuf {
+    // The depth at which Linux gives up on a chain of links.
+    const MAX_LINKS: usize = 40;
+
+    let mut target = path.to_path_buf();
+    for _ in 0..MAX_LINKS {
+        let Ok(next) = fs::read_link(&target) else {
+            break;
+        };
+        target = target.parent().unwrap_or(Path::new("")).join(next);
+    }
+    target
+}
+
+/// Create a temporary file in the directory of `target`, so that publishing it
+/// never crosses filesystems. It gets the permissions of any newly created
+/// file; the private default would make published outputs unreadable to others.
+fn temp_file_beside(target: &Path) -> io::Result<NamedTempFile> {
+    let directory = target.parent().unwrap_or(Path::new("."));
+    #[cfg(unix)]
+    return tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666))
+        .tempfile_in(directory);
+    #[cfg(not(unix))]
+    NamedTempFile::new_in(directory)
 }
 
 /// Atomically write data to a file that must not already exist.
@@ -308,10 +429,7 @@ where
 {
     let path = path.as_ref();
 
-    // Create temporary file in the same directory as the target so the
-    // hard link below never crosses filesystems.
-    let temp_dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut temp_file = NamedTempFile::new_in(temp_dir)?;
+    let mut temp_file = temp_file_beside(path)?;
 
     debug!("Writing to temporary file: {:?}", temp_file.path());
 
@@ -350,23 +468,23 @@ fn temp_path_for(target: &Path) -> PathBuf {
         PathBuf::from(temp_name)
     }
 }
-/// Determine exit code based on processing results.
+/// Determine the exit code of a completed run.
 ///
-/// Warnings never flip the exit code today; we still pass the flag through so that
-/// future summary logic can surface it without changing call sites. When errors are
-/// present the provided `failure_code` is returned (ensuring decode uses `CBKD`, encode
-/// uses `CBKE`, etc.). Otherwise we return [`ExitCode::Ok`].
-pub fn determine_exit_code(
-    has_warnings: bool,
-    has_errors: bool,
-    failure_code: ExitCode,
-) -> ExitCode {
-    let _ = has_warnings; // Currently informational only.
-    if has_errors {
-        failure_code
-    } else {
-        ExitCode::Ok
+/// Warnings alone succeed. Otherwise the most severe family among the captured
+/// record failures decides, as it does for fatal errors. `failure_code` covers
+/// families without an exit code of their own.
+pub fn determine_exit_code(summary: &RunSummary, failure_code: ExitCode) -> ExitCode {
+    if !summary.has_errors() {
+        return ExitCode::Ok;
     }
+    summary
+        .failures
+        .iter()
+        .map(|failure| {
+            ExitCode::from_family_prefix(failure.error.family_prefix()).unwrap_or(failure_code)
+        })
+        .max_by_key(|code| code.precedence())
+        .unwrap_or(failure_code)
 }
 
 /// Read file content from path or stdin if path is "-"
@@ -529,22 +647,29 @@ mod tests {
 
     #[test]
     fn test_determine_exit_code() {
+        let mut summary = RunSummary {
+            warnings: 1,
+            ..RunSummary::default()
+        };
+        assert_eq!(determine_exit_code(&summary, ExitCode::Data), ExitCode::Ok);
+
+        // A family without its own exit code takes the command's.
+        let unmappable = CoreError::new(ErrorCode::CBKC301_INVALID_EBCDIC_BYTE, "bad byte");
+        summary.note_failure(1, &unmappable);
         assert_eq!(
-            determine_exit_code(false, false, ExitCode::Data),
-            ExitCode::Ok
-        ); // No warnings, no errors
-        assert_eq!(
-            determine_exit_code(true, false, ExitCode::Data),
-            ExitCode::Ok
-        ); // Warnings only
-        assert_eq!(
-            determine_exit_code(false, true, ExitCode::Data),
-            ExitCode::Data
-        ); // Errors only
-        assert_eq!(
-            determine_exit_code(true, true, ExitCode::Encode),
+            determine_exit_code(&summary, ExitCode::Encode),
             ExitCode::Encode
-        ); // Both warnings and errors adopt failure variant
+        );
+
+        // The most severe family wins, whatever the order.
+        let framing = CoreError::new(ErrorCode::CBKF221_RDW_UNDERFLOW, "short record");
+        let number = CoreError::new(ErrorCode::CBKD411_ZONED_BAD_SIGN, "bad sign");
+        summary.note_failure(2, &framing);
+        summary.note_failure(3, &number);
+        assert_eq!(
+            determine_exit_code(&summary, ExitCode::Data),
+            ExitCode::Format
+        );
     }
 
     #[test]

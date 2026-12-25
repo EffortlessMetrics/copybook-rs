@@ -3975,8 +3975,8 @@ fn verify_publish_workflow_inventory() -> Result<()> {
         .context("loading .github/workflows/publish-dry-run.yml")?;
 
     for line in [
-        "cargo run -p xtask -- publish plan --check",
-        "cargo run -p xtask -- publish plan --format json > \"${PLAN_JSON}\"",
+        "cargo run --locked -p xtask -- publish plan --check",
+        "cargo run --locked -p xtask -- publish plan --format json > \"${PLAN_JSON}\"",
     ] {
         if !publish_workflow.contains(line) {
             bail!("publish workflow inventory mismatch: missing `{line}` in publish workflow");
@@ -4007,7 +4007,7 @@ fn verify_publish_workflow_inventory() -> Result<()> {
     }
     for line in [
         "{crate[\"package\"]} {crate[\"version\"]}",
-        "probe_package_version",
+        "verify_published_checksum",
         "wait_for_version",
         "crates_index_ready.sh",
     ] {

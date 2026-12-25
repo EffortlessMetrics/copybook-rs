@@ -256,7 +256,8 @@ fn vb_rdw_reserved_preserved_per_record() {
     let mut writer = VbBlockWriter::new(&mut out);
     writer.write_record_from_payload(b"data", 0xBEEF).unwrap();
     writer.finish().unwrap();
-    let records = read_all(&out, true);
+    // Strict mode rejects non-zero nested reserved bytes with CBKR211.
+    let records = read_all(&out, false);
     assert_eq!(records[0].rdw_reserved, 0xBEEF);
     assert_eq!(records[0].payload, b"data");
 }

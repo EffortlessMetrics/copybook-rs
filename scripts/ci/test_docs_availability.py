@@ -114,7 +114,7 @@ class OverallTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             workspace = lib_workspace(Path(tmp), ["demo"])
             fetch = fetch_of({f"{BASE}/crate/demo/0.8.1": (404, None)})
-            result = check_plan(plan("demo"), fetch, workspace, 5.0, 2, BASE)
+            result = check_plan(plan("demo"), fetch, workspace, 5.0, 0, BASE)
             self.assertEqual(result["overall"], "failed")
             self.assertEqual(result["crates"][0]["status"], "crate-missing")
 
@@ -174,7 +174,7 @@ class ReadOnlyTest(unittest.TestCase):
                 imports.add(node.module.split(".")[0])
         self.assertLessEqual(
             imports, {"__future__", "argparse", "datetime", "json", "sys",
-                      "urllib", "pathlib"})
+                      "time", "urllib", "pathlib"})
         for forbidden in ("subprocess", "socket", "os.system", "shutil",
                           "cargo ", "gh release", "crates.io"):
             self.assertNotIn(forbidden, source)

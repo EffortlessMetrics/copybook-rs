@@ -19,10 +19,18 @@
 #     exit 1  reachable index, exact version not listed (absent, different
 #             version, or malformed entry) — readiness unconfirmed
 #     exit 2  lookup/tool failure (index unreachable, curl missing/failed
-#             for transport reasons) — must block the dependent publish
+#             for transport reasons) — readiness unknown. A crate's first
+#             publish also looks like this: the index answers 404 until the
+#             package exists.
+#     On exit 0, INDEX_ENTRY holds the matching index line.
 #   wait_for_version <package> <version> [max_attempts] [delay_seconds]
 #     polls probe_package_version; exit 0 on first ready, exit 1 when the
-#     bound expires (reports which package is blocked) or on tool failure.
+#     bound expires (reports which package is blocked). Lookup failures are
+#     retried within the same bound: one transient error must not strand a
+#     half-published plan.
+#   verify_published_checksum <package> <version> <crate-file>
+#     compares the index checksum with a locally packaged .crate. Call it
+#     after a successful probe or wait; exit 0 only on an exact match.
 set -euo pipefail
 
 CURL_BIN="${CURL_BIN:-curl}"
@@ -70,7 +78,7 @@ probe_package_version() {
   # whitespace is tolerated because only the version string is exact.
   local version_pattern
   version_pattern="$(printf '%s' "${version}" | sed 's/\./\\./g')"
-  if printf '%s\n' "${body}" | grep -qE "\"vers\"[[:space:]]*:[[:space:]]*\"${version_pattern}\""; then
+  if INDEX_ENTRY="$(printf '%s\n' "${body}" | grep -E "\"vers\"[[:space:]]*:[[:space:]]*\"${version_pattern}\"")"; then
     return 0
   fi
   printf 'probe: %s@%s not listed in index entry\n' "${package}" "${version}" >&2
@@ -95,10 +103,6 @@ wait_for_version() {
       echo "  ${package}@${version} resolvable (attempt ${attempt}/${max_attempts})"
       return 0
     fi
-    if [ "${rc}" -eq 2 ]; then
-      echo "  FAILED: index lookup for ${package} failed; blocking dependent publish" >&2
-      return 1
-    fi
     if [ "${attempt}" -eq "${max_attempts}" ]; then
       break
     fi
@@ -108,4 +112,26 @@ wait_for_version() {
   done
   echo "  FAILED: ${package}@${version} not resolvable after ${max_attempts} attempts; blocking dependent publish" >&2
   return 1
+}
+
+verify_published_checksum() {
+  local package="$1"
+  local version="$2"
+  local crate_file="$3"
+  local published
+  local packaged
+  published="$(printf '%s\n' "${INDEX_ENTRY:-}" | sed -n 's/.*"cksum"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{64\}\)".*/\1/p')"
+  if [ -z "${published}" ]; then
+    echo "  FAILED: no index checksum for ${package}@${version}" >&2
+    return 1
+  fi
+  if ! packaged="$(sha256sum < "${crate_file}")"; then
+    echo "  FAILED: cannot hash ${crate_file}" >&2
+    return 1
+  fi
+  packaged="${packaged%% *}"
+  if [ "${published}" != "${packaged}" ]; then
+    echo "  FAILED: ${package}@${version} on the registry (${published}) was not built from this source (${packaged})" >&2
+    return 1
+  fi
 }

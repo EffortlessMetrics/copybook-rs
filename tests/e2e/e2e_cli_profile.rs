@@ -794,7 +794,8 @@ fn encode_profile_rdw_over_cap_lenient_counts_failure() {
         .arg(&out)
         .assert()
         .failure()
-        .code(3)
+        // Same exit code as the fail-fast run: CBKF maps to 4.
+        .code(4)
         .stderr(predicate::str::contains("CBKF226_RECORD_BOUND_EXCEEDED"));
     assert!(
         std::fs::read(&out).expect("read output").is_empty(),
@@ -860,7 +861,8 @@ fn encode_enforces_profile_unmappable_policy() {
         .arg(&error_out)
         .assert()
         .failure()
-        .code(5)
+        // Bad encode input is a validation failure, not an internal error.
+        .code(3)
         .stderr(predicate::str::contains("CBKC301_INVALID_EBCDIC_BYTE"));
 
     let replace_profile = write_temp_file(

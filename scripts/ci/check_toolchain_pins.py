@@ -29,7 +29,7 @@ def step_blocks(path: Path) -> list[tuple[int, list[str]]]:
     blocks: list[tuple[int, list[str]]] = []
     current: list[str] = []
     start = 0
-    for lineno, line in enumerate(path.read_text().splitlines(), start=1):
+    for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
         stripped = line.lstrip()
         indent = len(line) - len(stripped)
         if stripped.startswith("- ") and indent <= 10 and current:
@@ -50,7 +50,7 @@ def violations_for(workflows: Path) -> list[str]:
     problems: list[str] = []
     for path in sorted(workflows.glob("*.yml")):
         try:
-            whole = path.read_text()
+            whole = path.read_text(encoding="utf-8")
         except OSError:
             continue
         # A file-level RUSTUP_TOOLCHAIN opt-out covers every step.
@@ -76,7 +76,7 @@ def job_blocks(path: Path) -> list[tuple[str, int, list[str]]]:
     current: list[str] = []
     name = ""
     start = 0
-    for lineno, line in enumerate(path.read_text().splitlines(), start=1):
+    for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
         stripped = line.lstrip()
         indent = len(line) - len(stripped)
         if line.startswith("  ") and not line.startswith("   ") and stripped.endswith(":"):

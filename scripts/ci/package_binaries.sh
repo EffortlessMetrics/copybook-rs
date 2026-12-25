@@ -10,8 +10,8 @@
 #   copybook-<version>-<triple>.tar.gz
 #   copybook-<version>-<triple>.tar.gz.sha256
 #
-# The tarball holds one file: the `copybook` binary (plus `.exe` on
-# Windows triples). Deterministic metadata is intentionally not claimed;
+# The tarball holds the `copybook` binary (`copybook.exe` on Windows triples)
+# plus README, license and third-party notices. Deterministic metadata is intentionally not claimed;
 # the `.sha256` beside the artifact is the integrity contract.
 set -euo pipefail
 
@@ -44,11 +44,15 @@ if [ ! -f "${BINDIR}/${BINARY}" ]; then
   exit 1
 fi
 
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+DOCS=(README.md LICENSE COPYING THIRD_PARTY_NOTICES.md)
+
 ARCHIVE="copybook-${VERSION}-${TRIPLE}.tar.gz"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "${STAGE}"' EXIT
 cp "${BINDIR}/${BINARY}" "${STAGE}/${BINARY}"
-tar -czf "${ARCHIVE}" -C "${STAGE}" "${BINARY}"
+cp "${DOCS[@]/#/${REPO_ROOT}/}" "${STAGE}/"
+tar -czf "${ARCHIVE}" -C "${STAGE}" "${BINARY}" "${DOCS[@]}"
 # Portable SHA-256: macOS runners have no sha256sum.
 if command -v sha256sum >/dev/null 2>&1; then
   sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"

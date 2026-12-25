@@ -2,6 +2,12 @@
 # cargo-about configuration for generating third-party notices
 # This allowlist applies to third-party dependencies only.
 # The workspace and first-party crates remain AGPL-3.0-or-later.
+# License texts come from the packaged crate sources only, so regeneration is
+# reproducible and does not depend on the clearlydefined.io service.
+no-clearly-defined = true
+# Dev- and build-dependencies are not part of the shipped binary.
+ignore-dev-dependencies = true
+ignore-build-dependencies = true
 accepted = [
     "MIT",
     "Apache-2.0",
@@ -16,7 +22,7 @@ accepted = [
     "OpenSSL",
     "CC0-1.0",
     "Unlicense",
-    "AGPL-3.0-or-later",
+    "AGPL-3.0",
     "BlueOak-1.0.0",
     "CDLA-Permissive-2.0",
 ]

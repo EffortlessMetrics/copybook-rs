@@ -123,12 +123,12 @@ fn rdw_ignores_lrecl_hint() {
 }
 
 #[test]
-fn rdw_truncated_header_returns_none_in_lenient_mode() {
+fn rdw_truncated_header_is_underflow_in_lenient_mode() {
     // Only 2 bytes instead of 4-byte RDW header.
-    // In lenient mode (default for read_record), incomplete headers are treated as EOF.
+    // A cut-off header is fatal even in lenient mode (the read_record default).
     let mut cursor = Cursor::new(vec![0x00, 0x05]);
-    let result = read_record(&mut cursor, RecordFormat::RDW, None).unwrap();
-    assert!(result.is_none());
+    let err = read_record(&mut cursor, RecordFormat::RDW, None).unwrap_err();
+    assert_eq!(err.code, ErrorCode::CBKF221_RDW_UNDERFLOW);
 }
 
 #[test]

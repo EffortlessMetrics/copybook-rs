@@ -17,7 +17,7 @@ use copybook::codec::ownership::{
     query_field_range_in_record,
 };
 use copybook::codec::resolved_manifest::{GenerateInputs, ManifestTool, ResolvedManifest};
-use copybook::core::source_bundle::SourceBundle;
+use copybook::core::source_bundle::{SourceBundle, logical_id_for_path};
 use copybook::core::{
     FeatureFlags, Field, FieldKind, Occurs, ParseOptions, Schema, parse_copybook_with_feature_flags,
 };
@@ -39,7 +39,7 @@ pub fn run(
     codepage: Codepage,
     strict: bool,
     strict_comments: bool,
-    dialect: crate::DialectPreference,
+    dialect: copybook::core::dialect::Dialect,
     feature_flags: &FeatureFlags,
 ) -> anyhow::Result<ExitCode> {
     info!("Inspecting copybook: {:?}", copybook);
@@ -58,7 +58,7 @@ pub fn run(
         codepage: codepage.to_string(),
         emit_filler: false,
         allow_inline_comments: !strict_comments,
-        dialect: dialect.into(),
+        dialect,
     };
     // #656 Phase D: CLI-resolved flags passed explicitly; no global state.
     let schema = parse_schema(&copybook_text, &options, feature_flags)?;
@@ -96,13 +96,14 @@ pub enum InspectQueryFormat {
 #[derive(clap::Args, Debug)]
 pub struct InspectQueryArgs {
     /// Record format (explicit, no auto-detection). Supplies framing for
-    /// source-backed ownership queries unless --profile does; the legacy
+    /// source-backed ownership queries unless --profile does; the
     /// layout report and --emit-manifest need no flag.
     #[arg(long)]
     pub format: Option<copybook::codec::RecordFormat>,
     /// Answer an ownership query from a pre-generated manifest document.
-    /// Reads no copybook and no record data; conflicts with COPYBOOK
-    /// and --profile, which the manifest already binds.
+    /// Reads no copybook and no record data; conflicts with COPYBOOK,
+    /// --profile, --format, --codepage, --dialect, --strict and
+    /// --strict-comments, which the manifest already binds.
     #[arg(long, value_name = "FILE")]
     pub manifest: Option<PathBuf>,
     /// Payload-relative byte to own. Exactly one of --payload-byte
@@ -158,11 +159,8 @@ pub fn build_manifest(
     };
     let schema = parse_schema(&copybook_text, &options, feature_flags)?;
 
-    let logical_id = copybook
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or("copybook");
-    let bundle = SourceBundle::single(logical_id, copybook_text.as_bytes())
+    let logical_id = logical_id_for_path(copybook);
+    let bundle = SourceBundle::single(&logical_id, copybook_text.as_bytes())
         .map_err(|error| anyhow::anyhow!("cannot build source bundle for {logical_id}: {error}"))?;
     ResolvedManifest::generate(GenerateInputs {
         bundle: &bundle,
@@ -631,62 +629,6 @@ fn render_decode_note(output: &mut String, note: &DecodeNote) {
     );
 }
 
-/// Resolved interpretation a failure pointer replays: everything the
-/// `explain` occurrence mode accepts that `inspect` also resolves, so the
-/// replay reproduces the failure instead of decoding clean under defaults.
-pub struct ExplainReplay<'a> {
-    /// Copybook file the interpretation resolves from.
-    pub copybook: &'a Path,
-    /// Record data file holding the failing record.
-    pub input: &'a Path,
-    /// 1-based failing record number within the input.
-    pub index: u64,
-    /// Resolved framing for record iteration.
-    pub format: copybook::codec::RecordFormat,
-    /// Resolved character encoding.
-    pub codepage: Codepage,
-    /// Effective strict mode.
-    pub strict: bool,
-    /// Whether inline comments were disabled for the run.
-    pub strict_comments: bool,
-    /// Resolved ODO `min_count` interpretation.
-    pub dialect: copybook::core::dialect::Dialect,
-}
-
-/// Point a failing record at its deep dive: the `explain` occurrence mode
-/// replays this record under the resolved interpretation.
-///
-/// Strict mode, comment policy, and dialect ride the hint because `explain`
-/// defaults them independently: without them a strict-only failure would
-/// replay clean. Paths render shell-quoted for paste safety. Human output
-/// only: machine answers carry the note's code and message, never local
-/// paths.
-#[must_use]
-pub fn explain_hint(code: &str, replay: &ExplainReplay<'_>) -> String {
-    use copybook::codec::diagnose::shell_quote;
-    let dialect_flag = match replay.dialect {
-        copybook::core::dialect::Dialect::Normative => "n",
-        copybook::core::dialect::Dialect::ZeroTolerant => "0",
-        copybook::core::dialect::Dialect::OneTolerant => "1",
-    };
-    let mut hint = format!(
-        "See: copybook explain {code} --copybook {} --input {} --record {} \
-         --record-format {} --codepage {} --dialect {dialect_flag}",
-        shell_quote(replay.copybook),
-        shell_quote(replay.input),
-        replay.index,
-        replay.format,
-        replay.codepage,
-    );
-    if replay.strict {
-        hint.push_str(" --strict");
-    }
-    if replay.strict_comments {
-        hint.push_str(" --strict-comments");
-    }
-    hint
-}
-
 /// One-line role label for the human table.
 fn role_label(role: MatchRole) -> &'static str {
     match role {
@@ -1151,50 +1093,5 @@ mod tests {
         assert!(rendered.contains("CBKR211_RDW_RESERVED_NONZERO"));
         assert!(!rendered.contains("field "), "no field to name");
         assert!(!rendered.contains("byte offset"), "no offset to name");
-    }
-
-    #[test]
-    fn explain_hint_names_runnable_occurrence() {
-        let hint = explain_hint(
-            "CBKD411_ZONED_BAD_SIGN",
-            &ExplainReplay {
-                copybook: Path::new("a.cpy"),
-                input: Path::new("b.bin"),
-                index: 2,
-                format: copybook::codec::RecordFormat::Fixed,
-                codepage: Codepage::CP037,
-                strict: false,
-                strict_comments: false,
-                dialect: copybook::core::dialect::Dialect::Normative,
-            },
-        );
-        assert_eq!(
-            hint,
-            "See: copybook explain CBKD411_ZONED_BAD_SIGN --copybook a.cpy \
-             --input b.bin --record 2 --record-format fixed --codepage cp037 --dialect n"
-        );
-    }
-
-    #[test]
-    fn explain_hint_replays_strict_quotes_paths() {
-        let hint = explain_hint(
-            "CBKD411_ZONED_BAD_SIGN",
-            &ExplainReplay {
-                copybook: Path::new("my dir/a.cpy"),
-                input: Path::new("b$(x).bin"),
-                index: 2,
-                format: copybook::codec::RecordFormat::Fixed,
-                codepage: Codepage::CP037,
-                strict: true,
-                strict_comments: true,
-                dialect: copybook::core::dialect::Dialect::ZeroTolerant,
-            },
-        );
-        assert_eq!(
-            hint,
-            "See: copybook explain CBKD411_ZONED_BAD_SIGN --copybook 'my dir/a.cpy' \
-             --input 'b$(x).bin' --record 2 --record-format fixed --codepage cp037 \
-             --dialect 0 --strict --strict-comments"
-        );
     }
 }

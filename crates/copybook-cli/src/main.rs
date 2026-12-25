@@ -9,14 +9,14 @@ use crate::cli_config::{
     DialectPreference, FeatureFlagOpts, ZonedEncodingPreference, initialize_feature_flags,
     list_all_features,
 };
-use crate::exit_codes::ExitCode;
+use crate::exit_codes::{ExitCode, ExitCodeContext};
 use anyhow::Error as AnyhowError;
 #[cfg(feature = "metrics")]
 use anyhow::anyhow;
 #[cfg(feature = "metrics")]
 use clap::Args;
 use clap::error::ErrorKind as ClapErrorKind;
-use clap::{ColorChoice, Parser, Subcommand};
+use clap::{ColorChoice, CommandFactory as _, Parser, Subcommand};
 use copybook::codec::{
     Codepage, FloatFormat, JsonNumberMode, RawMode, RecordFormat, TextTerminator, UnmappablePolicy,
 };
@@ -59,11 +59,13 @@ pub mod subcode {
     /// Policy enforcement: the interpretation profile (`--profile`) cannot
     /// be read, parsed, or validated.
     pub const PROFILE_INVALID: u16 = 403;
-    /// Policy enforcement: the `--emit-manifest` target is refused —
-    /// it already exists (pass `--overwrite-manifest`) or is not a file
-    /// path that can hold a manifest (`-` would mix the manifest with the
-    /// layout report on stdout).
-    pub const MANIFEST_TARGET_REFUSED: u16 = 404;
+    /// Policy enforcement: the `--emit-manifest` or `--emit-profile` target
+    /// is refused — it already exists (pass `--overwrite-manifest` or
+    /// `--overwrite-profile`) or is not a file path that can hold a
+    /// manifest (`-` would mix the manifest with the layout report on
+    /// stdout). Also any output path that names one of the run's own input
+    /// files, which writing would destroy.
+    pub const EMIT_TARGET_REFUSED: u16 = 404;
     /// Policy enforcement: the profile file cannot be read. Distinct from
     /// `PROFILE_INVALID`: a missing or unreadable path is not invalid
     /// contents, and default machine output stays path-safe.
@@ -73,8 +75,8 @@ pub mod subcode {
     pub const ENV_INVALID: u16 = 406;
     /// Query guardrail: the inspect ownership selectors contradict each
     /// other or their input (`--payload-byte` with `--field`, `--manifest`
-    /// with `COPYBOOK` or `--profile`, a query with no input). The run
-    /// stops; pass exactly one selector and one input.
+    /// with `COPYBOOK`, `--profile` or an interpretation flag, a query with
+    /// no input). The run stops; pass exactly one selector and one input.
     pub const QUERY_CONTRADICTION: u16 = 407;
     /// Query guardrail: the requested field path names no field, alias, or
     /// condition, or a short name matches several entries. The run stops;
@@ -143,9 +145,10 @@ Two settings are never guessed and are worth getting right first:
   --codepage  cp037 (default), cp273, cp500, cp1047, cp1140, or ascii. A
               mismatch decodes without error but yields mojibake text.
 
-Exit codes: 0 success, 2 data errors (CBKD), 3 validation/parse/schema/encode
-errors (CBKP/CBKS/CBKE), 4 file/record-format errors (CBKF/CBKR), 5 internal
-errors (CBKI), 1 otherwise.
+Exit codes: 0 success, 2 data errors (CBKD), 3 usage/parse/schema/encode errors
+(CBKP/CBKS/CBKE), 4 file/record-format errors (CBKF/CBKR), 5 internal and
+unclassified errors (CBKI), 1 unknown `support --check` ID. An unmappable
+character (CBKC301) exits 2 on decode and 3 on encode.
 
 Error codes: docs/reference/ERROR_CODES.md
 Full CLI reference: docs/CLI_REFERENCE.md";
@@ -155,10 +158,10 @@ Full CLI reference: docs/CLI_REFERENCE.md";
 #[command(about = "Modern COBOL copybook parser and data converter")]
 #[command(long_about = LONG_ABOUT)]
 #[command(after_help = AFTER_HELP)]
-#[command(version)]
+#[command(version, arg_required_else_help = true)]
 struct Cli {
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 
     /// Enable verbose logging
     #[arg(short, long)]
@@ -635,6 +638,10 @@ Examples:
         /// to decide. Nothing is emitted when the diagnosis has failures.
         #[arg(long, value_name = "PROFILE")]
         emit_profile: Option<PathBuf>,
+        /// Allow overwriting the --emit-profile target when it already
+        /// exists. Without this flag, emission refuses to replace a file.
+        #[arg(long, requires = "emit_profile")]
+        overwrite_profile: bool,
     },
     /// Determinism validation for encode/decode operations
     #[command(after_help = "\
@@ -704,7 +711,15 @@ fn run() -> anyhow::Result<ExitCode> {
         "COPYBOOK_TEST_PANIC triggered"
     );
 
-    let cli = match Cli::try_parse() {
+    // `--list-features` is the one run that needs no subcommand; without it the
+    // second parse reports the missing one.
+    let parsed = Cli::try_parse().and_then(|cli| {
+        if cli.command.is_none() && !cli.feature_flags.list_features {
+            Cli::command().subcommand_required(true).try_get_matches()?;
+        }
+        Ok(cli)
+    });
+    let cli = match parsed {
         Ok(cli) => cli,
         Err(err) => {
             let kind = err.kind();
@@ -762,7 +777,9 @@ fn run() -> anyhow::Result<ExitCode> {
     // Handle feature flags: the CLI resolves CLI args, env vars, and config
     // files into one explicit value here (#656 Phase D) and passes it down
     // to every command. No process-global flag state exists anymore.
-    let feature_flags = initialize_feature_flags(&cli.feature_flags)?;
+    // A bad flag or config file is a usage mistake, not an internal error.
+    let feature_flags = initialize_feature_flags(&cli.feature_flags)
+        .map_err(|error| ExitCodeContext::attach(error, ExitCode::Encode))?;
 
     if cli.feature_flags.list_features {
         list_all_features(&feature_flags)?;
@@ -771,7 +788,9 @@ fn run() -> anyhow::Result<ExitCode> {
 
     let strict_policy = effective_strict_policy(&cli);
     let verbose = cli.verbose || feature_flags.is_enabled(Feature::VerboseLogging);
-    let command = cli.command;
+    let command = cli
+        .command
+        .ok_or_else(|| anyhow::anyhow!("internal error: no subcommand after argument parsing"))?;
 
     // Initialize tracing
     let default_directive = if verbose { "debug" } else { "warn" };
@@ -1016,6 +1035,10 @@ fn map_error_to_exit_code(err: &AnyhowError) -> ExitCode {
 }
 
 fn dominant_exit_code(err: &AnyhowError) -> ExitCode {
+    if let Some(context) = err.downcast_ref::<ExitCodeContext>() {
+        return context.exit;
+    }
+
     let mut best = ExitCode::Unknown;
     let mut best_precedence = best.precedence();
 

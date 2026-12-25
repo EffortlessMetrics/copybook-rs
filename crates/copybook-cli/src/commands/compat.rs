@@ -10,9 +10,11 @@
 //! reject breaking copybook changes with `--fail-on`.
 
 use crate::commands::support::OutputFormat;
+use crate::commands::support_advise::{analyze_copybook, parse_resolved_schema};
 use crate::exit_codes::ExitCode;
 use crate::write_stdout_all;
 use copybook::core::schema_diff::{FieldChange, FieldChangeKind, SchemaDiff, diff_schemas};
+use copybook::core::{Dialect, FeatureFlags};
 use copybook::support_matrix::advise::{
     AdviseResult, AssessmentStatus, ScenarioChange, Verdict, compare_assessments,
 };
@@ -94,21 +96,20 @@ pub fn run(
     head: &Path,
     record_format: &str,
     codepage: &str,
-    dialect: Option<crate::cli_config::DialectPreference>,
+    dialect: Dialect,
     fail_on: FailOn,
     output: OutputFormat,
+    feature_flags: &FeatureFlags,
 ) -> anyhow::Result<ExitCode> {
-    let base_result =
-        super::support_advise::analyze_copybook(base, record_format, codepage, dialect)?;
-    let head_result =
-        super::support_advise::analyze_copybook(head, record_format, codepage, dialect)?;
+    let base_result = analyze_copybook(base, record_format, codepage, dialect, feature_flags)?;
+    let head_result = analyze_copybook(head, record_format, codepage, dialect, feature_flags)?;
 
     // Resolved-schema comparison judges the record layout both sides
     // established. Either side failing to resolve means there is no layout
     // to compare, which is inconclusive, never compatible.
     let schema_diff = match (
-        super::support_advise::parse_resolved_schema(base, dialect),
-        super::support_advise::parse_resolved_schema(head, dialect),
+        parse_resolved_schema(base, dialect, feature_flags),
+        parse_resolved_schema(head, dialect, feature_flags),
     ) {
         (Ok(base_schema), Ok(head_schema)) => Some(diff_schemas(&base_schema, &head_schema)),
         _ => None,

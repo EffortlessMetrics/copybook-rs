@@ -8,7 +8,7 @@ use crate::utils::{
     run_with_output,
 };
 use crate::{write_stderr_all, write_stdout_all};
-use anyhow::bail;
+use anyhow::{Context as _, bail};
 use copybook::codec::{Codepage, EncodeOptions, FloatFormat, RecordFormat, TextTerminator};
 use std::fmt::Write as _;
 use std::path::Path;
@@ -55,7 +55,9 @@ pub fn run(
             strict: options.strict,
             strict_comments: options.strict_comments,
             codepage: &codepage,
-            emit_filler: false,
+            // Name FILLER items as `decode --emit-filler` does, so that their
+            // content is recognised rather than dropped.
+            emit_filler: true,
             dialect: options.dialect,
         },
         options.select,
@@ -79,8 +81,12 @@ pub fn run(
         .with_float_format(options.float_format)
         .with_text_terminator(options.text_terminator);
 
-    let (summary, write_to_stdout) =
-        run_with_output(input, output, |input_file, output_writer| {
+    // A fail-fast run that stopped early holds only a prefix of the data, so it
+    // must not replace an earlier complete output.
+    let Some((summary, write_to_stdout)) = run_with_output(
+        input,
+        output,
+        |input_file, output_writer| {
             Ok(copybook::codec::encode_jsonl_to_file_with_policy(
                 &working_schema,
                 input_file,
@@ -88,7 +94,12 @@ pub fn run(
                 &encode_options,
                 options.execution_policy,
             )?)
-        })?;
+        },
+        |summary| !(options.fail_fast && summary.has_errors()),
+    )?
+    else {
+        return Ok(ExitCode::Ok);
+    };
 
     // Print comprehensive summary (only when not writing to stdout)
     if !write_to_stdout {
@@ -118,6 +129,9 @@ pub fn run(
             first.error.code(),
         );
     }
+    if options.fail_fast && summary.has_errors() && !write_to_stdout {
+        failure_output.push_str("No output file was written.\n");
+    }
     if !failure_output.is_empty() {
         write_stderr_all(failure_output.as_bytes())?;
     }
@@ -146,7 +160,7 @@ pub fn run(
         write_stderr_all(err_output.as_bytes())?;
     }
 
-    // Check for fatal errors when fail-fast is enabled.
+    // Check for fatal errors when fail-fast is enabled. Nothing was published.
     //
     // `map_error_to_exit_code` derives the process exit code from the CBK* prefix it
     // finds in the error chain, and `parse_prefix_from_str` only inspects the message's
@@ -155,12 +169,14 @@ pub fn run(
     // the user their bad input was a bug in copybook-rs. Lead with the stable code.
     if options.fail_fast && summary.has_errors() {
         if let Some(first) = summary.failures.first() {
-            bail!(
-                "{} (record {})\n  Explain a failure: copybook explain {}",
-                first.error,
-                first.record_index,
-                first.error.code()
-            );
+            return Err(first.error.clone()).with_context(|| {
+                format!(
+                    "{} (record {})\n  Explain a failure: copybook explain {}",
+                    first.error,
+                    first.record_index,
+                    first.error.code()
+                )
+            });
         }
         bail!(
             "{}: encoding failed with {} error(s)",
@@ -172,10 +188,5 @@ pub fn run(
     info!("Encode completed successfully");
 
     // Return appropriate exit code based on normative specification
-    let exit_code = determine_exit_code(
-        summary.has_warnings(),
-        summary.has_errors(),
-        ExitCode::Encode,
-    );
-    Ok(exit_code)
+    Ok(determine_exit_code(&summary, ExitCode::Encode))
 }

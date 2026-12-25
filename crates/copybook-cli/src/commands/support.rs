@@ -81,8 +81,10 @@ pub fn run(args: &SupportArgs, feature_flags: &FeatureFlags) -> anyhow::Result<E
             copybook,
             &args.record_format.to_string(),
             &args.codepage.to_string(),
-            args.dialect,
+            args.dialect
+                .map_or(copybook::core::Dialect::Normative, Into::into),
             args.format,
+            feature_flags,
         );
     }
 

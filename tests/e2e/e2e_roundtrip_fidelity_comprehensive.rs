@@ -649,10 +649,10 @@ fn roundtrip_filler_preserves_spaces() {
            05  FILLER PIC X(8).
            05  CODE   PIC 9(3).
 ";
-    // 4 + 8 + 3 = 15 bytes; FILLER omitted from JSON so encode fills with 0x00
+    // 4 + 8 + 3 = 15 bytes; FILLER omitted from JSON so encode fills with spaces
     let mut data = Vec::new();
     data.extend_from_slice(&[0xC1, 0xC2, 0xC3, 0xC4]); // "ABCD"
-    data.extend_from_slice(&[0x00; 8]); // FILLER (zeros — encoder default)
+    data.extend_from_slice(&[0x40; 8]); // FILLER (EBCDIC spaces)
     data.extend_from_slice(&[0xF0, 0xF4, 0xF2]); // "042"
     roundtrip_test(cpy, &data, "cp037");
 }

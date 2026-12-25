@@ -17,6 +17,7 @@ use crate::zoned_overpunch::ZeroSignPolicy;
 use base64::Engine;
 use copybook_core::{Error, ErrorCode, Result, Schema};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::convert::TryFrom;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -320,6 +321,10 @@ fn process_fields_recursive(
     let mut deferred_group_views = Vec::new();
 
     for (field_index, field) in fields.iter().enumerate() {
+        if !options.emit_filler && is_unnamed_storage(field) {
+            continue;
+        }
+
         match (&field.kind, &field.occurs) {
             (_, Some(occurs)) => {
                 process_array_field(
@@ -348,19 +353,30 @@ fn process_fields_recursive(
                     encoding_acc,
                 )
                 .map_err(|error| with_field_identity(error, field))?;
+                let emit_group_object = options.emit_filler || !is_filler_field(field);
                 if is_scalar_target_group_redefine(field, fields) {
-                    let group_value = Value::Object(group_obj);
-                    if let Value::Object(group_fields) = &group_value {
-                        insert_decoded_group_fields(
-                            json_obj,
-                            group_fields,
-                            &mut encoding_acc[metadata_start..],
-                            options.emit_filler,
-                        );
+                    insert_decoded_group_fields(
+                        json_obj,
+                        &group_obj,
+                        &mut encoding_acc[metadata_start..],
+                    );
+                    if emit_group_object {
+                        deferred_group_views.push((json_field_name(field), group_obj));
                     }
-                    deferred_group_views.push((field.name.clone(), group_value));
-                } else if field.redefines_of.is_none() {
-                    insert_decoded_field(json_obj, &field.name, Value::Object(group_obj));
+                } else if field.redefines_of.is_some() {
+                    // Group-over-group views are not emitted.
+                } else if emit_group_object {
+                    insert_decoded_field(
+                        json_obj,
+                        &json_field_name(field),
+                        Value::Object(group_obj),
+                    );
+                } else {
+                    insert_decoded_group_fields(
+                        json_obj,
+                        &group_obj,
+                        &mut encoding_acc[metadata_start..],
+                    );
                 }
             }
             (FieldKind::Group, None) => {
@@ -374,6 +390,11 @@ fn process_fields_recursive(
                     encoding_acc,
                 )
                 .map_err(|error| with_field_identity(error, field))?;
+            }
+            (FieldKind::Renames { .. }, None) => {
+                let alias = decode_renames_alias(field, fields, data, options)
+                    .map_err(|error| with_field_identity(error, field))?;
+                insert_decoded_field(json_obj, &field.name, alias);
             }
             _ => {
                 process_scalar_field_standard(
@@ -392,8 +413,8 @@ fn process_fields_recursive(
         }
     }
 
-    for (name, value) in deferred_group_views {
-        insert_decoded_field(json_obj, &name, value);
+    for (name, group_obj) in deferred_group_views {
+        insert_decoded_field(json_obj, &name, Value::Object(group_obj));
     }
 
     Ok(())
@@ -436,7 +457,6 @@ fn insert_decoded_group_fields(
     json_obj: &mut serde_json::Map<String, Value>,
     group_fields: &serde_json::Map<String, Value>,
     encoding_metadata: &mut [(String, ZonedEncodingFormat)],
-    allow_filler_collision: bool,
 ) {
     let mut emitted_keys = Vec::new();
     let mut metadata_used = vec![false; encoding_metadata.len()];
@@ -451,12 +471,8 @@ fn insert_decoded_group_fields(
             continue;
         }
 
-        let emitted_key = if allow_filler_collision {
-            insert_decoded_field_with_key_emitting_filler(json_obj, name, value.clone())
-        } else {
-            insert_decoded_field_with_key(json_obj, name, value.clone())
-        }
-        .unwrap_or_else(|| name.clone());
+        let emitted_key = insert_decoded_field_with_key(json_obj, name, value.clone())
+            .unwrap_or_else(|| name.clone());
         if let Some((metadata_index, (metadata_name, _))) = encoding_metadata
             .iter_mut()
             .enumerate()
@@ -477,30 +493,6 @@ fn insert_decoded_field_with_key(
     name: &str,
     value: Value,
 ) -> Option<String> {
-    insert_decoded_field_with_key_mode(json_obj, name, value, false)
-}
-
-fn insert_decoded_field_with_key_emitting_filler(
-    json_obj: &mut serde_json::Map<String, Value>,
-    name: &str,
-    value: Value,
-) -> Option<String> {
-    insert_decoded_field_with_key_mode(json_obj, name, value, true)
-}
-
-fn insert_decoded_field_with_key_mode(
-    json_obj: &mut serde_json::Map<String, Value>,
-    name: &str,
-    value: Value,
-    allow_filler_collision: bool,
-) -> Option<String> {
-    if !allow_filler_collision
-        && (name.eq_ignore_ascii_case("FILLER") || name.starts_with("_filler_"))
-    {
-        json_obj.insert(name.to_owned(), value);
-        return None;
-    }
-
     match json_obj.entry(name.to_owned()) {
         serde_json::map::Entry::Vacant(entry) => {
             entry.insert(value);
@@ -554,7 +546,7 @@ fn process_fields_recursive_with_scratch(
     let mut deferred_group_views = Vec::new();
 
     for field in fields {
-        if is_filler_field(field) && !options.emit_filler {
+        if !options.emit_filler && is_unnamed_storage(field) {
             continue;
         }
 
@@ -584,19 +576,30 @@ fn process_fields_recursive_with_scratch(
                     record_index,
                     encoding_acc,
                 )?;
+                let emit_group_object = options.emit_filler || !is_filler_field(field);
                 if is_scalar_target_group_redefine(field, fields) {
-                    let group_value = Value::Object(group_obj);
-                    if let Value::Object(group_fields) = &group_value {
-                        insert_decoded_group_fields(
-                            json_obj,
-                            group_fields,
-                            &mut encoding_acc[metadata_start..],
-                            options.emit_filler,
-                        );
+                    insert_decoded_group_fields(
+                        json_obj,
+                        &group_obj,
+                        &mut encoding_acc[metadata_start..],
+                    );
+                    if emit_group_object {
+                        deferred_group_views.push((json_field_name(field), group_obj));
                     }
-                    deferred_group_views.push((field.name.clone(), group_value));
-                } else if field.redefines_of.is_none() {
-                    insert_decoded_field(json_obj, &field.name, Value::Object(group_obj));
+                } else if field.redefines_of.is_some() {
+                    // Group-over-group views are not emitted.
+                } else if emit_group_object {
+                    insert_decoded_field(
+                        json_obj,
+                        &json_field_name(field),
+                        Value::Object(group_obj),
+                    );
+                } else {
+                    insert_decoded_group_fields(
+                        json_obj,
+                        &group_obj,
+                        &mut encoding_acc[metadata_start..],
+                    );
                 }
             }
             (FieldKind::Group, None) => {
@@ -609,6 +612,10 @@ fn process_fields_recursive_with_scratch(
                     record_index,
                     encoding_acc,
                 )?;
+            }
+            (FieldKind::Renames { .. }, None) => {
+                let alias = decode_renames_alias(field, fields, data, options)?;
+                insert_decoded_field(json_obj, &field.name, alias);
             }
             _ => {
                 process_scalar_field_with_scratch(
@@ -624,8 +631,8 @@ fn process_fields_recursive_with_scratch(
         }
     }
 
-    for (name, value) in deferred_group_views {
-        insert_decoded_field(json_obj, &name, value);
+    for (name, group_obj) in deferred_group_views {
+        insert_decoded_field(json_obj, &name, Value::Object(group_obj));
     }
 
     Ok(())
@@ -653,44 +660,6 @@ fn process_scalar_field_standard(
     record_index: u64,
     encoding_acc: &mut Vec<(String, ZonedEncodingFormat)>,
 ) -> Result<()> {
-    // Special handling for RENAMES fields - they use resolved metadata, not field offset/len
-    if matches!(field.kind, copybook_core::FieldKind::Renames { .. }) {
-        let Some(resolved) = &field.resolved_renames else {
-            return Err(Error::new(
-                ErrorCode::CBKD101_INVALID_FIELD_TYPE,
-                format!(
-                    "RENAMES field '{name}' has no resolved metadata",
-                    name = field.name
-                ),
-            ));
-        };
-
-        let alias_start = resolved.offset as usize;
-        let alias_end = alias_start + resolved.length as usize;
-
-        if alias_end > data.len() {
-            return Err(Error::new(
-                ErrorCode::CBKD301_RECORD_TOO_SHORT,
-                format!(
-                    "RENAMES field '{name}' at offset {offset} with length {length} exceeds data length {data_len}",
-                    name = field.name,
-                    offset = resolved.offset,
-                    length = resolved.length,
-                    data_len = data.len()
-                ),
-            ));
-        }
-
-        let alias_data = &data[alias_start..alias_end];
-        let text = crate::charset::ebcdic_to_utf8(
-            alias_data,
-            options.codepage,
-            options.on_decode_unmappable,
-        )?;
-        insert_decoded_field(json_obj, &field.name, Value::String(text));
-        return Ok(());
-    }
-
     let field_start = field.offset as usize;
     let mut field_end = field_start + field.len as usize;
 
@@ -722,22 +691,19 @@ fn process_scalar_field_standard(
     let value = decode_scalar_field_value_standard(field, field_data, options, scratch_buffers)
         .map_err(|error| add_zoned_overflow_context(error, field, record_index))?;
 
-    let emitted_key = if options.emit_filler {
-        insert_decoded_field_with_key_emitting_filler(json_obj, &field.name, value)
-    } else {
-        insert_decoded_field_with_key(json_obj, &field.name, value)
-    };
+    let name = json_field_name(field);
+    let emitted_key = insert_decoded_field_with_key(json_obj, &name, value);
 
     // Metadata must follow the key emitted by collision-aware insertion.
     if options.preserve_zoned_encoding {
-        let metadata_key = emitted_key.as_deref().unwrap_or(&field.name);
+        let metadata_key = emitted_key.as_deref().unwrap_or(&name);
         collect_zoned_encoding_info(field, metadata_key, field_data, options, encoding_acc);
     }
 
     // Emit field-level raw bytes when RawMode::Field is active
     if matches!(options.emit_raw, crate::options::RawMode::Field) {
         let raw_key = emitted_key.map_or_else(
-            || format!("{}_raw_b64", field.name),
+            || format!("{}_raw_b64", json_field_name(field)),
             |key| format!("{key}_raw_b64"),
         );
         let raw_b64 = base64::engine::general_purpose::STANDARD.encode(field_data);
@@ -760,44 +726,6 @@ fn process_scalar_field_with_scratch(
     record_index: u64,
     encoding_acc: &mut Vec<(String, ZonedEncodingFormat)>,
 ) -> Result<()> {
-    // Special handling for RENAMES fields - they use resolved metadata, not field offset/len
-    if matches!(field.kind, copybook_core::FieldKind::Renames { .. }) {
-        let Some(resolved) = &field.resolved_renames else {
-            return Err(Error::new(
-                ErrorCode::CBKD101_INVALID_FIELD_TYPE,
-                format!(
-                    "RENAMES field '{name}' has no resolved metadata",
-                    name = field.name
-                ),
-            ));
-        };
-
-        let alias_start = resolved.offset as usize;
-        let alias_end = alias_start + resolved.length as usize;
-
-        if alias_end > data.len() {
-            return Err(Error::new(
-                ErrorCode::CBKD301_RECORD_TOO_SHORT,
-                format!(
-                    "RENAMES field '{name}' at offset {offset} with length {length} exceeds data length {data_len}",
-                    name = field.name,
-                    offset = resolved.offset,
-                    length = resolved.length,
-                    data_len = data.len()
-                ),
-            ));
-        }
-
-        let alias_data = &data[alias_start..alias_end];
-        let text = crate::charset::ebcdic_to_utf8(
-            alias_data,
-            options.codepage,
-            options.on_decode_unmappable,
-        )?;
-        insert_decoded_field(json_obj, &field.name, Value::String(text));
-        return Ok(());
-    }
-
     let field_start = field.offset as usize;
     let mut field_end = field_start + field.len as usize;
 
@@ -836,22 +764,19 @@ fn process_scalar_field_with_scratch(
     let value = decode_scalar_field_value_with_scratch(field, field_data, options, scratch)
         .map_err(|error| add_zoned_overflow_context(error, field, record_index))?;
 
-    let emitted_key = if options.emit_filler {
-        insert_decoded_field_with_key_emitting_filler(json_obj, &field.name, value)
-    } else {
-        insert_decoded_field_with_key(json_obj, &field.name, value)
-    };
+    let name = json_field_name(field);
+    let emitted_key = insert_decoded_field_with_key(json_obj, &name, value);
 
     // Metadata must follow the key emitted by collision-aware insertion.
     if options.preserve_zoned_encoding {
-        let metadata_key = emitted_key.as_deref().unwrap_or(&field.name);
+        let metadata_key = emitted_key.as_deref().unwrap_or(&name);
         collect_zoned_encoding_info(field, metadata_key, field_data, options, encoding_acc);
     }
 
     // Emit field-level raw bytes when RawMode::Field is active
     if matches!(options.emit_raw, crate::options::RawMode::Field) {
         let raw_key = emitted_key.map_or_else(
-            || format!("{}_raw_b64", field.name),
+            || format!("{}_raw_b64", json_field_name(field)),
             |key| format!("{key}_raw_b64"),
         );
         let raw_b64 = base64::engine::general_purpose::STANDARD.encode(field_data);
@@ -1301,6 +1226,10 @@ fn adjust_field_offsets(
         .iter()
         .map(|field| {
             let mut adjusted_field = field.clone();
+            // Rebasing must not change the offset a FILLER key is named after.
+            if let Cow::Owned(name) = json_field_name(field) {
+                adjusted_field.name = name;
+            }
             let relative_offset = field.offset.saturating_sub(source_base_offset);
             adjusted_field.offset = base_offset.saturating_add(relative_offset);
             if !adjusted_field.children.is_empty() {
@@ -1316,6 +1245,100 @@ fn adjust_field_offsets(
 #[inline]
 fn is_filler_field(field: &copybook_core::Field) -> bool {
     field.name.eq_ignore_ascii_case("FILLER") || field.name.starts_with("_filler_")
+}
+
+/// Whether the parser left the field without a name of its own.
+fn has_placeholder_name(field: &copybook_core::Field) -> bool {
+    field.name.eq_ignore_ascii_case("FILLER") || duplicate_name_base(&field.name).0 == "_filler_0"
+}
+
+/// The JSON key of a field: its name, or `_filler_<offset>` for a FILLER item.
+fn json_field_name(field: &copybook_core::Field) -> Cow<'_, str> {
+    if has_placeholder_name(field) {
+        Cow::Owned(format!("_filler_{:08}", field.offset))
+    } else {
+        Cow::Borrowed(&field.name)
+    }
+}
+
+/// Whether the field is FILLER and nothing inside it has a name either.
+fn is_unnamed_storage(field: &copybook_core::Field) -> bool {
+    is_filler_field(field)
+        && field.children.iter().all(|child| {
+            matches!(child.kind, copybook_core::FieldKind::Condition { .. })
+                || is_unnamed_storage(child)
+        })
+}
+
+/// Decode a level-66 alias as text.
+///
+/// The alias is `null` when it covers packed, binary or floating-point storage,
+/// whose bytes are not characters; the aliased fields carry those values.
+fn decode_renames_alias(
+    field: &copybook_core::Field,
+    siblings: &[copybook_core::Field],
+    data: &[u8],
+    options: &DecodeOptions,
+) -> Result<Value> {
+    let Some(resolved) = &field.resolved_renames else {
+        return Err(Error::new(
+            ErrorCode::CBKD101_INVALID_FIELD_TYPE,
+            format!(
+                "RENAMES field '{name}' has no resolved metadata",
+                name = field.name
+            ),
+        ));
+    };
+
+    let alias_start = resolved.offset as usize;
+    let alias_end = alias_start + resolved.length as usize;
+    let alias_data = data.get(alias_start..alias_end).ok_or_else(|| {
+        Error::new(
+            ErrorCode::CBKD301_RECORD_TOO_SHORT,
+            format!(
+                "RENAMES field '{name}' at offset {offset} with length {length} exceeds data length {data_len}",
+                name = field.name,
+                offset = resolved.offset,
+                length = resolved.length,
+                data_len = data.len()
+            ),
+        )
+    })?;
+
+    if alias_covers_non_text(siblings, resolved, false) {
+        return Ok(Value::Null);
+    }
+    crate::charset::ebcdic_to_utf8(alias_data, options.codepage, options.on_decode_unmappable)
+        .map(Value::String)
+}
+
+/// Whether a member of the alias holds storage that is not DISPLAY text.
+fn alias_covers_non_text(
+    fields: &[copybook_core::Field],
+    alias: &copybook_core::schema::ResolvedRenames,
+    inside_member: bool,
+) -> bool {
+    use copybook_core::FieldKind;
+
+    let alias_end = alias.offset.saturating_add(alias.length);
+    fields.iter().any(|field| {
+        // FILLER items can share a path, so a member must also lie in the range.
+        let is_member = inside_member
+            || ((alias.offset..alias_end).contains(&field.offset)
+                && alias.members.contains(&field.path));
+        match field.kind {
+            FieldKind::Group => alias_covers_non_text(&field.children, alias, is_member),
+            FieldKind::PackedDecimal { .. }
+            | FieldKind::BinaryInt { .. }
+            | FieldKind::FloatSingle
+            | FieldKind::FloatDouble => is_member,
+            FieldKind::Alphanum { .. }
+            | FieldKind::ZonedDecimal { .. }
+            | FieldKind::EditedNumeric { .. }
+            | FieldKind::Condition { .. }
+            | FieldKind::Renames { .. } => false,
+        }
+    })
 }
 
 /// Collect zoned encoding format info for a field when preservation is enabled.
@@ -1885,8 +1908,13 @@ fn encode_record_impl(
     }
 
     // No raw data or not using raw - encode from fields
-    validate_lib_api_redefines_encoding(schema, fields_value, options)?;
-    validate_lib_api_odo_encoding(schema, fields_value, options)?;
+    if let Some(object) = fields_value.as_object() {
+        let scope = JsonScope::resolve(&schema.fields, object);
+        if !(options.use_raw && object.get("__raw_b64").is_some_and(Value::is_string)) {
+            validate_redefines_views(&schema.fields, &scope, 0)?;
+        }
+        validate_lib_api_odo_encoding(schema, &scope, options)?;
+    }
 
     match options.format {
         RecordFormat::Fixed => {
@@ -2137,70 +2165,106 @@ fn encode_rdw_raw_replay(
     Ok(crate::record::RDWRecord::try_with_reserved(field_payload, reserved)?.as_bytes())
 }
 
-/// Validate REDEFINES encoding constraints for direct `lib_api` encoding.
-fn validate_lib_api_redefines_encoding(
-    schema: &Schema,
-    json_value: &Value,
-    options: &EncodeOptions,
+/// Require exactly one supplied view for every REDEFINES cluster (NORMATIVE).
+///
+/// Clusters are checked in the JSON object that holds their views, so repeated
+/// elements and same-named fields elsewhere do not count as competing views. A
+/// cluster inside a view that is not supplied has nothing to encode.
+fn validate_redefines_views(
+    fields: &[copybook_core::Field],
+    scope: &JsonScope<'_>,
+    occurrence_shift: usize,
 ) -> Result<()> {
-    let redefines_context = crate::odo_redefines::build_redefines_context(schema, json_value);
+    if !fields.iter().any(contains_redefines) {
+        return Ok(());
+    }
 
-    for (cluster_path, non_null_views) in &redefines_context.cluster_views {
-        let field_path = non_null_views
-            .first()
-            .cloned()
-            .unwrap_or_else(|| cluster_path.clone());
-
-        let byte_offset = non_null_views
+    for views in redefines_clusters(fields) {
+        let supplied: Vec<&str> = views
             .iter()
-            .find_map(|view| schema.find_field(view).map(|field| u64::from(field.offset)))
-            .or_else(|| {
-                schema
-                    .find_field(cluster_path)
-                    .map(|field| u64::from(field.offset))
-            })
-            .unwrap_or(0);
+            .filter(|view| scope.supplies(view))
+            .map(|view| view.path.as_str())
+            .collect();
+        if let Some(owner) = views.first() {
+            crate::odo_redefines::require_single_redefines_view(
+                &owner.path,
+                &supplied,
+                owner.offset as usize + occurrence_shift,
+            )?;
+        }
+    }
 
-        crate::odo_redefines::validate_redefines_encoding(
-            &redefines_context,
-            cluster_path,
-            &field_path,
-            json_value,
-            options.use_raw,
-            0,
-            byte_offset,
-        )?;
+    let unused_views = scope.unused_views(fields);
+    for field in fields {
+        if unused_views.contains(&std::ptr::from_ref(field)) {
+            continue;
+        }
+        if is_plain_group(field) {
+            let nested = scope.nested(field);
+            validate_redefines_views(
+                &field.children,
+                nested.as_ref().unwrap_or(scope),
+                occurrence_shift,
+            )?;
+        } else {
+            for (element, object) in scope.elements(field) {
+                validate_redefines_views(
+                    &field.children,
+                    &JsonScope::resolve(&field.children, object),
+                    occurrence_shift + element * field.len as usize,
+                )?;
+            }
+        }
     }
 
     Ok(())
 }
 
+fn contains_redefines(field: &copybook_core::Field) -> bool {
+    field.redefines_of.is_some() || field.children.iter().any(contains_redefines)
+}
+
+/// Group sibling fields that share storage through REDEFINES, owner first.
+///
+/// Layout gives every view the owner's offset, which also joins a view that
+/// redefines another view. A projection can omit the owner, leaving only the
+/// redefining views.
+fn redefines_clusters(fields: &[copybook_core::Field]) -> Vec<Vec<&copybook_core::Field>> {
+    use copybook_core::FieldKind;
+
+    let mut clusters: Vec<Vec<&copybook_core::Field>> = Vec::new();
+    for (index, view) in fields.iter().enumerate() {
+        if view.redefines_of.is_none() {
+            continue;
+        }
+        if let Some(cluster) = clusters
+            .iter_mut()
+            .find(|cluster| cluster[0].offset == view.offset)
+        {
+            cluster.push(view);
+            continue;
+        }
+        let owner = fields[..index].iter().rfind(|field| {
+            field.offset == view.offset
+                && !matches!(
+                    field.kind,
+                    FieldKind::Condition { .. } | FieldKind::Renames { .. }
+                )
+        });
+        clusters.push(owner.into_iter().chain([view]).collect());
+    }
+    clusters
+}
+
 /// Validate ODO encoding constraints for direct `lib_api` encoding.
 fn validate_lib_api_odo_encoding(
     schema: &Schema,
-    json_value: &Value,
+    scope: &JsonScope<'_>,
     options: &EncodeOptions,
 ) -> Result<()> {
     let Some(tail_odo) = &schema.tail_odo else {
         return Ok(());
     };
-
-    let fields_value = if let Some(fields_value) = json_value.get("fields") {
-        fields_value
-    } else {
-        json_value
-    };
-
-    let has_wrapper = json_value.get("fields").is_some();
-    if !fields_value.is_object() {
-        if has_wrapper {
-            return Err(Error::new(
-                ErrorCode::CBKE501_JSON_TYPE_MISMATCH,
-                "`fields` must be a JSON object",
-            ));
-        }
-        return Ok(());
-    }
 
     let array_field =
         crate::odo_redefines::find_field_by_path_or_unique_name(schema, &tail_odo.array_path)
@@ -2234,12 +2298,11 @@ fn validate_lib_api_odo_encoding(
                 )
             })?;
 
-    if let Some(array) = json_lookup_array(fields_value, &array_field.path)
-        .or_else(|| json_lookup_array(fields_value, &tail_odo.array_path))
+    if let Some(array) = scope
+        .find(&schema.fields, array_field)
+        .and_then(Value::as_array)
     {
-        let Some(counter_json_value) = json_lookup_value(fields_value, &counter_field.path)
-            .or_else(|| json_lookup_value(fields_value, &tail_odo.counter_path))
-        else {
+        let Some(counter_json_value) = scope.find(&schema.fields, counter_field) else {
             return Err(crate::odo_redefines::handle_missing_counter_field(
                 &counter_field.path,
                 &array_field.path,
@@ -2306,35 +2369,6 @@ fn json_counter_value_as_usize(value: &Value) -> Option<usize> {
     }
 }
 
-fn json_lookup_value<'a>(value: &'a Value, field_path: &str) -> Option<&'a Value> {
-    json_lookup_exact_value(value, field_path).or_else(|| {
-        let (_, path_without_root) = field_path.split_once('.')?;
-        json_lookup_exact_value(value, path_without_root)
-    })
-}
-
-fn json_lookup_exact_value<'a>(value: &'a Value, field_path: &str) -> Option<&'a Value> {
-    let mut current = value;
-    for segment in field_path.split('.') {
-        current = current.as_object()?.get(segment)?;
-    }
-    Some(current)
-}
-
-fn json_lookup_array<'a>(value: &'a Value, field_path: &str) -> Option<&'a Vec<Value>> {
-    let leaf = field_path.split('.').next_back().unwrap_or("");
-    match json_lookup_value(value, field_path) {
-        Some(Value::Array(array)) => Some(array),
-        _ => {
-            if let Value::Object(obj) = value {
-                obj.get(leaf).and_then(|candidate| candidate.as_array())
-            } else {
-                None
-            }
-        }
-    }
-}
-
 /// Helper function to encode JSON fields to binary payload
 fn encode_fields_to_bytes(
     schema: &Schema,
@@ -2346,18 +2380,33 @@ fn encode_fields_to_bytes(
         // For variable length, estimate based on schema
         schema.fields.iter().map(|f| f.len).sum::<u32>()
     }) as usize;
+    let scope = json
+        .as_object()
+        .map(|object| JsonScope::resolve(&schema.fields, object));
     let record_length = if options.format.is_variable() {
-        rdw_record_length_for_json(schema, json).unwrap_or(maximum_record_length)
+        scope
+            .as_ref()
+            .and_then(|scope| rdw_record_length_for_json(schema, scope))
+            .unwrap_or(maximum_record_length)
     } else {
         maximum_record_length
     };
 
     let mut buffer = vec![0u8; record_length];
 
-    if let Some(obj) = json.as_object() {
+    if let Some(scope) = scope {
+        // Supplied values are written over the defaults, so a default can never
+        // hide the bytes of another REDEFINES view.
+        blank_text_fillers(
+            &schema.fields,
+            &scope,
+            &mut buffer,
+            0,
+            crate::charset::space_byte(options.codepage),
+        );
         encode_fields_recursive(
             &schema.fields,
-            &JsonScope::resolve(&schema.fields, obj),
+            &scope,
             "",
             encoding_metadata,
             &mut buffer,
@@ -2375,7 +2424,7 @@ fn encode_fields_to_bytes(
 /// records are variable-length, so retaining that allocation would silently
 /// add zero-filled occurrences during a decode → encode round-trip. Preserve
 /// any fixed storage after a nested ODO group when calculating the length.
-fn rdw_record_length_for_json(schema: &Schema, json: &Value) -> Option<usize> {
+fn rdw_record_length_for_json(schema: &Schema, scope: &JsonScope<'_>) -> Option<usize> {
     let array_field = schema
         .all_fields()
         .into_iter()
@@ -2391,13 +2440,79 @@ fn rdw_record_length_for_json(schema: &Schema, json: &Value) -> Option<usize> {
     let maximum_array_end = usize::try_from(maximum_array_end).ok()?;
     let schema_length = usize::try_from(schema.lrecl_fixed?).ok()?;
     let trailing_length = schema_length.checked_sub(maximum_array_end)?;
-    let array = json_lookup_array(json, &array_field.path)
-        .or_else(|| json_lookup_array(json, &array_field.name))?;
+    let array = scope.find(&schema.fields, array_field)?.as_array()?;
     let count = array.len();
     let array_bytes = field_length.checked_mul(count)?;
     field_offset
         .checked_add(array_bytes)?
         .checked_add(trailing_length)
+}
+
+/// Fill text FILLER items with spaces, as the fields around them would be.
+///
+/// JSON usually omits FILLER, and NUL bytes are not blank to a COBOL program.
+/// FILLER inside a REDEFINES view that is not supplied is left alone, because
+/// its bytes belong to the view that is.
+fn blank_text_fillers(
+    fields: &[copybook_core::Field],
+    scope: &JsonScope<'_>,
+    buffer: &mut [u8],
+    occurrence_shift: usize,
+    space: u8,
+) {
+    use copybook_core::{FieldKind, Occurs};
+
+    if !fields.iter().any(contains_text_filler) {
+        return;
+    }
+
+    let unused_views = scope.unused_views(fields);
+    for field in fields {
+        if unused_views.contains(&std::ptr::from_ref(field)) {
+            continue;
+        }
+        if is_plain_group(field) {
+            let nested = scope.nested(field);
+            blank_text_fillers(
+                &field.children,
+                nested.as_ref().unwrap_or(scope),
+                buffer,
+                occurrence_shift,
+                space,
+            );
+        } else if matches!(field.kind, FieldKind::Group) {
+            for (element, object) in scope.elements(field) {
+                blank_text_fillers(
+                    &field.children,
+                    &JsonScope::resolve(&field.children, object),
+                    buffer,
+                    occurrence_shift + element * field.len as usize,
+                    space,
+                );
+            }
+        } else if contains_text_filler(field) {
+            let count = match field.occurs {
+                None => 1,
+                Some(Occurs::Fixed { count }) => count as usize,
+                Some(Occurs::ODO { .. }) => 0,
+            };
+            let start = field.offset as usize + occurrence_shift;
+            let end = start + count * field.len as usize;
+            if let Some(storage) = buffer.get_mut(start..end) {
+                storage.fill(space);
+            }
+        }
+    }
+}
+
+fn contains_text_filler(field: &copybook_core::Field) -> bool {
+    use copybook_core::FieldKind;
+
+    match field.kind {
+        FieldKind::Group => field.children.iter().any(contains_text_filler),
+        FieldKind::Alphanum { .. } | FieldKind::EditedNumeric { .. } => is_filler_field(field),
+        _ => false,
+    }
 }
 
 /// Recursively encode fields into the buffer.
@@ -2468,13 +2583,13 @@ fn insert_decoded_array_field(
     encoding_acc: &mut [(String, ZonedEncodingFormat)],
     metadata_start: usize,
 ) -> Option<String> {
-    let emitted_key =
-        insert_decoded_field_with_key(json_obj, &field.name, Value::Array(array_values));
+    let name = json_field_name(field);
+    let emitted_key = insert_decoded_field_with_key(json_obj, &name, Value::Array(array_values));
     finalize_array_zoned_metadata(
         &field.kind,
         encoding_acc,
         metadata_start,
-        emitted_key.as_deref().unwrap_or(&field.name),
+        emitted_key.as_deref().unwrap_or(&name),
     );
     emitted_key
 }
@@ -2489,7 +2604,7 @@ fn insert_decoded_array_raw_sidecar(
         return;
     };
     let raw_key = emitted_key.map_or_else(
-        || format!("{}_raw_b64", field.name),
+        || format!("{}_raw_b64", json_field_name(field)),
         |key| format!("{key}_raw_b64"),
     );
     json_obj.insert(raw_key, Value::Array(raw_values));
@@ -2529,12 +2644,32 @@ enum KeyClaim {
 
 struct KeyClaimant<'a> {
     field: &'a copybook_core::Field,
+    /// The name the field's key is based on.
+    name: Cow<'a, str>,
     claim: KeyClaim,
     /// Whether the field is a group whose children are not listed as claimants.
     children_unlisted: bool,
 }
 
-impl KeyClaimant<'_> {
+impl<'a> KeyClaimant<'a> {
+    fn new(
+        field: &'a copybook_core::Field,
+        claim: KeyClaim,
+        object: &serde_json::Map<String, Value>,
+    ) -> Self {
+        // A FILLER item may also be supplied under its plain schema name.
+        let mut name = json_field_name(field);
+        if !object.contains_key(name.as_ref()) && object.contains_key(&field.name) {
+            name = Cow::Borrowed(&field.name);
+        }
+        Self {
+            field,
+            name,
+            claim,
+            children_unlisted: false,
+        }
+    }
+
     /// Whether the claim is for the named object of a group whose children can
     /// also appear directly in the enclosing object.
     fn is_optional_wrapper(&self) -> bool {
@@ -2570,7 +2705,8 @@ fn holds_json_type(field: &copybook_core::Field, value: &Value) -> bool {
 /// written into (or rejected for) storage it does not describe.
 struct JsonScope<'a> {
     object: &'a serde_json::Map<String, Value>,
-    /// Assigned keys, by field address, for names claimed by several fields.
+    /// Assigned keys, by field address, for names claimed by several fields and
+    /// for FILLER items, whose key is not their schema name.
     /// `None` marks a field that has no value in this object.
     contested: HashMap<*const copybook_core::Field, Option<String>>,
 }
@@ -2586,7 +2722,13 @@ impl<'a> JsonScope<'a> {
         let mut absent_groups = HashSet::new();
         loop {
             let mut claimants = Vec::with_capacity(fields.len());
-            collect_key_claimants(fields, KeyClaim::Own, &absent_groups, &mut claimants);
+            collect_key_claimants(
+                fields,
+                KeyClaim::Own,
+                object,
+                &absent_groups,
+                &mut claimants,
+            );
             let scope = Self {
                 object,
                 contested: assign_contested_keys(&claimants, object),
@@ -2617,6 +2759,87 @@ impl<'a> JsonScope<'a> {
             .get(&std::ptr::from_ref(field))
             .map_or(Some(field.name.as_str()), Option::as_deref)
     }
+
+    /// The value supplied for `field` under its own key.
+    fn value(&self, field: &copybook_core::Field) -> Option<&'a Value> {
+        self.object.get(self.key(field)?)
+    }
+
+    /// The object holding a group's children, or `None` when the group has no
+    /// object of its own and its children are looked up in this one.
+    fn nested(&self, field: &copybook_core::Field) -> Option<Self> {
+        let object = self.value(field)?.as_object()?;
+        Some(Self::resolve(&field.children, object))
+    }
+
+    /// The supplied elements of an OCCURS group, with their positions.
+    fn elements(
+        &self,
+        field: &copybook_core::Field,
+    ) -> impl Iterator<Item = (usize, &'a serde_json::Map<String, Value>)> + use<'a> {
+        self.value(field)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter_map(|(index, element)| Some((index, element.as_object()?)))
+    }
+
+    /// Whether the JSON holds a non-null value for the field or, for a group
+    /// without an object of its own, for any of its children.
+    fn supplies(&self, field: &copybook_core::Field) -> bool {
+        use copybook_core::FieldKind;
+
+        if matches!(
+            field.kind,
+            FieldKind::Condition { .. } | FieldKind::Renames { .. }
+        ) {
+            return false;
+        }
+        // A record is never emitted by name, so only an object can stand for it.
+        let has_own_value = self.value(field).is_some_and(|value| {
+            value.is_object() || !(value.is_null() || is_plain_group(field) && field.level <= 1)
+        });
+        has_own_value
+            || is_plain_group(field) && field.children.iter().any(|child| self.supplies(child))
+    }
+
+    /// REDEFINES views the JSON leaves out. An owner counts only when another
+    /// view provides the shared bytes.
+    fn unused_views(&self, fields: &[copybook_core::Field]) -> Vec<*const copybook_core::Field> {
+        let mut unused = Vec::new();
+        for views in redefines_clusters(fields) {
+            let (supplied, omitted): (Vec<_>, Vec<_>) =
+                views.into_iter().partition(|view| self.supplies(view));
+            unused.extend(
+                omitted
+                    .into_iter()
+                    .filter(|view| view.redefines_of.is_some() || !supplied.is_empty())
+                    .map(std::ptr::from_ref),
+            );
+        }
+        unused
+    }
+
+    /// The value supplied for `target`, searching the groups that contain it.
+    fn find(
+        &self,
+        fields: &[copybook_core::Field],
+        target: &copybook_core::Field,
+    ) -> Option<&'a Value> {
+        fields.iter().find_map(|field| {
+            if std::ptr::eq(field, target) {
+                return self.value(field);
+            }
+            if !is_plain_group(field) || !target.path.starts_with(&field.path) {
+                return None;
+            }
+            match self.nested(field) {
+                Some(nested) => nested.find(&field.children, target),
+                None => self.find(&field.children, target),
+            }
+        })
+    }
 }
 
 /// List the fields that may own a key of one JSON object, in the order the
@@ -2624,6 +2847,7 @@ impl<'a> JsonScope<'a> {
 fn collect_key_claimants<'a>(
     fields: &'a [copybook_core::Field],
     claim: KeyClaim,
+    object: &serde_json::Map<String, Value>,
     absent_groups: &HashSet<*const copybook_core::Field>,
     claimants: &mut Vec<KeyClaimant<'a>>,
 ) {
@@ -2634,47 +2858,54 @@ fn collect_key_claimants<'a>(
             continue;
         }
         if !is_plain_group(field) {
-            claimants.push(KeyClaimant {
-                field,
-                claim,
-                children_unlisted: false,
-            });
+            claimants.push(KeyClaimant::new(field, claim, object));
         } else if field.level <= 1 {
             // The decoder emits a record's children without a wrapper.
-            claimants.push(KeyClaimant {
-                field,
-                claim: KeyClaim::Borrowed,
-                children_unlisted: false,
-            });
+            claimants.push(KeyClaimant::new(field, KeyClaim::Borrowed, object));
             let children_claim = if field.redefines_of.is_some() {
                 claim.max(KeyClaim::FlattenedView)
             } else {
                 claim
             };
-            collect_key_claimants(&field.children, children_claim, absent_groups, claimants);
+            collect_key_claimants(
+                &field.children,
+                children_claim,
+                object,
+                absent_groups,
+                claimants,
+            );
         } else if is_scalar_target_group_redefine(field, fields) {
             let view_claim = claim.max(KeyClaim::FlattenedView);
-            collect_key_claimants(&field.children, view_claim, absent_groups, claimants);
-            deferred_group_views.push(KeyClaimant {
-                field,
-                claim: view_claim,
-                children_unlisted: false,
-            });
+            collect_key_claimants(
+                &field.children,
+                view_claim,
+                object,
+                absent_groups,
+                claimants,
+            );
+            deferred_group_views.push(KeyClaimant::new(field, view_claim, object));
         } else {
             let absent = absent_groups.contains(&std::ptr::from_ref(field));
+            let group_claim = if field.redefines_of.is_some() {
+                KeyClaim::Borrowed
+            } else {
+                claim
+            };
             claimants.push(KeyClaimant {
-                field,
                 children_unlisted: !absent,
-                claim: if field.redefines_of.is_some() {
-                    KeyClaim::Borrowed
-                } else {
-                    claim
-                },
+                ..KeyClaimant::new(field, group_claim, object)
             });
             if absent {
+                // The decoder emits the children of an unnamed group here.
+                let children_claim = if is_filler_field(field) {
+                    group_claim
+                } else {
+                    KeyClaim::Borrowed
+                };
                 collect_key_claimants(
                     &field.children,
-                    KeyClaim::Borrowed,
+                    children_claim,
+                    object,
                     absent_groups,
                     claimants,
                 );
@@ -2694,15 +2925,22 @@ fn assign_contested_keys(
 ) -> HashMap<*const copybook_core::Field, Option<String>> {
     let mut name_counts: HashMap<&str, usize> = HashMap::with_capacity(claimants.len());
     for claimant in claimants {
-        let (base_name, _) = duplicate_name_base(&claimant.field.name);
+        let (base_name, _) = duplicate_name_base(&claimant.name);
         *name_counts.entry(base_name).or_default() += 1;
     }
 
-    let mut assigned = HashMap::new();
+    let mut assigned: HashMap<_, _> = claimants
+        .iter()
+        .filter(|claimant| claimant.name != claimant.field.name)
+        .map(|claimant| {
+            let key = claimant.name.clone().into_owned();
+            (std::ptr::from_ref(claimant.field), Some(key))
+        })
+        .collect();
     for (name, _) in name_counts.into_iter().filter(|(_, count)| *count > 1) {
         let rivals: Vec<_> = claimants
             .iter()
-            .filter(|claimant| duplicate_name_base(&claimant.field.name).0 == name)
+            .filter(|claimant| duplicate_name_base(&claimant.name).0 == name)
             .collect();
         assign_keys_for_name(name, &rivals, object, &mut assigned);
     }
@@ -2792,14 +3030,14 @@ fn assign_keys_for_name(
     for (rival, chosen) in rivals.iter().zip(chosen) {
         if fillers_share_key && rival.claim == KeyClaim::Own && is_filler_field(rival.field) {
             let shared_key = object
-                .get(&rival.field.name)
+                .get(rival.name.as_ref())
                 .is_none_or(|value| holds_json_type(rival.field, value))
-                .then(|| rival.field.name.clone());
+                .then(|| rival.name.clone().into_owned());
             assigned.insert(std::ptr::from_ref(rival.field), shared_key);
             continue;
         }
         let key = chosen.then(|| {
-            let mut key = rival.field.name.clone();
+            let mut key = rival.name.clone().into_owned();
             let mut number = 2;
             while taken.contains(&key) {
                 key = duplicate_key(number);
@@ -5023,7 +5261,8 @@ mod tests {
             "TRAILER": "TT"
         });
 
-        assert_eq!(rdw_record_length_for_json(&schema, &json), Some(14));
+        let scope = JsonScope::resolve(&schema.fields, json.as_object().unwrap());
+        assert_eq!(rdw_record_length_for_json(&schema, &scope), Some(14));
         Ok(())
     }
 

@@ -136,22 +136,22 @@ fn null_and_absent_values_keep_default_bytes() {
 #[test]
 fn flattened_redefines_children_keep_their_own_float_and_edited_values() {
     // The view's child shares a name with an earlier field, so its flattened
-    // JSON key carries the `__dup2` suffix and overwrites `X`.
+    // JSON key carries the `__dup2` suffix. `X` is null so that `G` is the one view.
     let float = "01 R.\n 05 V COMP-1.\n 05 X PIC X(4).\n 05 G REDEFINES X.\n 10 V COMP-1.";
     assert_eq!(
-        encode(float, json!({"V": 1.0, "X": "", "V__dup2": 2.0})).unwrap(),
+        encode(float, json!({"V": 1.0, "X": null, "V__dup2": 2.0})).unwrap(),
         [0x3F, 0x80, 0, 0, 0x40, 0, 0, 0]
     );
 
     let double = "01 R.\n 05 V COMP-2.\n 05 X PIC X(8).\n 05 G REDEFINES X.\n 10 V COMP-2.";
     assert_eq!(
-        encode(double, json!({"V": 1.0, "X": "", "V__dup2": 2.0})).unwrap(),
+        encode(double, json!({"V": 1.0, "X": null, "V__dup2": 2.0})).unwrap(),
         [0x3F, 0xF0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0]
     );
 
     let edited = "01 R.\n 05 V PIC ZZ9.\n 05 X PIC X(3).\n 05 G REDEFINES X.\n 10 V PIC ZZ9.";
     assert_eq!(
-        encode(edited, json!({"V": "1", "X": "", "V__dup2": "2"})).unwrap(),
+        encode(edited, json!({"V": "1", "X": null, "V__dup2": "2"})).unwrap(),
         b"  1  2"
     );
 }
@@ -228,14 +228,14 @@ fn omitted_group_view_does_not_take_a_sibling_value() {
 fn omitted_group_view_accepts_values_that_are_its_own() {
     let copybook = "01 R.\n 05 AMT PIC X(2).\n 05 G1.\n 10 P PIC X(4).\n 05 G2 REDEFINES G1.\n 10 AMT PIC X(4).";
     for fields in [
-        json!({"AMT": "AB", "G1": {}, "AMT__dup2": "WXYZ"}),
+        json!({"AMT": "AB", "G1": null, "AMT__dup2": "WXYZ"}),
         json!({"AMT": "AB", "G2": {"AMT": "WXYZ"}}),
     ] {
         assert_eq!(encode(copybook, fields).unwrap(), b"ABWXYZ");
     }
     let unique = "01 R.\n 05 G1.\n 10 P PIC X(4).\n 05 G2 REDEFINES G1.\n 10 Q PIC X(4).";
     assert_eq!(
-        encode(unique, json!({"G1": {}, "Q": "WXYZ"})).unwrap(),
+        encode(unique, json!({"G1": null, "Q": "WXYZ"})).unwrap(),
         b"WXYZ"
     );
 }
@@ -279,11 +279,19 @@ fn flattened_view_child_may_share_its_group_name() {
 
 #[test]
 fn filler_siblings_share_their_only_key_where_it_fits() {
-    // `decode_record` keeps one `FILLER` key, holding the last FILLER's value.
+    // A hand-written `FILLER` key stands for every FILLER its value can fill.
     let same = "01 R.\n 05 FILLER PIC X(2).\n 05 A PIC X.\n 05 FILLER PIC X(2).";
-    assert_round_trip(same, b"  A  ");
+    assert_eq!(
+        encode(same, json!({"FILLER": "-", "A": "A"})).unwrap(),
+        b"- A- "
+    );
     let mixed = "01 R.\n 05 FILLER PIC X(2).\n 05 FILLER.\n 10 A PIC X(2).";
-    assert_round_trip(mixed, b"\0\0AB");
+    assert_eq!(
+        encode(mixed, json!({"FILLER": {"A": "AB"}})).unwrap(),
+        b"  AB"
+    );
+    assert_round_trip(same, b"  A  ");
+    assert_round_trip(mixed, b"  AB");
 }
 
 #[test]

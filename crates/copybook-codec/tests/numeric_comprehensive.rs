@@ -528,24 +528,28 @@ fn test_fixed_scale_rendering() {
 }
 
 #[test]
-fn test_explicit_binary_width() {
-    // Test NORMATIVE explicit USAGE BINARY(n) for n ∈ {1,2,4,8}
-    let copybook = r"
+fn test_explicit_binary_width() -> anyhow::Result<()> {
+    let error = parse_copybook("01 BIN1 PIC 9(3) USAGE BINARY(1).")
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("accepted unsupported one-byte BINARY"))?;
+    anyhow::ensure!(error.code == copybook_core::ErrorCode::CBKP011_UNSUPPORTED_CLAUSE);
+
+    // The same picture at each width makes an ignored width observable.
+    let schema = parse_copybook(
+        r"
 01 EXPLICIT-BINARY.
-   05 BIN1 PIC 9(3) USAGE BINARY(1).
-   05 BIN2 PIC 9(5) USAGE BINARY(2).
-   05 BIN4 PIC 9(9) USAGE BINARY(4).
-   05 BIN8 PIC 9(18) USAGE BINARY(8).
-";
-
-    let schema = parse_copybook(copybook).unwrap();
-
-    let root = &schema.fields[0];
-    assert_eq!(root.children.len(), 4);
-
-    // Verify explicit widths override digit-based calculation
-    assert_eq!(root.children[0].len, 2); // BINARY(1) currently maps to 2 bytes
-    assert_eq!(root.children[1].len, 4); // BINARY(2) currently maps to 4 bytes
-    assert_eq!(root.children[2].len, 4); // BINARY(4)
-    assert_eq!(root.children[3].len, 8); // BINARY(8)
+   05 BIN2 PIC 9(4) USAGE BINARY(2).
+   05 BIN4 PIC 9(4) USAGE BINARY(4).
+   05 BIN8 PIC 9(4) USAGE BINARY(8).
+",
+    )?;
+    let data = [0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 3];
+    let decoded = copybook_codec::decode_record(&schema, &data, &DecodeOptions::default())?;
+    for (name, value) in [("BIN2", "1"), ("BIN4", "2"), ("BIN8", "3")] {
+        anyhow::ensure!(
+            decoded.get(name).and_then(Value::as_str) == Some(value),
+            "{decoded}"
+        );
+    }
+    Ok(())
 }

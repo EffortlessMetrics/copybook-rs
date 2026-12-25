@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 # Roadmap
 
-**Status** — Engineering Preview. The latest shipped version is v0.8.1.
+**Status** — Engineering Preview (v0.9.0) in requalification. The latest shipped version is v0.8.1.
 **Release target** — v0.9.0 is undergoing [requalification](releases/v0.9.0-qualification.md)
 after the pre-tag audit. Tagging requires hosted evidence on the exact merged
 candidate and a recorded release decision. The next planned line is v0.10.0.

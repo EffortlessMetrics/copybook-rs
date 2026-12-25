@@ -214,6 +214,7 @@ fn decode_record_with_scratch_and_raw(
 
     process_fields_recursive_with_scratch(
         &schema.fields,
+        &schema.fields,
         data,
         &mut fields_map,
         options,
@@ -280,6 +281,7 @@ fn decode_record_with_raw_data_at_offset(
 
     process_fields_recursive(
         &schema.fields,
+        &schema.fields,
         data,
         &mut fields_map,
         options,
@@ -306,8 +308,10 @@ fn decode_record_with_raw_data_at_offset(
 ///
 /// Iterates through the schema hierarchy, handling groups, scalars, and
 /// conditional logic (ODO, REDEFINES).
+#[allow(clippy::too_many_arguments)]
 fn process_fields_recursive(
     fields: &[copybook_core::Field],
+    record_fields: &[copybook_core::Field],
     data: &[u8],
     json_obj: &mut serde_json::Map<String, Value>,
     options: &DecodeOptions,
@@ -315,13 +319,41 @@ fn process_fields_recursive(
     record_index: u64,
     encoding_acc: &mut Vec<(String, ZonedEncodingFormat)>,
 ) -> Result<()> {
+    let filler_groups = process_object_fields(
+        fields,
+        record_fields,
+        data,
+        json_obj,
+        options,
+        scratch_buffers,
+        record_index,
+        encoding_acc,
+    )?;
+    insert_filler_group_fields(json_obj, filler_groups, encoding_acc);
+    Ok(())
+}
+
+/// Decode the fields of one JSON object, returning the FILLER groups whose
+/// named fields still have to be added to it.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn process_object_fields(
+    fields: &[copybook_core::Field],
+    record_fields: &[copybook_core::Field],
+    data: &[u8],
+    json_obj: &mut serde_json::Map<String, Value>,
+    options: &DecodeOptions,
+    scratch_buffers: &mut Option<crate::memory::ScratchBuffers>,
+    record_index: u64,
+    encoding_acc: &mut Vec<(String, ZonedEncodingFormat)>,
+) -> Result<Vec<FillerGroupFields>> {
     use copybook_core::FieldKind;
 
     let total_fields = fields.len();
     let mut deferred_group_views = Vec::new();
+    let mut filler_groups = Vec::new();
 
     for (field_index, field) in fields.iter().enumerate() {
-        if !options.emit_filler && is_unnamed_storage(field) {
+        if !options.emit_filler && is_omitted_filler(field, fields) {
             continue;
         }
 
@@ -334,6 +366,7 @@ fn process_fields_recursive(
                     json_obj,
                     options,
                     fields,
+                    record_fields,
                     scratch_buffers,
                     record_index,
                     encoding_acc,
@@ -341,10 +374,17 @@ fn process_fields_recursive(
                 .map_err(|error| with_field_identity(error, field))?;
             }
             (FieldKind::Group, None) if field.level > 1 => {
+                let is_flattened_view = is_scalar_target_group_redefine(field, fields);
+                if field.redefines_of.is_some() && !is_flattened_view {
+                    // Group-over-group views are not emitted, so their bytes
+                    // must not be able to fail the record either.
+                    continue;
+                }
                 let mut group_obj = serde_json::Map::new();
                 let metadata_start = encoding_acc.len();
                 process_fields_recursive(
                     &field.children,
+                    record_fields,
                     data,
                     &mut group_obj,
                     options,
@@ -354,7 +394,7 @@ fn process_fields_recursive(
                 )
                 .map_err(|error| with_field_identity(error, field))?;
                 let emit_group_object = options.emit_filler || !is_filler_field(field);
-                if is_scalar_target_group_redefine(field, fields) {
+                if is_flattened_view {
                     insert_decoded_group_fields(
                         json_obj,
                         &group_obj,
@@ -363,8 +403,6 @@ fn process_fields_recursive(
                     if emit_group_object {
                         deferred_group_views.push((json_field_name(field), group_obj));
                     }
-                } else if field.redefines_of.is_some() {
-                    // Group-over-group views are not emitted.
                 } else if emit_group_object {
                     insert_decoded_field(
                         json_obj,
@@ -372,24 +410,26 @@ fn process_fields_recursive(
                         Value::Object(group_obj),
                     );
                 } else {
-                    insert_decoded_group_fields(
-                        json_obj,
-                        &group_obj,
-                        &mut encoding_acc[metadata_start..],
-                    );
+                    filler_groups.push(FillerGroupFields {
+                        fields: group_obj,
+                        metadata: metadata_start..encoding_acc.len(),
+                    });
                 }
             }
             (FieldKind::Group, None) => {
-                process_fields_recursive(
-                    &field.children,
-                    data,
-                    json_obj,
-                    options,
-                    scratch_buffers,
-                    record_index,
-                    encoding_acc,
-                )
-                .map_err(|error| with_field_identity(error, field))?;
+                filler_groups.extend(
+                    process_object_fields(
+                        &field.children,
+                        record_fields,
+                        data,
+                        json_obj,
+                        options,
+                        scratch_buffers,
+                        record_index,
+                        encoding_acc,
+                    )
+                    .map_err(|error| with_field_identity(error, field))?,
+                );
             }
             (FieldKind::Renames { .. }, None) => {
                 let alias = decode_renames_alias(field, fields, data, options)
@@ -417,7 +457,27 @@ fn process_fields_recursive(
         insert_decoded_field(json_obj, &name, Value::Object(group_obj));
     }
 
-    Ok(())
+    Ok(filler_groups)
+}
+
+/// Decoded named fields of a FILLER group.
+///
+/// They join the enclosing JSON object after its own fields, so a field nested
+/// in FILLER never takes the key of a field declared directly in the object.
+struct FillerGroupFields {
+    fields: serde_json::Map<String, Value>,
+    /// The group's entries in the zoned-encoding accumulator.
+    metadata: std::ops::Range<usize>,
+}
+
+fn insert_filler_group_fields(
+    json_obj: &mut serde_json::Map<String, Value>,
+    filler_groups: Vec<FillerGroupFields>,
+    encoding_acc: &mut [(String, ZonedEncodingFormat)],
+) {
+    for group in filler_groups {
+        insert_decoded_group_fields(json_obj, &group.fields, &mut encoding_acc[group.metadata]);
+    }
 }
 
 /// Attach field identity to a decode error that lacks it, as an atomic
@@ -532,8 +592,10 @@ fn duplicate_name_base(name: &str) -> (&str, bool) {
 
 /// Optimized field processing with scratch buffers for COMP-3 performance
 /// CRITICAL PERFORMANCE OPTIMIZATION - reduces string allocations by 90%+
+#[allow(clippy::too_many_arguments)]
 fn process_fields_recursive_with_scratch(
     fields: &[copybook_core::Field],
+    record_fields: &[copybook_core::Field],
     data: &[u8],
     json_obj: &mut serde_json::Map<String, Value>,
     options: &DecodeOptions,
@@ -541,12 +603,40 @@ fn process_fields_recursive_with_scratch(
     record_index: u64,
     encoding_acc: &mut Vec<(String, ZonedEncodingFormat)>,
 ) -> Result<()> {
+    let filler_groups = process_object_fields_with_scratch(
+        fields,
+        record_fields,
+        data,
+        json_obj,
+        options,
+        scratch,
+        record_index,
+        encoding_acc,
+    )?;
+    insert_filler_group_fields(json_obj, filler_groups, encoding_acc);
+    Ok(())
+}
+
+/// Decode the fields of one JSON object, returning the FILLER groups whose
+/// named fields still have to be added to it.
+#[allow(clippy::too_many_arguments)]
+fn process_object_fields_with_scratch(
+    fields: &[copybook_core::Field],
+    record_fields: &[copybook_core::Field],
+    data: &[u8],
+    json_obj: &mut serde_json::Map<String, Value>,
+    options: &DecodeOptions,
+    scratch: &mut crate::memory::ScratchBuffers,
+    record_index: u64,
+    encoding_acc: &mut Vec<(String, ZonedEncodingFormat)>,
+) -> Result<Vec<FillerGroupFields>> {
     use copybook_core::FieldKind;
 
     let mut deferred_group_views = Vec::new();
+    let mut filler_groups = Vec::new();
 
     for field in fields {
-        if !options.emit_filler && is_unnamed_storage(field) {
+        if !options.emit_filler && is_omitted_filler(field, fields) {
             continue;
         }
 
@@ -559,16 +649,24 @@ fn process_fields_recursive_with_scratch(
                     json_obj,
                     options,
                     fields,
+                    record_fields,
                     scratch,
                     record_index,
                     encoding_acc,
                 )?;
             }
             (FieldKind::Group, None) if field.level > 1 => {
+                let is_flattened_view = is_scalar_target_group_redefine(field, fields);
+                if field.redefines_of.is_some() && !is_flattened_view {
+                    // Group-over-group views are not emitted, so their bytes
+                    // must not be able to fail the record either.
+                    continue;
+                }
                 let mut group_obj = serde_json::Map::new();
                 let metadata_start = encoding_acc.len();
                 process_fields_recursive_with_scratch(
                     &field.children,
+                    record_fields,
                     data,
                     &mut group_obj,
                     options,
@@ -577,7 +675,7 @@ fn process_fields_recursive_with_scratch(
                     encoding_acc,
                 )?;
                 let emit_group_object = options.emit_filler || !is_filler_field(field);
-                if is_scalar_target_group_redefine(field, fields) {
+                if is_flattened_view {
                     insert_decoded_group_fields(
                         json_obj,
                         &group_obj,
@@ -586,8 +684,6 @@ fn process_fields_recursive_with_scratch(
                     if emit_group_object {
                         deferred_group_views.push((json_field_name(field), group_obj));
                     }
-                } else if field.redefines_of.is_some() {
-                    // Group-over-group views are not emitted.
                 } else if emit_group_object {
                     insert_decoded_field(
                         json_obj,
@@ -595,23 +691,23 @@ fn process_fields_recursive_with_scratch(
                         Value::Object(group_obj),
                     );
                 } else {
-                    insert_decoded_group_fields(
-                        json_obj,
-                        &group_obj,
-                        &mut encoding_acc[metadata_start..],
-                    );
+                    filler_groups.push(FillerGroupFields {
+                        fields: group_obj,
+                        metadata: metadata_start..encoding_acc.len(),
+                    });
                 }
             }
             (FieldKind::Group, None) => {
-                process_fields_recursive_with_scratch(
+                filler_groups.extend(process_object_fields_with_scratch(
                     &field.children,
+                    record_fields,
                     data,
                     json_obj,
                     options,
                     scratch,
                     record_index,
                     encoding_acc,
-                )?;
+                )?);
             }
             (FieldKind::Renames { .. }, None) => {
                 let alias = decode_renames_alias(field, fields, data, options)?;
@@ -635,7 +731,7 @@ fn process_fields_recursive_with_scratch(
         insert_decoded_field(json_obj, &name, Value::Object(group_obj));
     }
 
-    Ok(())
+    Ok(filler_groups)
 }
 
 /// Process a single scalar field using the standard (non-scratch) decode path.
@@ -810,7 +906,8 @@ fn process_array_field(
     data: &[u8],
     json_obj: &mut serde_json::Map<String, Value>,
     options: &DecodeOptions,
-    all_fields: &[copybook_core::Field],
+    siblings: &[copybook_core::Field],
+    record_fields: &[copybook_core::Field],
     scratch_buffers: &mut Option<crate::memory::ScratchBuffers>,
     record_index: u64,
     encoding_acc: &mut Vec<(String, ZonedEncodingFormat)>,
@@ -822,7 +919,8 @@ fn process_array_field(
         occurs,
         data,
         options,
-        all_fields,
+        siblings,
+        record_fields,
         &mut ArrayScratch::Optional(scratch_buffers),
         record_index,
     )?;
@@ -872,6 +970,7 @@ fn process_array_field(
                     adjust_field_offsets(&field.children, element_base_offset, field.offset);
                 process_fields_recursive(
                     &adjusted_children,
+                    record_fields,
                     data,
                     &mut element_obj,
                     options,
@@ -925,7 +1024,8 @@ fn process_array_field_with_scratch(
     data: &[u8],
     json_obj: &mut serde_json::Map<String, Value>,
     options: &DecodeOptions,
-    all_fields: &[copybook_core::Field],
+    siblings: &[copybook_core::Field],
+    record_fields: &[copybook_core::Field],
     scratch: &mut crate::memory::ScratchBuffers,
     record_index: u64,
     encoding_acc: &mut Vec<(String, ZonedEncodingFormat)>,
@@ -938,7 +1038,8 @@ fn process_array_field_with_scratch(
         occurs,
         data,
         options,
-        all_fields,
+        siblings,
+        record_fields,
         &mut ArrayScratch::Direct(scratch),
         record_index,
     )?;
@@ -991,6 +1092,7 @@ fn process_array_field_with_scratch(
 
                 process_fields_recursive_with_scratch(
                     &adjusted_children,
+                    record_fields,
                     data,
                     &mut group_obj,
                     options,
@@ -1031,18 +1133,20 @@ fn process_array_field_with_scratch(
     Ok(())
 }
 
-/// Find and read the value of a counter field for ODO arrays
+/// Scratch buffers of either decode traversal, for reading ODO counters
 enum ArrayScratch<'a> {
     Optional(&'a mut Option<crate::memory::ScratchBuffers>),
     Direct(&'a mut crate::memory::ScratchBuffers),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_array_count(
     field: &copybook_core::Field,
     occurs: &copybook_core::Occurs,
     data: &[u8],
     options: &DecodeOptions,
-    all_fields: &[copybook_core::Field],
+    siblings: &[copybook_core::Field],
+    record_fields: &[copybook_core::Field],
     scratch: &mut ArrayScratch<'_>,
     record_index: u64,
 ) -> Result<u32> {
@@ -1059,15 +1163,16 @@ fn resolve_array_count(
                 }
                 ArrayScratch::Direct(value) => value,
             };
-            let counter_value = find_and_read_counter_field(
+            let counter_field =
+                find_counter_field(counter_path, &field.path, siblings, record_fields)?;
+            let counter_value = read_counter_field(
+                counter_field,
                 counter_path,
-                all_fields,
                 data,
                 options,
                 scratch,
                 record_index,
             )?;
-            let counter_field = find_field_by_path(all_fields, counter_path)?;
             let validation_context = crate::odo_redefines::OdoValidationContext {
                 field_path: field.path.clone(),
                 counter_path: counter_path.clone(),
@@ -1090,19 +1195,40 @@ fn resolve_array_count(
     }
 }
 
-/// Find and read the value of a counter field for ODO arrays
-fn find_and_read_counter_field(
+/// Find the counter of an ODO array in the group nearest to the array.
+///
+/// The counter may be declared in any enclosing group or elsewhere in the
+/// record. Core rejects ODO inside OCCURS, so record offsets need no rebasing.
+fn find_counter_field<'a>(
     counter_path: &str,
-    all_fields: &[copybook_core::Field],
+    array_path: &str,
+    siblings: &'a [copybook_core::Field],
+    record_fields: &'a [copybook_core::Field],
+) -> Result<&'a copybook_core::Field> {
+    if let Ok(counter) = find_field_by_path(siblings, counter_path) {
+        return Ok(counter);
+    }
+    let mut enclosing_path = array_path;
+    while let Some((parent_path, _)) = enclosing_path.rsplit_once('.') {
+        if let Ok(parent) = find_field_by_path(record_fields, parent_path)
+            && let Ok(counter) = find_field_by_path(&parent.children, counter_path)
+        {
+            return Ok(counter);
+        }
+        enclosing_path = parent_path;
+    }
+    find_field_by_path(record_fields, counter_path)
+}
+
+/// Read the value of a counter field for ODO arrays
+fn read_counter_field(
+    counter_field: &copybook_core::Field,
+    counter_path: &str,
     data: &[u8],
     options: &DecodeOptions,
     scratch: &mut crate::memory::ScratchBuffers,
     record_index: u64,
 ) -> Result<u32> {
-    // Find the counter field by path
-    let counter_field = find_field_by_path(all_fields, counter_path)?;
-
-    // Read the counter field value
     let field_start = counter_field.offset as usize;
     let field_end = field_start + counter_field.len as usize;
 
@@ -1268,6 +1394,39 @@ fn is_unnamed_storage(field: &copybook_core::Field) -> bool {
             matches!(child.kind, copybook_core::FieldKind::Condition { .. })
                 || is_unnamed_storage(child)
         })
+}
+
+/// Whether default decoding leaves a FILLER item out of the JSON.
+///
+/// The bytes of a FILLER REDEFINES view are already emitted through the field it
+/// redefines. They need not fit the view, and emitting both would leave encode
+/// with two views to choose from.
+fn is_omitted_filler(field: &copybook_core::Field, siblings: &[copybook_core::Field]) -> bool {
+    is_unnamed_storage(field)
+        || is_filler_field(field)
+            && field.redefines_of.is_some()
+            && siblings.iter().any(|sibling| {
+                sibling.redefines_of.is_none() && shares_redefined_storage(sibling, field)
+            })
+}
+
+/// Where the storage redefined by `view` starts. SYNCHRONIZED can place the view
+/// itself later.
+fn redefined_offset(view: &copybook_core::Field) -> u32 {
+    view.offset
+        .saturating_sub(view.sync_padding.map_or(0, u32::from))
+}
+
+/// Whether the REDEFINES item `view` covers the same storage as its sibling
+/// `other`: the field it redefines, or another view of that field.
+fn shares_redefined_storage(other: &copybook_core::Field, view: &copybook_core::Field) -> bool {
+    use copybook_core::FieldKind;
+
+    let start = redefined_offset(view);
+    !matches!(
+        other.kind,
+        FieldKind::Condition { .. } | FieldKind::Renames { .. }
+    ) && (other.offset == start || other.redefines_of.is_some() && redefined_offset(other) == start)
 }
 
 /// Decode a level-66 alias as text.
@@ -2180,9 +2339,9 @@ fn validate_redefines_views(
     }
 
     for views in redefines_clusters(fields) {
-        let supplied: Vec<&str> = views
-            .iter()
-            .filter(|view| scope.supplies(view))
+        let supplied: Vec<&str> = scope
+            .supplied_views(&views)
+            .into_iter()
             .map(|view| view.path.as_str())
             .collect();
         if let Some(owner) = views.first() {
@@ -2226,31 +2385,26 @@ fn contains_redefines(field: &copybook_core::Field) -> bool {
 
 /// Group sibling fields that share storage through REDEFINES, owner first.
 ///
-/// Layout gives every view the owner's offset, which also joins a view that
-/// redefines another view. A projection can omit the owner, leaving only the
-/// redefining views.
+/// Layout places every view relative to the storage it redefines, which also
+/// joins a view that redefines another view. A projection can omit the owner,
+/// leaving only the redefining views.
 fn redefines_clusters(fields: &[copybook_core::Field]) -> Vec<Vec<&copybook_core::Field>> {
-    use copybook_core::FieldKind;
-
     let mut clusters: Vec<Vec<&copybook_core::Field>> = Vec::new();
     for (index, view) in fields.iter().enumerate() {
         if view.redefines_of.is_none() {
             continue;
         }
-        if let Some(cluster) = clusters
-            .iter_mut()
-            .find(|cluster| cluster[0].offset == view.offset)
-        {
+        if let Some(cluster) = clusters.iter_mut().find(|cluster| {
+            cluster
+                .iter()
+                .any(|member| shares_redefined_storage(member, view))
+        }) {
             cluster.push(view);
             continue;
         }
-        let owner = fields[..index].iter().rfind(|field| {
-            field.offset == view.offset
-                && !matches!(
-                    field.kind,
-                    FieldKind::Condition { .. } | FieldKind::Renames { .. }
-                )
-        });
+        let owner = fields[..index]
+            .iter()
+            .rfind(|field| shares_redefined_storage(field, view));
         clusters.push(owner.into_iter().chain([view]).collect());
     }
     clusters
@@ -2480,6 +2634,23 @@ fn blank_text_fillers(
                 occurrence_shift,
                 space,
             );
+        } else if let Some(Occurs::Fixed { count }) = field.occurs
+            && is_unnamed_storage(field)
+            && matches!(field.kind, FieldKind::Group)
+            && scope.value(field).is_none_or(Value::is_null)
+        {
+            // The decoder omits a table without named fields altogether.
+            let empty = serde_json::Map::new();
+            let element_scope = JsonScope::resolve(&field.children, &empty);
+            for element in 0..count as usize {
+                blank_text_fillers(
+                    &field.children,
+                    &element_scope,
+                    buffer,
+                    occurrence_shift + element * field.len as usize,
+                    space,
+                );
+            }
         } else if matches!(field.kind, FieldKind::Group) {
             for (element, object) in scope.elements(field) {
                 blank_text_fillers(
@@ -2530,7 +2701,13 @@ fn encode_fields_recursive(
     occurrence_shift: usize,
     options: &EncodeOptions,
 ) -> Result<()> {
+    let unused_views = scope.unused_views(fields);
     for field in fields {
+        // The null that marks a view as unused is not a value: COMP-1 and
+        // COMP-2 would store it as NaN over the view in use.
+        if unused_views.contains(&std::ptr::from_ref(field)) {
+            continue;
+        }
         let field_path = if path_prefix.is_empty() {
             field.name.clone()
         } else {
@@ -2722,13 +2899,14 @@ impl<'a> JsonScope<'a> {
         let mut absent_groups = HashSet::new();
         loop {
             let mut claimants = Vec::with_capacity(fields.len());
-            collect_key_claimants(
+            let filler_fields = collect_key_claimants(
                 fields,
                 KeyClaim::Own,
                 object,
                 &absent_groups,
                 &mut claimants,
             );
+            claimants.extend(filler_fields);
             let scope = Self {
                 object,
                 contested: assign_contested_keys(&claimants, object),
@@ -2804,16 +2982,37 @@ impl<'a> JsonScope<'a> {
             || is_plain_group(field) && field.children.iter().any(|child| self.supplies(child))
     }
 
-    /// REDEFINES views the JSON leaves out. An owner counts only when another
+    /// The views of one REDEFINES cluster that compete to provide its bytes.
+    ///
+    /// `--emit-filler` output repeats the bytes of a named view under a FILLER
+    /// key. That copy counts only when no named view is supplied.
+    fn supplied_views<'f>(
+        &self,
+        views: &[&'f copybook_core::Field],
+    ) -> Vec<&'f copybook_core::Field> {
+        let mut supplied: Vec<_> = views
+            .iter()
+            .copied()
+            .filter(|view| self.supplies(view))
+            .collect();
+        if supplied.iter().any(|view| !is_filler_field(view)) {
+            supplied.retain(|view| {
+                !is_filler_field(view) || self.value(view).is_none_or(Value::is_null)
+            });
+        }
+        supplied
+    }
+
+    /// REDEFINES views that provide no bytes. An owner counts only when another
     /// view provides the shared bytes.
     fn unused_views(&self, fields: &[copybook_core::Field]) -> Vec<*const copybook_core::Field> {
         let mut unused = Vec::new();
         for views in redefines_clusters(fields) {
-            let (supplied, omitted): (Vec<_>, Vec<_>) =
-                views.into_iter().partition(|view| self.supplies(view));
+            let supplied = self.supplied_views(&views);
             unused.extend(
-                omitted
+                views
                     .into_iter()
+                    .filter(|view| !supplied.iter().any(|used| std::ptr::eq(*used, *view)))
                     .filter(|view| view.redefines_of.is_some() || !supplied.is_empty())
                     .map(std::ptr::from_ref),
             );
@@ -2844,14 +3043,18 @@ impl<'a> JsonScope<'a> {
 
 /// List the fields that may own a key of one JSON object, in the order the
 /// decoder emits them.
+///
+/// Returns the fields flattened out of FILLER groups, which the decoder adds
+/// after everything else in the object.
 fn collect_key_claimants<'a>(
     fields: &'a [copybook_core::Field],
     claim: KeyClaim,
     object: &serde_json::Map<String, Value>,
     absent_groups: &HashSet<*const copybook_core::Field>,
     claimants: &mut Vec<KeyClaimant<'a>>,
-) {
+) -> Vec<KeyClaimant<'a>> {
     let mut deferred_group_views = Vec::new();
+    let mut filler_fields = Vec::new();
 
     for field in fields {
         if matches!(field.kind, copybook_core::FieldKind::Condition { .. }) {
@@ -2867,22 +3070,23 @@ fn collect_key_claimants<'a>(
             } else {
                 claim
             };
-            collect_key_claimants(
+            filler_fields.extend(collect_key_claimants(
                 &field.children,
                 children_claim,
                 object,
                 absent_groups,
                 claimants,
-            );
+            ));
         } else if is_scalar_target_group_redefine(field, fields) {
             let view_claim = claim.max(KeyClaim::FlattenedView);
-            collect_key_claimants(
+            let view_filler_fields = collect_key_claimants(
                 &field.children,
                 view_claim,
                 object,
                 absent_groups,
                 claimants,
             );
+            claimants.extend(view_filler_fields);
             deferred_group_views.push(KeyClaimant::new(field, view_claim, object));
         } else {
             let absent = absent_groups.contains(&std::ptr::from_ref(field));
@@ -2897,23 +3101,25 @@ fn collect_key_claimants<'a>(
             });
             if absent {
                 // The decoder emits the children of an unnamed group here.
-                let children_claim = if is_filler_field(field) {
-                    group_claim
+                let (children_claim, children) = if is_filler_field(field) {
+                    (group_claim, &mut filler_fields)
                 } else {
-                    KeyClaim::Borrowed
+                    (KeyClaim::Borrowed, &mut *claimants)
                 };
-                collect_key_claimants(
+                let nested_filler_fields = collect_key_claimants(
                     &field.children,
                     children_claim,
                     object,
                     absent_groups,
-                    claimants,
+                    children,
                 );
+                children.extend(nested_filler_fields);
             }
         }
     }
 
     claimants.append(&mut deferred_group_views);
+    filler_fields
 }
 
 /// Assign `NAME`, `NAME__dup2`, ... to the claimants of each shared name.

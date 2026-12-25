@@ -155,6 +155,84 @@ fn a_view_of_a_view_belongs_to_the_same_cluster() {
     assert_ambiguous(copybook, &json!({"A": "ab", "C": "xy"}));
 }
 
+#[test]
+fn a_synchronized_view_belongs_to_the_cluster_of_its_owner() {
+    // `B` starts at the first halfword boundary inside `A`.
+    let copybook = "01 R.\n 05 X PIC X.\n 05 A PIC X(4).\n 05 B REDEFINES A PIC S9(4) COMP SYNC.\n 05 Z PIC X(2).";
+    assert_eq!(
+        encode(
+            copybook,
+            &json!({"X": "x", "A": "abcd", "B": null, "Z": "zz"})
+        )
+        .unwrap(),
+        b"xabcdzz"
+    );
+    assert_eq!(
+        encode(
+            copybook,
+            &json!({"X": "x", "A": null, "B": 25187, "Z": "zz"})
+        )
+        .unwrap(),
+        b"x\0bc\0zz"
+    );
+    assert_ambiguous(
+        copybook,
+        &json!({"X": "x", "A": "EDIT", "B": 25187, "Z": "zz"}),
+    );
+}
+
+#[test]
+fn views_of_a_synchronized_view_and_table_elements_share_the_owners_cluster() {
+    let chain = "01 R.\n 05 X PIC X.\n 05 A PIC X(4).\n 05 B REDEFINES A PIC S9(4) COMP SYNC.\n 05 C REDEFINES B PIC X(2).\n 05 D REDEFINES A PIC 9(4).";
+    assert_eq!(
+        encode(chain, &json!({"X": "x", "D": "1234"})).unwrap(),
+        b"x1234"
+    );
+    assert_ambiguous(chain, &json!({"X": "x", "A": "abcd", "C": "yz"}));
+    assert_ambiguous(chain, &json!({"X": "x", "C": "yz", "D": "1234"}));
+
+    let table = "01 R.\n 05 T OCCURS 2 TIMES.\n 10 X PIC X.\n 10 A PIC X(5).\n 10 B REDEFINES A PIC S9(4) COMP SYNC.";
+    let elements = json!({"T": [{"X": "x", "A": "abcde", "B": null}, {"X": "y", "A": "fghij"}]});
+    assert_eq!(encode(table, &elements).unwrap(), b"xabcdeyfghij");
+    assert_ambiguous(
+        table,
+        &json!({"T": [{"X": "x", "A": "abcde"}, {"X": "y", "A": "fghij", "B": 1}]}),
+    );
+}
+
+#[test]
+fn a_null_floating_point_view_does_not_overwrite_the_view_in_use() {
+    for (copybook, fields, bytes) in [
+        (
+            "01 R.\n 05 A PIC X(4).\n 05 F REDEFINES A COMP-1.",
+            json!({"A": "abcd", "F": null}),
+            &b"abcd"[..],
+        ),
+        (
+            "01 R.\n 05 A PIC X(8).\n 05 G REDEFINES A.\n 10 F COMP-2.",
+            json!({"A": "abcdefgh", "F": null, "G": null}),
+            b"abcdefgh",
+        ),
+        (
+            "01 R.\n 05 T OCCURS 2 TIMES.\n 10 A PIC X(8).\n 10 F REDEFINES A COMP-2.",
+            json!({"T": [{"A": "abcdefgh", "F": null}, {"A": "ijklmnop", "F": null}]}),
+            b"abcdefghijklmnop",
+        ),
+        (
+            "01 R.\n 05 F COMP-1.\n 05 A REDEFINES F PIC X(4).",
+            json!({"F": null, "A": "abcd"}),
+            b"abcd",
+        ),
+    ] {
+        assert_eq!(encode(copybook, &fields).unwrap(), bytes);
+    }
+    // Outside a REDEFINES cluster null still means NaN.
+    assert_eq!(
+        encode("01 R.\n 05 F COMP-1.", &json!({"F": null})).unwrap(),
+        f32::NAN.to_be_bytes()
+    );
+}
+
 // --- Names repeated across level-01 records ----------------------------------
 
 #[test]
@@ -206,6 +284,14 @@ fn omitted_text_filler_is_blank_in_the_record_codepage() {
         encode_record(&schema, &json!({ "fields": fields }), &options).unwrap(),
         [0x81, 0x40, 0x40, 0x82, 0x40, 0x83, 0x40, 0x40, 0x40]
     );
+}
+
+#[test]
+fn omitted_tables_without_named_fields_are_blank() {
+    let copybook = "01 R.\n 05 K PIC X.\n 05 FILLER OCCURS 2 TIMES.\n 10 FILLER PIC X(1).\n 10 FILLER OCCURS 2 TIMES.\n 15 FILLER PIC X.\n 05 Z PIC X.";
+    let fields = decode(copybook, b"k      z");
+    assert_eq!(fields, json!({"K": "k", "Z": "z"}));
+    assert_eq!(encode(copybook, &fields).unwrap(), b"k      z");
 }
 
 #[test]
@@ -268,19 +354,102 @@ fn a_filler_table_with_named_fields_is_kept_as_an_array() {
     assert_eq!(encode(copybook, &fields).unwrap(), b"ka b ");
 }
 
+const FILLER_VIEW: &str = "01 R.\n 05 X PIC X(8).\n 05 FILLER REDEFINES X.\n 10 YR PIC 9(4).\n 10 MD PIC 9(4).\n 05 T PIC X(2).";
+
 #[test]
-fn named_fields_of_a_filler_view_are_decoded() {
-    let copybook =
-        "01 R.\n 05 X1 PIC X(4).\n 05 FILLER REDEFINES X1.\n 10 C PIC X(2).\n 10 D PIC X(2).";
+fn a_filler_view_need_not_fit_the_data_it_overlays() {
+    for (copybook, fields) in [
+        (FILLER_VIEW, json!({"X": "UNKNOWN ", "T": "AA"})),
+        (
+            "01 R.\n 05 X PIC X(8).\n 05 FILLER REDEFINES X OCCURS 8 TIMES.\n 10 D PIC 9.\n 05 T PIC X(2).",
+            json!({"X": "UNKNOWN ", "T": "AA"}),
+        ),
+        (
+            "01 R.\n 05 G.\n 10 K PIC X(8).\n 05 FILLER REDEFINES G.\n 10 YR PIC 9(8).\n 05 T PIC X(2).",
+            json!({"G": {"K": "UNKNOWN "}, "T": "AA"}),
+        ),
+    ] {
+        assert_eq!(decode(copybook, b"UNKNOWN AA"), fields);
+        assert_eq!(encode(copybook, &fields).unwrap(), b"UNKNOWN AA");
+    }
+}
+
+#[test]
+fn a_group_view_missing_from_the_output_cannot_fail_the_record() {
+    let copybook = "01 R.\n 05 G.\n 10 K PIC X(4).\n 05 FILLER REDEFINES G.\n 10 N PIC 9(4).";
+    let options = decode_options().with_emit_filler(true);
+    let schema = parse_copybook(copybook).unwrap();
     assert_eq!(
-        decode(copybook, b"5678"),
-        json!({"X1": "5678", "C": "56", "D": "78"})
+        decode_with(&schema, b"abcd", &options),
+        json!({"G": {"K": "abcd"}})
     );
+}
+
+#[test]
+fn a_filler_view_can_supply_the_bytes_when_its_owner_is_null() {
     assert_eq!(
-        encode(copybook, &json!({"X1": null, "C": "56", "D": "78"})).unwrap(),
-        b"5678"
+        encode(
+            FILLER_VIEW,
+            &json!({"X": null, "YR": "2026", "MD": "0101", "T": "BB"})
+        )
+        .unwrap(),
+        b"20260101BB"
     );
-    assert_ambiguous(copybook, &json!({"X1": "5678", "C": "56", "D": "78"}));
+    // Without the FILLER key these are values of their own, not a copy of `X`.
+    assert_ambiguous(
+        FILLER_VIEW,
+        &json!({"X": "20260101", "YR": "2027", "MD": "0101", "T": "BB"}),
+    );
+}
+
+#[test]
+fn a_filler_view_round_trips_with_and_without_emit_filler() {
+    let views = [
+        " 05 FILLER REDEFINES X.\n 10 YR PIC 9(4).\n 10 MD PIC 9(4).",
+        " 05 FILLER REDEFINES X PIC X(2).",
+        " 05 FILLER REDEFINES X OCCURS 4 TIMES.\n 10 D PIC 9(2).",
+        " 05 FILLER REDEFINES X.\n 10 D PIC 9(2) OCCURS 4 TIMES.",
+    ];
+    for view in views {
+        let copybook = format!("01 R.\n 05 X PIC X(8).\n{view}\n 05 T PIC X(2).");
+        let data = b"20260101BB";
+        assert_eq!(
+            decode(&copybook, data),
+            json!({"X": "20260101", "T": "BB"}),
+            "{view}"
+        );
+        for emit_filler in [false, true] {
+            for schema in [parse_copybook(&copybook).unwrap(), filler_schema(&copybook)] {
+                let options = decode_options().with_emit_filler(emit_filler);
+                let fields = decode_with(&schema, data, &options);
+                assert_eq!(fields.get("_filler_00000000").is_some(), emit_filler);
+                let encoded =
+                    encode_record(&schema, &json!({ "fields": fields }), &encode_options());
+                assert_eq!(encoded.unwrap(), data, "{view}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_emitted_filler_view_supplies_the_bytes_when_no_named_view_does() {
+    let copybook = "01 R.\n 05 X PIC X(4).\n 05 FILLER REDEFINES X PIC X(4).";
+    assert_eq!(
+        encode(copybook, &json!({"X": null, "_filler_00000000": "wxyz"})).unwrap(),
+        b"wxyz"
+    );
+}
+
+#[test]
+fn fields_of_a_filler_group_yield_their_key_to_a_directly_named_field() {
+    let copybook = "01 R.\n 05 FILLER.\n 10 CODE PIC X(3).\n 05 G.\n 10 CODE PIC X(5).\n 05 CODE PIC X(2).\n 01 S.\n 05 CODE PIC X.";
+    let fields =
+        json!({"CODE": "BB", "G": {"CODE": "60101"}, "CODE__dup2": "s", "CODE__dup3": "202"});
+    assert_eq!(decode(copybook, b"20260101BBs"), fields);
+    assert_eq!(encode(copybook, &fields).unwrap(), b"20260101BBs");
+
+    let stored = json!({"CODE": "BB", "G": {"CODE": "60101"}});
+    assert_eq!(encode(copybook, &stored).unwrap(), b"\0\0\x0060101BB\0");
 }
 
 #[test]
@@ -309,6 +478,32 @@ fn odo_counter_and_table_are_found_inside_filler_groups() {
             .code,
         ErrorCode::CBKE521_ARRAY_LEN_OOB
     );
+}
+
+#[test]
+fn odo_counter_may_be_outside_the_group_that_holds_the_table() {
+    // The first `CNT` belongs to another group; the nearest one governs `T`.
+    for (copybook, data, fields) in [
+        (
+            "01 R.\n 05 CNT PIC 9(1).\n 05 FILLER.\n 10 T PIC X(3) OCCURS 1 TO 3 TIMES DEPENDING ON CNT.",
+            &b"2AAABBB"[..],
+            json!({"CNT": "2", "T": ["AAA", "BBB"]}),
+        ),
+        (
+            "01 R.\n 05 CNT PIC 9(1).\n 05 G.\n 10 T PIC X(3) OCCURS 1 TO 3 TIMES DEPENDING ON CNT.",
+            b"2AAABBB",
+            json!({"CNT": "2", "G": {"T": ["AAA", "BBB"]}}),
+        ),
+        (
+            "01 R.\n 05 H.\n 10 CNT PIC 9(1).\n 05 G.\n 10 CNT PIC 9(1).\n 10 FILLER.\n 15 T PIC X(3) OCCURS 1 TO 3 TIMES DEPENDING ON CNT.",
+            b"32AAABBB",
+            json!({"H": {"CNT": "3"}, "G": {"CNT": "2", "T": ["AAA", "BBB"]}}),
+        ),
+    ] {
+        let schema = parse_copybook(copybook).unwrap();
+        let options = decode_options().with_format(RecordFormat::RDW);
+        assert_eq!(decode_with(&schema, data, &options), fields);
+    }
 }
 
 // --- RENAMES over non-text storage -------------------------------------------

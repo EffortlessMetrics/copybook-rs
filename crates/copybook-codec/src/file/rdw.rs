@@ -4,6 +4,7 @@
 //! `copybook-rdw` owns byte-stream framing only. Schema-derived minimum
 //! payload validation belongs here, at the codec integration boundary.
 
+use crate::lib_api::{last_odo_array, storage_end};
 use copybook_core::{Field, FieldKind, Occurs, Schema};
 use copybook_error::{Error, ErrorCode, ErrorContext, Result};
 
@@ -46,12 +47,9 @@ pub fn validate_zero_length_record(schema: &Schema, record_index: u64) -> Result
 /// trailing fields. Fixed and text payloads always hold `lrecl_fixed` bytes,
 /// so the guard accepts them.
 ///
-/// A tail `OCCURS DEPENDING ON` schema is exempt: its `lrecl_fixed` holds the
-/// *maximum* allocation, so a shorter record is valid. The ODO-aware record
-/// decoder resolves the actual length and raises `CBKD301_RECORD_TOO_SHORT`
-/// when the payload is genuinely too short. When a projection left the array
-/// out, nothing resolves that length, so the payload must hold the selected
-/// fields.
+/// The ODO decoder checks the active length of a final table. A subsequent
+/// level-01 record starts after its maximum allocation, so a short table
+/// cannot excuse missing bytes in later selected fields.
 ///
 /// # Errors
 /// Returns `CBKF221_RDW_UNDERFLOW` naming `record_index` when the payload is
@@ -71,10 +69,17 @@ pub fn validate_payload_length(
     }
     let required = if schema.tail_odo.is_none() {
         schema_lrecl
-    } else if first_odo_offset(schema).is_some() {
-        return Ok(());
     } else {
-        selected_fields_end(&schema.fields)
+        let table_end = last_odo_array(&schema.fields).map(storage_end);
+        if table_end == Some(u64::from(schema_lrecl)) {
+            return Ok(());
+        }
+        let selected_end = selected_fields_end(&schema.fields, table_end);
+        if table_end.is_some_and(|end| end >= u64::from(selected_end)) {
+            // A projection may have omitted all subsequent records.
+            return Ok(());
+        }
+        selected_end
     };
     if payload_len >= required as usize {
         return Ok(());
@@ -92,7 +97,7 @@ fn schema_fixed_prefix(schema: &Schema) -> u32 {
         return offset;
     }
     if schema.tail_odo.is_some() {
-        return selected_fields_end(&schema.fields);
+        return selected_fields_end(&schema.fields, None);
     }
     schema
         .lrecl_fixed
@@ -105,19 +110,22 @@ fn first_odo_offset(schema: &Schema) -> Option<u32> {
     offset
 }
 
-/// End of the last byte that every record must hold for a projection whose
-/// tail ODO array was not selected.
+/// End of the selected storage in a layout with a variable table.
 ///
 /// Group lengths are ignored because a projected group keeps its original
-/// extent, which can include the array. Overlays are ignored because one may
-/// span the variable tail of the storage it redefines.
-fn selected_fields_end(fields: &[Field]) -> u32 {
+/// extent, which can include the array. An overlay can span a selected
+/// variable table. A view beyond it, or selected without the table, must
+/// have its own bytes.
+fn selected_fields_end(fields: &[Field], table_end: Option<u64>) -> u32 {
     fields
         .iter()
-        .filter(|field| field.redefines_of.is_none())
+        .filter(|field| {
+            field.redefines_of.is_none()
+                || table_end.is_none_or(|end| u64::from(field.offset) >= end)
+        })
         .map(|field| match (&field.kind, &field.occurs) {
             (FieldKind::Condition { .. } | FieldKind::Renames { .. }, _) => 0,
-            (FieldKind::Group, None) => selected_fields_end(&field.children),
+            (FieldKind::Group, None) => selected_fields_end(&field.children, table_end),
             (_, occurs) => {
                 let count = match occurs {
                     Some(Occurs::Fixed { count }) => *count,

@@ -10,7 +10,7 @@
 # content-addressed, so squash merges cannot invalidate it.
 schema_version = 1
 scope = "fixed-rdw-pipeline"
-content_digest = "b5c4db1eaede7aab7959e931ec70d0c7fedf45d8f23a583470b0daa495b110f6"
+content_digest = "b87eb2ffc655967ff7b22811c7aac9fd30556cde001bcc792cfa0425b2b34676"
 
 [[scenarios]]
 id = "format.fixed.basic"

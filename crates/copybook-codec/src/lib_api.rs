@@ -213,7 +213,7 @@ fn decode_record_with_scratch_and_raw(
     let record_raw = captured_raw_record(data, raw_data, options.emit_raw, options.format)?;
 
     process_fields_recursive_with_scratch(
-        &schema.fields,
+        DecodeFields::all(&schema.fields),
         schema,
         data,
         &mut fields_map,
@@ -280,7 +280,7 @@ fn decode_record_with_raw_data_at_offset(
     let mut encoding_acc = Vec::new();
 
     process_fields_recursive(
-        &schema.fields,
+        DecodeFields::all(&schema.fields),
         schema,
         data,
         &mut fields_map,
@@ -310,7 +310,7 @@ fn decode_record_with_raw_data_at_offset(
 /// conditional logic (ODO, REDEFINES).
 #[allow(clippy::too_many_arguments)]
 fn process_fields_recursive(
-    fields: &[copybook_core::Field],
+    fields: DecodeFields<'_>,
     schema: &Schema,
     data: &[u8],
     json_obj: &mut serde_json::Map<String, Value>,
@@ -337,7 +337,7 @@ fn process_fields_recursive(
 /// named fields still have to be added to it.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn process_object_fields(
-    fields: &[copybook_core::Field],
+    scope: DecodeFields<'_>,
     schema: &Schema,
     data: &[u8],
     json_obj: &mut serde_json::Map<String, Value>,
@@ -350,6 +350,7 @@ fn process_object_fields(
 
     let mut deferred_group_views = Vec::new();
     let mut filler_groups = Vec::new();
+    let fields = scope.fields;
 
     for field in fields {
         if !options.emit_filler && is_omitted_filler(field, fields) {
@@ -364,7 +365,7 @@ fn process_object_fields(
                     data,
                     json_obj,
                     options,
-                    fields,
+                    scope,
                     schema,
                     scratch_buffers,
                     record_index,
@@ -382,7 +383,7 @@ fn process_object_fields(
                 let mut group_obj = serde_json::Map::new();
                 let metadata_start = encoding_acc.len();
                 process_fields_recursive(
-                    decoded_group_children(field, fields, options),
+                    scope.group_children(field, options),
                     schema,
                     data,
                     &mut group_obj,
@@ -418,7 +419,7 @@ fn process_object_fields(
             (FieldKind::Group, None) => {
                 filler_groups.extend(
                     process_object_fields(
-                        &field.children,
+                        scope.group_children(field, options),
                         schema,
                         data,
                         json_obj,
@@ -591,7 +592,7 @@ fn duplicate_name_base(name: &str) -> (&str, bool) {
 /// CRITICAL PERFORMANCE OPTIMIZATION - reduces string allocations by 90%+
 #[allow(clippy::too_many_arguments)]
 fn process_fields_recursive_with_scratch(
-    fields: &[copybook_core::Field],
+    fields: DecodeFields<'_>,
     schema: &Schema,
     data: &[u8],
     json_obj: &mut serde_json::Map<String, Value>,
@@ -618,7 +619,7 @@ fn process_fields_recursive_with_scratch(
 /// named fields still have to be added to it.
 #[allow(clippy::too_many_arguments)]
 fn process_object_fields_with_scratch(
-    fields: &[copybook_core::Field],
+    scope: DecodeFields<'_>,
     schema: &Schema,
     data: &[u8],
     json_obj: &mut serde_json::Map<String, Value>,
@@ -631,6 +632,7 @@ fn process_object_fields_with_scratch(
 
     let mut deferred_group_views = Vec::new();
     let mut filler_groups = Vec::new();
+    let fields = scope.fields;
 
     for field in fields {
         if !options.emit_filler && is_omitted_filler(field, fields) {
@@ -645,7 +647,7 @@ fn process_object_fields_with_scratch(
                     data,
                     json_obj,
                     options,
-                    fields,
+                    scope,
                     schema,
                     scratch,
                     record_index,
@@ -662,7 +664,7 @@ fn process_object_fields_with_scratch(
                 let mut group_obj = serde_json::Map::new();
                 let metadata_start = encoding_acc.len();
                 process_fields_recursive_with_scratch(
-                    decoded_group_children(field, fields, options),
+                    scope.group_children(field, options),
                     schema,
                     data,
                     &mut group_obj,
@@ -696,7 +698,7 @@ fn process_object_fields_with_scratch(
             }
             (FieldKind::Group, None) => {
                 filler_groups.extend(process_object_fields_with_scratch(
-                    &field.children,
+                    scope.group_children(field, options),
                     schema,
                     data,
                     json_obj,
@@ -890,7 +892,7 @@ fn process_array_field(
     data: &[u8],
     json_obj: &mut serde_json::Map<String, Value>,
     options: &DecodeOptions,
-    siblings: &[copybook_core::Field],
+    siblings: DecodeFields<'_>,
     schema: &Schema,
     scratch_buffers: &mut Option<crate::memory::ScratchBuffers>,
     record_index: u64,
@@ -903,7 +905,7 @@ fn process_array_field(
         occurs,
         data,
         options,
-        siblings,
+        siblings.fields,
         schema,
         &mut ArrayScratch::Optional(scratch_buffers),
         record_index,
@@ -955,7 +957,7 @@ fn process_array_field(
                 let adjusted_children =
                     adjust_field_offsets(&field.children, element_base_offset, field.offset);
                 process_fields_recursive(
-                    &adjusted_children,
+                    DecodeFields::uncovered(&adjusted_children, siblings.covered_end),
                     schema,
                     data,
                     &mut element_obj,
@@ -1015,7 +1017,7 @@ fn process_array_field_with_scratch(
     data: &[u8],
     json_obj: &mut serde_json::Map<String, Value>,
     options: &DecodeOptions,
-    siblings: &[copybook_core::Field],
+    siblings: DecodeFields<'_>,
     schema: &Schema,
     scratch: &mut crate::memory::ScratchBuffers,
     record_index: u64,
@@ -1029,7 +1031,7 @@ fn process_array_field_with_scratch(
         occurs,
         data,
         options,
-        siblings,
+        siblings.fields,
         schema,
         &mut ArrayScratch::Direct(scratch),
         record_index,
@@ -1084,7 +1086,7 @@ fn process_array_field_with_scratch(
                     adjust_field_offsets(&field.children, element_offset_u32, field.offset);
 
                 process_fields_recursive_with_scratch(
-                    &adjusted_children,
+                    DecodeFields::uncovered(&adjusted_children, siblings.covered_end),
                     schema,
                     data,
                     &mut group_obj,
@@ -1378,7 +1380,9 @@ fn is_filler_field(field: &copybook_core::Field) -> bool {
 
 /// Whether the parser left the field without a name of its own.
 fn has_placeholder_name(field: &copybook_core::Field) -> bool {
-    field.name.eq_ignore_ascii_case("FILLER") || duplicate_name_base(&field.name).0 == "_filler_0"
+    field.name.eq_ignore_ascii_case("FILLER")
+        || (field.name.starts_with("_filler_0")
+            && duplicate_name_base(&field.name).0 == "_filler_0")
 }
 
 /// The JSON key of a field: its name, or `_filler_<offset>` for a FILLER item.
@@ -1401,7 +1405,7 @@ fn is_unnamed_storage(field: &copybook_core::Field) -> bool {
 
 /// Compare whole spans, including tables. Two u32 factors and an offset fit
 /// in u64 even for a programmatic schema larger than the address space.
-fn storage_end(field: &copybook_core::Field) -> u64 {
+pub(crate) fn storage_end(field: &copybook_core::Field) -> u64 {
     let count = match field.occurs {
         Some(copybook_core::Occurs::Fixed { count }) => count,
         Some(copybook_core::Occurs::ODO { max, .. }) => max,
@@ -1432,26 +1436,48 @@ fn is_omitted_filler(field: &copybook_core::Field, siblings: &[copybook_core::Fi
             .is_some_and(|owner| storage_end(owner) >= storage_end(field))
 }
 
-/// The owner's bytes need not fit the alternative picture. Only decode the
-/// children reaching past those bytes unless the caller requested all FILLER.
-fn decoded_group_children<'a>(
-    field: &'a copybook_core::Field,
-    siblings: &[copybook_core::Field],
-    options: &DecodeOptions,
-) -> &'a [copybook_core::Field] {
-    if !options.emit_filler
-        && let Some(owner) = filler_owner(field, siblings)
-    {
-        let end = storage_end(owner);
-        let mut children = field.children.as_slice();
-        while let Some((child, rest)) = children.split_first()
-            && storage_end(child) <= end
-        {
-            children = rest;
+/// A group can straddle the end of the storage already decoded through a
+/// FILLER view's owner. Carry that boundary into nested groups without
+/// copying or changing the schema.
+#[derive(Clone, Copy)]
+struct DecodeFields<'a> {
+    fields: &'a [copybook_core::Field],
+    covered_end: Option<u64>,
+}
+
+impl<'a> DecodeFields<'a> {
+    fn all(fields: &'a [copybook_core::Field]) -> Self {
+        Self {
+            fields,
+            covered_end: None,
         }
-        return children;
     }
-    &field.children
+
+    fn group_children(self, field: &'a copybook_core::Field, options: &DecodeOptions) -> Self {
+        if options.emit_filler {
+            return Self::all(&field.children);
+        }
+        let covered_end = self
+            .covered_end
+            .max(filler_owner(field, self.fields).map(storage_end));
+        Self::uncovered(&field.children, covered_end)
+    }
+
+    fn uncovered(mut fields: &'a [copybook_core::Field], covered_end: Option<u64>) -> Self {
+        if let Some(end) = covered_end {
+            // Covered bytes need not fit the alternative picture. Leave any
+            // spanning field intact so encode can verify its shared prefix.
+            while let Some((child, rest)) = fields.split_first()
+                && storage_end(child) <= end
+            {
+                fields = rest;
+            }
+        }
+        Self {
+            fields,
+            covered_end,
+        }
+    }
 }
 
 /// Where the storage redefined by `view` starts. SYNCHRONIZED can place the view
@@ -2653,7 +2679,7 @@ fn validate_odo_table(
 }
 
 /// The ODO array at the highest offset.
-fn last_odo_array(fields: &[copybook_core::Field]) -> Option<&copybook_core::Field> {
+pub(crate) fn last_odo_array(fields: &[copybook_core::Field]) -> Option<&copybook_core::Field> {
     fields
         .iter()
         .filter_map(|field| {
@@ -4440,7 +4466,8 @@ fn process_fixed_records<R: Read, W: Write>(
     let mut record_index = 0u64;
     let mut record_offset = 0u64;
 
-    while let Some(record_data) = reader.read_record()? {
+    let mut record_data = Vec::new();
+    while reader.read_record_into(&mut record_data)? {
         record_index += 1;
         let current_offset = record_offset;
         record_offset = record_offset.saturating_add(record_data.len() as u64);
@@ -4453,16 +4480,11 @@ fn process_fixed_records<R: Read, W: Write>(
         summary.bytes_processed += record_data.len() as u64;
         telemetry::record_read(record_data.len(), options);
 
-        let raw_data_for_decode = match options.emit_raw {
-            crate::options::RawMode::Record => Some(record_data.clone()),
-            _ => None,
-        };
-
         match decode_record_with_scratch_and_raw(
             schema,
             &record_data,
             options,
-            raw_data_for_decode.as_deref(),
+            None, // Record capture reads the payload directly. Fixed has no RDW header.
             record_index,
             Some(current_offset),
             &mut scratch,

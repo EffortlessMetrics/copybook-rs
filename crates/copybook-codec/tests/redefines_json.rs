@@ -388,6 +388,60 @@ fn longer_filler_view_preserves_named_tail() -> anyhow::Result<()> {
 }
 
 #[test]
+fn nested_filler_extension_skips_a_covered_numeric_child() -> anyhow::Result<()> {
+    let source = "01 R.\n 05 K PIC X(4).\n 05 X PIC X(2).\n 05 FILLER REDEFINES X.\n 10 G.\n 15 N PIC 9(2).\n 15 EXTRA PIC X(2).\n 05 Z PIC X(20).";
+    let data = include_bytes!("../../../fixtures/corpus/mini_fixed.bin");
+    let schema = parse_copybook(source)?;
+    let options = decode_options().with_strict_mode(true);
+    let mut record = decode_record(&schema, data, &options)?;
+    let scratch = decode_record_with_scratch(&schema, data, &options, &mut ScratchBuffers::new())?;
+    anyhow::ensure!(record.get("fields") == scratch.get("fields"));
+    anyhow::ensure!(record.pointer("/fields/X") == Some(&json!("AL")));
+    anyhow::ensure!(record.pointer("/fields/G") == Some(&json!({"EXTRA": "PH"})));
+    anyhow::ensure!(encode_record(&schema, &record, &encode_options())? == data);
+
+    let group = record
+        .pointer_mut("/fields/G")
+        .ok_or_else(|| anyhow::anyhow!("missing G"))?;
+    *group = json!({"N": "42", "EXTRA": "PH"});
+    let Err(error) = encode_record(&schema, &record, &encode_options()) else {
+        anyhow::bail!("nested child replaced the owner's bytes");
+    };
+    anyhow::ensure!(error.code == ErrorCode::CBKE501_JSON_TYPE_MISMATCH);
+
+    // Only the first occurrence shares the owner's bytes.
+    let table = parse_copybook(
+        "01 R.\n 05 X PIC X(2).\n 05 FILLER REDEFINES X.\n 10 G OCCURS 2 TIMES.\n 15 N PIC 9(2).\n 15 EXTRA PIC X(2).",
+    )?;
+    let bytes = b"ALPH12OK";
+    let record = decode_record(&table, bytes, &options)?;
+    let scratch = decode_record_with_scratch(&table, bytes, &options, &mut ScratchBuffers::new())?;
+    anyhow::ensure!(record.get("fields") == scratch.get("fields"));
+    anyhow::ensure!(
+        record.pointer("/fields/G") == Some(&json!([{"EXTRA":"PH"}, {"N":"12", "EXTRA":"OK"}]))
+    );
+    anyhow::ensure!(encode_record(&table, &record, &encode_options())? == bytes);
+
+    // Named views and explicitly requested FILLER must still validate N.
+    let named = parse_copybook(&source.replace("FILLER", "VIEW"))?;
+    for (schema, options) in [
+        (&named, options.clone()),
+        (&schema, options.with_emit_filler(true)),
+    ] {
+        for result in [
+            decode_record(schema, data, &options),
+            decode_record_with_scratch(schema, data, &options, &mut ScratchBuffers::new()),
+        ] {
+            let Err(error) = result else {
+                anyhow::bail!("invalid numeric value accepted in an explicit view");
+            };
+            anyhow::ensure!(error.code == ErrorCode::CBKD411_ZONED_BAD_SIGN, "{error}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn longer_filler_view_checks_the_shared_prefix() -> anyhow::Result<()> {
     for view in [
         "05 FILLER REDEFINES X.\n 10 BOTH PIC X(4).",

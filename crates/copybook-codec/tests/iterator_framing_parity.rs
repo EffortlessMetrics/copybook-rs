@@ -154,6 +154,85 @@ fn tail_odo_record_below_the_maximum_is_still_valid() {
     assert!(items[0].as_ref().unwrap().contains("AB"));
 }
 
+// A owns 0..5 even when its table is short. B always starts at byte 5.
+const FIRST_RECORD: &str =
+    "01 A.\n 05 CNT PIC 9(3).\n 05 T PIC X OCCURS 1 TO 2 DEPENDING ON CNT.\n";
+
+#[test]
+fn an_earlier_odo_does_not_excuse_a_truncated_later_record() -> anyhow::Result<()> {
+    let schema = parse_copybook(&format!("{FIRST_RECORD}01 B.\n 05 Z PIC X(3)."))?;
+    let tail = project_schema(&schema, &["B.Z".to_string()])?;
+    let overlay = parse_copybook(&format!(
+        "{FIRST_RECORD}01 B.\n 05 X PIC X(2).\n 05 Z REDEFINES X PIC X(3)."
+    ))?;
+    let view = project_schema(&overlay, &["B.Z".to_string()])?;
+    let rdw: &[u8] = b"\x00\x08\x00\x00001ALICE\x00\x05\x00\x00002BO\x00\x08\x00\x00002BOBBY";
+    let vb: &[u8] =
+        b"\x00\x25\x00\x00\x00\x0c\x00\x00001ALICE\x00\x09\x00\x00002BO\x00\x0c\x00\x00002BOBBY";
+    for (format, stream, partial) in [
+        (
+            RecordFormat::RDW,
+            rdw,
+            b"\x00\x07\x00\x00002BOB ".as_slice(),
+        ),
+        (
+            RecordFormat::Vb,
+            vb,
+            b"\x00\x0f\x00\x00\x00\x0b\x00\x00002BOB ",
+        ),
+    ] {
+        let opts = options(format).with_strict_mode(true);
+        for selected in [&schema, &tail, &overlay, &view] {
+            let items = outcomes(selected, stream, &opts);
+            let [Ok(first), Err(error), Ok(last)] = items.as_slice() else {
+                anyhow::bail!("{format} accepted a missing Z or lost framing: {items:?}");
+            };
+            anyhow::ensure!(first.contains(r#""Z":"ICE""#) && last.contains(r#""Z":"BBY""#));
+            anyhow::ensure!(error.code == ErrorCode::CBKF221_RDW_UNDERFLOW);
+            anyhow::ensure!(record_index(error) == Some(2));
+            let mut out = Vec::new();
+            let Err(error) = decode_file_to_jsonl(selected, partial, &mut out, &opts) else {
+                anyhow::bail!("{format} accepted two of the three bytes in Z");
+            };
+            anyhow::ensure!(error.code == ErrorCode::CBKF221_RDW_UNDERFLOW && out.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn only_the_last_selected_table_can_end_a_short_payload() -> anyhow::Result<()> {
+    let schema = parse_copybook(&format!(
+        "{FIRST_RECORD}01 B.\n 05 M PIC 9.\n 05 U PIC X OCCURS 1 TO 2 DEPENDING ON M."
+    ))?;
+    let head = project_schema(&schema, &["A".to_string()])?;
+    for (format, both, first_only) in [
+        (
+            RecordFormat::RDW,
+            b"\x00\x07\x00\x00001A 1X".as_slice(),
+            b"\x00\x04\x00\x00001A".as_slice(),
+        ),
+        (
+            RecordFormat::Vb,
+            b"\x00\x0f\x00\x00\x00\x0b\x00\x00001A 1X",
+            b"\x00\x0c\x00\x00\x00\x08\x00\x00001A",
+        ),
+    ] {
+        let strict = options(format).with_strict_mode(true);
+        for (selected, data, expected) in [
+            (&schema, both, r#""U":["X"]"#),
+            (&head, first_only, r#""T":["A"]"#),
+        ] {
+            let items = outcomes(selected, data, &strict);
+            anyhow::ensure!(
+                matches!(items.as_slice(), [Ok(record)] if record.contains(expected)),
+                "{format}: {items:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// 9 bytes at most: ID 0..2, CNT 2..3, ITEM(1..3) from 3.
 const TAIL_ODO: &str = "       01  REC.\n           05  ID   PIC 9(2).\n           05  CNT  PIC 9.\n           05  ITEM PIC X(2) OCCURS 1 TO 3 DEPENDING ON CNT.\n";
 

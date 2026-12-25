@@ -26,7 +26,8 @@ jobs:
             ${{ github.event.pull_request.base.sha }} \
             ${{ github.event.pull_request.head.sha }}
 
-      - name: Classify changed paths
+      - name: Compare changelog endpoints
+        id: comparison
         run: |
           set -euo pipefail
           if [ "${{ github.event_name }}" = "pull_request" ]; then
@@ -36,8 +37,25 @@ jobs:
             BASE='HEAD~1'
             HEAD='HEAD'
           fi
-          git diff --name-status --find-renames "$BASE" "$HEAD" -- . ':!.git' \
-            | python3 scripts/ci/changelog_gate.py
+          git diff --name-status --find-renames "$BASE" "$HEAD" -- . ':!.git' > "$RUNNER_TEMP/changelog.diff"
+          echo "base=$BASE" >> "$GITHUB_OUTPUT"
+          echo "head=$HEAD" >> "$GITHUB_OUTPUT"
+          if grep -q '^M[[:space:]]\.changes/v.*\.md$' "$RUNNER_TEMP/changelog.diff" &&
+             grep -q '^D[[:space:]]\.changes/unreleased/' "$RUNNER_TEMP/changelog.diff"; then
+            echo 'batch_modified=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Changie for late release notes
+        if: steps.comparison.outputs.batch_modified == 'true'
+        uses: miniscruff/changie-action@3223cb29b92a0972dedc864ace3da01e04780ae4
+        with:
+          version: v1.26.0
+
+      - name: Classify changed paths
+        env:
+          BASE: ${{ steps.comparison.outputs.base }}
+          HEAD: ${{ steps.comparison.outputs.head }}
+        run: python3 scripts/ci/changelog_gate.py --base "$BASE" --head "$HEAD" < "$RUNNER_TEMP/changelog.diff"
 
   validate:
     name: Validate Changie
@@ -51,14 +69,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Test changelog classifier
-        run: python3 scripts/ci/test_changelog_gate.py
-
       - name: Install Changie
         # changie-action v3.0.1; installs the Changie binary pinned below
         uses: miniscruff/changie-action@3223cb29b92a0972dedc864ace3da01e04780ae4
         with:
           version: v1.26.0
+
+      - name: Test changelog classifier
+        run: python3 scripts/ci/test_changelog_gate.py
 
       - name: Verify workspace version has a batched changelog
         shell: bash

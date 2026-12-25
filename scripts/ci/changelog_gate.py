@@ -25,13 +25,22 @@ Policy, derived from the repository layout:
 - Release preparation: an ADDED `.changes/v*.md` whose deletions are all
   consumed unreleased fragments, with no source/schema changes, passes
   through the changie batch/merge proof instead of a fragment.
+- A prepared workspace release may absorb late fragments in a separate
+  non-product change. Render the deleted fragments from the base commit
+  and require exactly those additional bullets in the current batch.
 """
 
 from __future__ import annotations
 
+import argparse
+import subprocess
 import sys
+import tempfile
+import tomllib
+from collections import Counter
+from pathlib import Path
 
-KNOWN_KINDS = frozenset({"added", "changed", "deprecated", "removed", "fixed", "security"})
+KNOWN_KINDS = ("added", "changed", "deprecated", "removed", "fixed", "security")
 
 PRODUCT_SUFFIXES = ("Cargo.toml", "Cargo.lock", "build.rs")
 
@@ -86,9 +95,90 @@ def parse_fragment(body: str) -> tuple[bool, str]:
     return True, ""
 
 
+def _read_at(revision: str, path: str) -> str:
+    return subprocess.check_output(
+        ["git", "show", "--end-of-options", f"{revision}:{path}"], encoding="utf-8"
+    )
+
+
+def _pending(revision: str) -> list[str]:
+    """Find unconsumed notes, including ones absent from the diff."""
+    paths = subprocess.check_output(
+        ["git", "ls-tree", "-r", "--name-only", "-z", "--end-of-options", revision,
+         "--", ".changes/unreleased/"],
+        encoding="utf-8",
+    )
+    return [p for p in paths.split("\0") if p and p != ".changes/unreleased/.gitkeep"]
+
+
+def _bullets(batch: str) -> Counter[tuple[str, str]]:
+    """Keep section and multiplicity. Changie's changeFormat is '- {{.Body}}'."""
+    result: Counter[tuple[str, str]] = Counter()
+    heading = ""
+    sections = iter(f"### {kind.title()}" for kind in KNOWN_KINDS)
+    for i, line in enumerate(batch.splitlines()):
+        if not line or (i == 0 and line.startswith("## ")):
+            continue
+        if line.startswith("### "):
+            if line not in sections:
+                raise ValueError(f"unknown, duplicate or out-of-order change kind: {line}")
+            heading = line
+        elif heading and line.startswith("- ") and line[2:].strip():
+            result[heading, line] += 1
+        else:
+            raise ValueError("expected a change kind or a single nonempty bullet")
+    return result
+
+
+def _late_batch(
+    changes: list[tuple[str, str]], deleted: list[str], base: str, head: str
+) -> str:
+    """Check a late batch against both Git endpoints. Fail closed on unavailable proof."""
+    version = tomllib.loads(_read_at(base, "Cargo.toml"))["workspace"]["package"]["version"]
+    target = f".changes/v{version}.md"
+    expected = {("M", target), ("M", "CHANGELOG.md")}
+    expected.update(("D", path) for path in deleted)
+    notes = {
+        (s, p) for s, p in changes
+        if p.startswith(".changes/") or p in {"CHANGELOG.md", ".changie.yaml"}
+    }
+    if expected != notes:
+        raise ValueError(f"expected only deleted fragments, {target} and CHANGELOG.md in release notes")
+    if _pending(head):
+        raise ValueError("late release preparation must consume all pending fragments")
+    before = _read_at(base, target)
+    after = _read_at(head, target)
+    if not after.startswith(f"## [{version}] — ") or after.rstrip() not in _read_at(head, "CHANGELOG.md"):
+        raise ValueError(f"CHANGELOG.md must contain the updated {target}")
+
+    # Render only the deleted base blobs, not any remaining fragments in the
+    # checkout. Use the same pinned Changie and formatting as the merge job.
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        (root / ".changie.yaml").write_text(_read_at(base, ".changie.yaml"), encoding="utf-8")
+        pending = root / ".changes" / "unreleased"
+        pending.mkdir(parents=True)
+        for path in deleted:
+            if Path(path).suffix != ".yaml" or path != f".changes/unreleased/{Path(path).name}":
+                raise ValueError(f"not a release fragment: {path}")
+            (pending / Path(path).name).write_text(_read_at(base, path), encoding="utf-8")
+        rendered = subprocess.check_output(
+            ["changie", "batch", f"v{version}", "--dry-run"], cwd=root, encoding="utf-8"
+        )
+    additions = _bullets(rendered)
+    if additions.total() != len(deleted):
+        raise ValueError("expected one single-line Changie bullet per deleted fragment")
+    if _bullets(before) + additions != _bullets(after):
+        raise ValueError(f"{target} must retain prior bullets and add each deleted fragment under its kind")
+    return f"verified {len(deleted)} late fragment(s) in {target} and CHANGELOG.md"
+
+
 def classify(
     changes: list[tuple[str, str]],
     read_fragment: object = None,
+    *,
+    base: str | None = None,
+    head: str = "HEAD",
 ) -> tuple[bool, list[str]]:
     """Decide (passing, reasons) for [(status, path)] with statuses A/M/D/T.
 
@@ -145,7 +235,18 @@ def classify(
         if non_exempt:
             reasons.append(f"production deletions: {', '.join(non_exempt)}")
 
+    if deleted_unreleased and added_versions and any(
+        status == "M" and path.startswith(".changes/v") and path.endswith(".md")
+        for status, path in changes
+    ):
+        return False, ["cannot both add a release and amend a prepared release while consuming fragments"]
+
     if deleted_unreleased and not added_versions:
+        if base and not product and not other_deletions and not present_fragments:
+            try:
+                return True, [_late_batch(changes, deleted_unreleased, base, head)]
+            except (KeyError, OSError, ValueError, subprocess.CalledProcessError) as exc:
+                return False, [f"could not verify late release notes: {exc}"]
         failures.append(
             "unreleased fragments deleted without a replacement note: "
             + ", ".join(deleted_unreleased)
@@ -189,6 +290,10 @@ def main(argv: list[str]) -> int:
     renamed production file stays a product change and a renamed-away
     fragment still fails.
     """
+    parser = argparse.ArgumentParser(description="Classify changelog requirements")
+    parser.add_argument("--base", help="Git base revision for late release notes")
+    parser.add_argument("--head", default="HEAD", help="Git head revision for late release notes")
+    args = parser.parse_args(argv)
     changes: list[tuple[str, str]] = []
     for line in sys.stdin:
         line = line.rstrip("\n")
@@ -204,7 +309,7 @@ def main(argv: list[str]) -> int:
             print(f"error: malformed change line: {line!r}", file=sys.stderr)
             return 2
         changes.append((status, parts[1].strip()))
-    passing, reasons = classify(changes)
+    passing, reasons = classify(changes, base=args.base, head=args.head)
     for reason in reasons:
         print(("ok: " if passing else "error: ") + reason, file=sys.stderr if not passing else sys.stdout)
     return 0 if passing else 1

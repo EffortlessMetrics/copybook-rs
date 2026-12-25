@@ -150,7 +150,7 @@ stable_error_or_rejection_identity = "CBKP022_NESTED_ODO"
 known_limitations_or_remediation = "Tail ODO (O1-O3) is supported. An ODO inside another OCCURS or ODO (O5) is rejected."
 shared_evidence_relationships = ["stable-error:CBKP022_NESTED_ODO"]
 
-last_verified_full_sha = "25a7a3ecdf49917c17bcabfa4ae283350ffc11ee"
+last_verified_full_sha = "a0bd8aee9c30131abb0912a8a1a50c3aa20a0d22"
 
 [[scenarios]]
 scenario_id = "struct.odo.over_redefines"
@@ -176,7 +176,7 @@ stable_error_or_rejection_identity = "CBKP023_ODO_REDEFINES"
 known_limitations_or_remediation = "Restructure so the ODO driver does not overlay a REDEFINES group; no flag or dialect escape exists."
 shared_evidence_relationships = ["stable-error:CBKP023_ODO_REDEFINES"]
 
-last_verified_full_sha = "25a7a3ecdf49917c17bcabfa4ae283350ffc11ee"
+last_verified_full_sha = "a0bd8aee9c30131abb0912a8a1a50c3aa20a0d22"
 
 [[scenarios]]
 scenario_id = "struct.odo.dialect_minimum"
@@ -558,7 +558,7 @@ stable_error_or_rejection_identity = "none"
 known_limitations_or_remediation = "The parser preserves level-88 conditions with ODO and REDEFINES. Decode tests verify parent values in fixed arrays and redefined fields."
 shared_evidence_relationships = ["ledger:struct.level88.single_value", "fixed-rdw:format.fixed.basic", "fixed-rdw:format.rdw.basic"]
 
-last_verified_full_sha = "25a7a3ecdf49917c17bcabfa4ae283350ffc11ee"
+last_verified_full_sha = "a0bd8aee9c30131abb0912a8a1a50c3aa20a0d22"
 
 [[scenarios]]
 scenario_id = "struct.level88.invalid_reference"
@@ -759,7 +759,7 @@ worker_applicability = "single"
 stable_error_or_rejection_identity = "none"
 known_limitations_or_remediation = "No support-matrix feature covers COMP binary fields, so feature_identity is none by rule. Big-endian byte order per mainframe convention for integers and implied-decimal values. This row covers layout and representation only. It never validates unseen record payloads."
 shared_evidence_relationships = ["fixed-rdw:format.fixed.basic", "fixed-rdw:format.rdw.basic"]
-last_verified_full_sha = "25a7a3ecdf49917c17bcabfa4ae283350ffc11ee"
+last_verified_full_sha = "a0bd8aee9c30131abb0912a8a1a50c3aa20a0d22"
 
 [[scenarios]]
 scenario_id = "struct.field.packed_decimal"
@@ -790,7 +790,7 @@ worker_applicability = "single"
 stable_error_or_rejection_identity = "none"
 known_limitations_or_remediation = "No support-matrix feature covers COMP-3 packed fields, so feature_identity is none by rule. Covers signed, scaled, and unsigned packed values up to 18 digits including fractional digits, with mainframe sign-nibble conventions. This row never validates unseen record payloads."
 shared_evidence_relationships = ["fixed-rdw:format.fixed.basic", "fixed-rdw:format.rdw.basic"]
-last_verified_full_sha = "25a7a3ecdf49917c17bcabfa4ae283350ffc11ee"
+last_verified_full_sha = "a0bd8aee9c30131abb0912a8a1a50c3aa20a0d22"
 
 [[scenarios]]
 scenario_id = "struct.field.signed_zoned"

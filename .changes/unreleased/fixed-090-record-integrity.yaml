@@ -1,6 +1,0 @@
-kind: fixed
-body: >-
-  **Record integrity**. Preserve implied decimals in COMP, negative zoned signs ending in zero,
-  repeated overlay offsets and unedited raw RDW frames. Read RDW headers and records across buffer
-  boundaries. Refuse unsafe output replacement, invalid JSON types and over-precision numeric values.
-time: 2026-12-25T15:27:00-05:00

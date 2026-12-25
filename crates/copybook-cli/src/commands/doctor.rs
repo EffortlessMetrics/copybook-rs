@@ -8,6 +8,7 @@
 //! JSON render the same typed result.
 
 use crate::exit_codes::ExitCode;
+use crate::utils::{atomic_write, atomic_write_new};
 use crate::write_stdout_all;
 use copybook::codec::diagnose::{
     DiagnoseOptions, Diagnosis, DiagnosisEvidence, DiagnosisFinding, DiagnosisInput,
@@ -23,6 +24,14 @@ use std::path::{Path, PathBuf};
 /// bytes at most, while size-based checks use file metadata. The inspected
 /// scope is part of the rendered result.
 const INPUT_PREFIX_CAP: u64 = 1_048_576;
+
+/// Where `doctor --emit-profile` writes its draft.
+pub struct ProfileEmission {
+    /// Destination path for the drafted profile.
+    pub path: PathBuf,
+    /// Replace the destination when it already exists.
+    pub overwrite: bool,
+}
 
 /// Diagnose a copybook and optional data file.
 ///
@@ -43,7 +52,7 @@ pub fn run(
     strict_comments: bool,
     dialect: crate::DialectPreference,
     verbose: bool,
-    emit_profile: Option<PathBuf>,
+    emit_profile: Option<ProfileEmission>,
     dialect_flag: Option<crate::DialectPreference>,
 ) -> anyhow::Result<ExitCode> {
     if verbose {
@@ -91,7 +100,7 @@ fn run_inner(
     json: bool,
     strict_comments: bool,
     dialect: crate::DialectPreference,
-    emit_profile: Option<PathBuf>,
+    emit_profile: Option<ProfileEmission>,
     dialect_flag: Option<crate::DialectPreference>,
 ) -> anyhow::Result<ExitCode> {
     let core_dialect = match dialect {
@@ -164,8 +173,8 @@ fn run_inner(
     };
     let mut diagnosis = diagnose(&copybook_text, copybook, input_view, &options);
     let mut emit_failed = false;
-    if let Some(path) = emit_profile {
-        emit_failed = !emit_drafted_profile(&diagnosis, dialect_flag, &path);
+    if let Some(emission) = emit_profile {
+        emit_failed = !emit_drafted_profile(&diagnosis, dialect_flag, &emission);
     }
     preload.findings.append(&mut diagnosis.findings);
     let exit = finish(&preload.findings, json)?;
@@ -183,11 +192,15 @@ fn run_inner(
 /// unestablished framing/codepage) and write errors report to stderr and
 /// return `false`; the diagnosis exit code is left to [`finish`], except
 /// that a failed write escalates a healthy verdict (see [`run_inner`]).
+///
+/// Publication is atomic and, unless overwrite is set, no-clobber: a target
+/// that appears after dispatch's pre-check still cannot be replaced.
 fn emit_drafted_profile(
     diagnosis: &Diagnosis,
     dialect_flag: Option<crate::DialectPreference>,
-    path: &Path,
+    emission: &ProfileEmission,
 ) -> bool {
+    let path = emission.path.as_path();
     if diagnosis.has_failures() {
         eprintln!("profile not emitted: diagnosis has failures; fix them and rerun");
         return false;
@@ -197,7 +210,13 @@ fn emit_drafted_profile(
         return false;
     };
     let rendered = crate::profile_generate::render(&drafted);
-    match std::fs::write(path, rendered) {
+    let write = |writer: &mut dyn std::io::Write| writer.write_all(rendered.as_bytes());
+    let written = if emission.overwrite {
+        atomic_write(path, write)
+    } else {
+        atomic_write_new(path, write)
+    };
+    match written {
         Ok(()) => {
             if drafted.needs_review {
                 eprintln!(

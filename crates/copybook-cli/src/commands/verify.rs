@@ -41,8 +41,12 @@ fn hex_bytes(bytes: &[u8], max: usize) -> String {
 }
 
 /// Helper function to create centered hex window around error offset
+///
+/// A short record can fail at a field that starts past its last byte; the
+/// window then shows the tail of the bytes that exist.
 #[allow(clippy::format_collect)]
 fn hex_window(bytes: &[u8], offset: usize, ctx: usize) -> String {
+    let offset = offset.min(bytes.len());
     let start = offset.saturating_sub(ctx);
     let end = (offset + ctx).min(bytes.len());
     bytes[start..end]
@@ -104,6 +108,7 @@ pub struct VerifyOptions<'a> {
     pub sample: u32,
     pub strict_comments: bool,
     pub execution_policy: ExecutionPolicy,
+    pub on_decode_unmappable: UnmappablePolicy,
     pub dialect: copybook::core::dialect::Dialect,
     pub select: &'a [String],
 }
@@ -158,7 +163,7 @@ pub fn run(
         .with_emit_raw(RawMode::Off)
         .with_strict_mode(opts.strict)
         .with_max_errors(Some(u64::from(opts.max_errors)))
-        .with_unmappable_policy(UnmappablePolicy::Error)
+        .with_unmappable_policy(opts.on_decode_unmappable)
         .with_threads(1) // Single-threaded for deterministic error reporting
         .with_preserve_zoned_encoding(false)
         .with_preferred_zoned_encoding(copybook::codec::ZonedEncodingFormat::Auto);

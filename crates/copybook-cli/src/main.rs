@@ -59,11 +59,12 @@ pub mod subcode {
     /// Policy enforcement: the interpretation profile (`--profile`) cannot
     /// be read, parsed, or validated.
     pub const PROFILE_INVALID: u16 = 403;
-    /// Policy enforcement: the `--emit-manifest` target is refused —
-    /// it already exists (pass `--overwrite-manifest`) or is not a file
-    /// path that can hold a manifest (`-` would mix the manifest with the
-    /// layout report on stdout).
-    pub const MANIFEST_TARGET_REFUSED: u16 = 404;
+    /// Policy enforcement: the `--emit-manifest` or `--emit-profile` target
+    /// is refused — it already exists (pass `--overwrite-manifest` or
+    /// `--overwrite-profile`) or is not a file path that can hold a
+    /// manifest (`-` would mix the manifest with the layout report on
+    /// stdout).
+    pub const EMIT_TARGET_REFUSED: u16 = 404;
     /// Policy enforcement: the profile file cannot be read. Distinct from
     /// `PROFILE_INVALID`: a missing or unreadable path is not invalid
     /// contents, and default machine output stays path-safe.
@@ -73,8 +74,8 @@ pub mod subcode {
     pub const ENV_INVALID: u16 = 406;
     /// Query guardrail: the inspect ownership selectors contradict each
     /// other or their input (`--payload-byte` with `--field`, `--manifest`
-    /// with `COPYBOOK` or `--profile`, a query with no input). The run
-    /// stops; pass exactly one selector and one input.
+    /// with `COPYBOOK`, `--profile` or an interpretation flag, a query with
+    /// no input). The run stops; pass exactly one selector and one input.
     pub const QUERY_CONTRADICTION: u16 = 407;
     /// Query guardrail: the requested field path names no field, alias, or
     /// condition, or a short name matches several entries. The run stops;
@@ -635,6 +636,10 @@ Examples:
         /// to decide. Nothing is emitted when the diagnosis has failures.
         #[arg(long, value_name = "PROFILE")]
         emit_profile: Option<PathBuf>,
+        /// Allow overwriting the --emit-profile target when it already
+        /// exists. Without this flag, emission refuses to replace a file.
+        #[arg(long, requires = "emit_profile")]
+        overwrite_profile: bool,
     },
     /// Determinism validation for encode/decode operations
     #[command(after_help = "\

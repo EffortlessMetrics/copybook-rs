@@ -164,16 +164,17 @@ pub(crate) fn initialize_feature_flags(opts: &FeatureFlagOpts) -> anyhow::Result
         file.read_to_string(&mut content)
             .map_err(|e| anyhow!("Failed to read feature flags config: {e}"))?;
 
-        // Try JSON format first
-        if let Ok(json_config) = serde_json::from_str::<serde_json::Value>(&content) {
-            apply_json_feature_flags(&mut flags, &json_config);
-        } else if let Ok(toml_str) = content.parse::<toml::Value>() {
-            apply_toml_feature_flags(&mut flags, &toml_str);
-        } else {
-            return Err(anyhow!(
-                "Failed to parse feature flags config: expected JSON or TOML format"
-            ));
-        }
+        // Try JSON format first. TOML must go through `toml::from_str`:
+        // `str::parse::<toml::Value>` reads a single value, not a document.
+        let config: serde_json::Value = serde_json::from_str(&content).or_else(|json_error| {
+            toml::from_str(&content).map_err(|toml_error| {
+                anyhow!(
+                    "Failed to parse feature flags config: expected JSON or TOML format \
+                     (as JSON: {json_error}; as TOML: {toml_error})"
+                )
+            })
+        })?;
+        apply_config_feature_flags(&mut flags, &config);
     }
 
     apply_category_flags(&mut flags, &opts.enable_category, FeatureFlagAction::Enable)?;
@@ -192,30 +193,7 @@ pub(crate) fn initialize_feature_flags(opts: &FeatureFlagOpts) -> anyhow::Result
     Ok(flags)
 }
 
-fn apply_json_feature_flags(flags: &mut FeatureFlags, config: &serde_json::Value) {
-    if let Some(feature_flags) = config.get("feature_flags") {
-        if let Some(enabled) = feature_flags.get("enabled").and_then(|v| v.as_array()) {
-            for feature_name in enabled {
-                if let Some(name) = feature_name.as_str()
-                    && let Ok(feature) = Feature::from_str(name)
-                {
-                    flags.enable(feature);
-                }
-            }
-        }
-        if let Some(disabled) = feature_flags.get("disabled").and_then(|v| v.as_array()) {
-            for feature_name in disabled {
-                if let Some(name) = feature_name.as_str()
-                    && let Ok(feature) = Feature::from_str(name)
-                {
-                    flags.disable(feature);
-                }
-            }
-        }
-    }
-}
-
-fn apply_toml_feature_flags(flags: &mut FeatureFlags, config: &toml::Value) {
+fn apply_config_feature_flags(flags: &mut FeatureFlags, config: &serde_json::Value) {
     if let Some(feature_flags) = config.get("feature_flags") {
         if let Some(enabled) = feature_flags.get("enabled").and_then(|v| v.as_array()) {
             for feature_name in enabled {

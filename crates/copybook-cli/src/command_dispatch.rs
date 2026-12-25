@@ -105,10 +105,27 @@ fn run_doctor_command(command: Commands, verbose: bool) -> CommandOutcome {
         strict_comments,
         dialect,
         emit_profile,
+        overwrite_profile,
     } = command
     else {
         return dispatch_mismatch("doctor");
     };
+
+    // A drafted profile is hand-reviewed afterwards, so rerunning doctor must
+    // not replace that review. Refuse before diagnosing; publication itself
+    // is no-clobber too.
+    if let Some(path) = &emit_profile
+        && !overwrite_profile
+        && std::fs::symlink_metadata(path).is_ok()
+    {
+        return emit_target_failure(
+            "doctor",
+            &format!(
+                "refusing to overwrite existing profile {}; pass --overwrite-profile to replace it",
+                path.display()
+            ),
+        );
+    }
 
     let resolved = match crate::cli_config::effective_dialect(dialect) {
         Ok(dialect) => dialect,
@@ -125,7 +142,10 @@ fn run_doctor_command(command: Commands, verbose: bool) -> CommandOutcome {
             strict_comments,
             resolved,
             verbose,
-            emit_profile,
+            emit_profile.map(|path| commands::doctor::ProfileEmission {
+                path,
+                overwrite: overwrite_profile,
+            }),
             dialect,
         ),
         "doctor",
@@ -277,6 +297,7 @@ fn run_inspect_command(command: Commands, feature_flags: &FeatureFlags) -> Comma
     if let Some(manifest_path) = emit_manifest {
         return run_inspect_emit_manifest(
             &copybook,
+            format,
             codepage,
             strict,
             strict_comments,
@@ -288,17 +309,60 @@ fn run_inspect_command(command: Commands, feature_flags: &FeatureFlags) -> Comma
         );
     }
 
-    let effective_dialect = match effective_dialect(dialect) {
-        Ok(dialect) => dialect,
-        Err(error) => return dialect_env_failure("inspect", &error),
+    run_inspect_layout(
+        &copybook,
+        format,
+        codepage,
+        strict,
+        strict_comments,
+        dialect,
+        profile.as_ref(),
+        feature_flags,
+    )
+}
+
+/// Render the layout report over the same resolved inputs as every other
+/// inspect mode: a given profile is loaded, validated and applied.
+#[allow(clippy::too_many_arguments)]
+fn run_inspect_layout(
+    copybook: &std::path::PathBuf,
+    format: Option<copybook::codec::RecordFormat>,
+    codepage: Option<copybook::codec::Codepage>,
+    strict: bool,
+    strict_comments: bool,
+    dialect: Option<crate::DialectPreference>,
+    profile: Option<&std::path::PathBuf>,
+    feature_flags: &FeatureFlags,
+) -> CommandOutcome {
+    let loaded = match crate::profile_inputs::load_profile(profile.map(std::path::PathBuf::as_path))
+    {
+        Ok(loaded) => loaded,
+        Err(error) => return profile_failure("inspect", &error),
+    };
+    // The layout report uses no framing, so a profile-less run needs no
+    // `--format`; with a profile, an explicit `--format` must still agree.
+    let layout_format = if loaded.is_some() {
+        format
+    } else {
+        Some(copybook::codec::RecordFormat::Fixed)
+    };
+    let common = match crate::profile_inputs::resolve_common(
+        layout_format,
+        codepage,
+        dialect,
+        None,
+        loaded.as_ref(),
+    ) {
+        Ok(common) => common,
+        Err(error) => return profile_failure("inspect", &error),
     };
     (
         commands::inspect::run(
-            &copybook,
-            codepage.unwrap_or(copybook::codec::Codepage::CP037),
+            copybook,
+            common.codepage,
             strict,
             strict_comments,
-            effective_dialect,
+            common.dialect,
             feature_flags,
         ),
         "inspect",
@@ -473,8 +537,9 @@ fn answer_selected_record(
 
 /// Resolve where an ownership query answers from: exactly one of
 /// `--manifest` or `COPYBOOK`, never both, never neither. Manifest-backed
-/// queries read no copybook; source-backed queries build the manifest
-/// through the same constructor emission uses, so both inputs agree.
+/// queries read no copybook and refuse interpretation flags, because the
+/// manifest already binds those inputs; source-backed queries build the
+/// manifest through the same constructor emission uses, so both inputs agree.
 #[allow(clippy::too_many_arguments)]
 fn resolve_query_input(
     manifest_path: Option<&std::path::PathBuf>,
@@ -504,6 +569,24 @@ fn resolve_query_input(
                     "inspect",
                     crate::subcode::QUERY_CONTRADICTION,
                     "--profile contradicts --manifest: the manifest already binds its reviewed inputs",
+                ));
+            }
+            let bound_flag = [
+                ("--format", record_format.is_some()),
+                ("--codepage", codepage.is_some()),
+                ("--dialect", dialect.is_some()),
+                ("--strict", strict),
+                ("--strict-comments", strict_comments),
+            ]
+            .into_iter()
+            .find_map(|(flag, given)| given.then_some(flag));
+            if let Some(flag) = bound_flag {
+                return Err(query_failure(
+                    "inspect",
+                    crate::subcode::QUERY_CONTRADICTION,
+                    &format!(
+                        "{flag} contradicts --manifest: the manifest already binds its reviewed inputs"
+                    ),
                 ));
             }
             match load_query_manifest(path) {
@@ -901,11 +984,11 @@ fn dialect_env_failure(
     (Ok(crate::ExitCode::Encode), op)
 }
 
-/// A refused `--emit-manifest` target: an existing file without
-/// `--overwrite-manifest`, or a non-file target. Dispatch renders this as
-/// structured diagnostics with an `Encode` (validation) exit, never as an
-/// internal error.
-fn manifest_target_failure(op: &'static str, message: &str) -> CommandOutcome {
+/// A refused `--emit-manifest` or `--emit-profile` target: an existing file
+/// without the matching overwrite flag, or a non-file target. Dispatch
+/// renders this as structured diagnostics with an `Encode` (validation)
+/// exit, never as an internal error.
+fn emit_target_failure(op: &'static str, message: &str) -> CommandOutcome {
     let diagnostics = crate::ExitDiagnostics::new(
         crate::ExitCode::Encode,
         message,
@@ -914,7 +997,7 @@ fn manifest_target_failure(op: &'static str, message: &str) -> CommandOutcome {
         tracing::Level::ERROR,
         crate::ExitCode::Encode.as_i32(),
     )
-    .with_subcode(Some(crate::subcode::MANIFEST_TARGET_REFUSED));
+    .with_subcode(Some(crate::subcode::EMIT_TARGET_REFUSED));
     crate::emit_exit_diagnostics_stage(&diagnostics, crate::Stage::Execute);
     (Ok(crate::ExitCode::Encode), op)
 }
@@ -928,6 +1011,7 @@ fn manifest_target_failure(op: &'static str, message: &str) -> CommandOutcome {
 #[allow(clippy::too_many_arguments)]
 fn run_inspect_emit_manifest(
     copybook: &std::path::PathBuf,
+    format: Option<copybook::codec::RecordFormat>,
     codepage: Option<copybook::codec::Codepage>,
     strict: bool,
     strict_comments: bool,
@@ -948,7 +1032,7 @@ fn run_inspect_emit_manifest(
         );
     }
     if manifest_path.as_os_str() == "-" {
-        return manifest_target_failure(
+        return emit_target_failure(
             "inspect",
             "--emit-manifest requires a file path; '-' would mix the manifest with the layout report on stdout",
         );
@@ -957,7 +1041,7 @@ fn run_inspect_emit_manifest(
     // cleanly here; anything appearing afterwards still cannot be replaced
     // because publication itself is no-clobber.
     if !overwrite && std::fs::symlink_metadata(manifest_path).is_ok() {
-        return manifest_target_failure(
+        return emit_target_failure(
             "inspect",
             &format!(
                 "refusing to overwrite existing manifest {}; pass --overwrite-manifest to replace it",
@@ -978,12 +1062,16 @@ fn run_inspect_emit_manifest(
         Ok(loaded) => loaded,
         Err(error) => return profile_failure("inspect", &error),
     };
-    let common =
-        match crate::profile_inputs::resolve_common(None, codepage, dialect, None, loaded.as_ref())
-        {
-            Ok(common) => common,
-            Err(error) => return profile_failure("inspect", &error),
-        };
+    let common = match crate::profile_inputs::resolve_common(
+        format,
+        codepage,
+        dialect,
+        None,
+        loaded.as_ref(),
+    ) {
+        Ok(common) => common,
+        Err(error) => return profile_failure("inspect", &error),
+    };
     (
         commands::inspect::run_with_manifest(
             copybook,
@@ -1341,6 +1429,12 @@ fn run_verify_command(command: Commands, feature_flags: &FeatureFlags) -> Comman
         Ok(common) => common,
         Err(error) => return profile_failure("verify", &error),
     };
+    // Verify has no `--on-decode-unmappable` flag, but a profile that decode
+    // accepts must mean the same thing here.
+    let decode_only = match crate::profile_inputs::resolve_decode(None, None, loaded.as_ref()) {
+        Ok(decode_only) => decode_only,
+        Err(error) => return profile_failure("verify", &error),
+    };
     // Verify's strict mode is the flag itself, matching `verify::run`.
     let execution_policy = match crate::profile_inputs::resolve_policy(loaded.as_ref(), strict) {
         Ok(policy) => policy,
@@ -1377,6 +1471,7 @@ fn run_verify_command(command: Commands, feature_flags: &FeatureFlags) -> Comman
         sample: sample.unwrap_or(5),
         strict_comments,
         execution_policy,
+        on_decode_unmappable: decode_only.unmappable,
         dialect: common.dialect,
         select: &select,
     };

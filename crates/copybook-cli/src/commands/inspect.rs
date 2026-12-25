@@ -17,7 +17,7 @@ use copybook::codec::ownership::{
     query_field_range_in_record,
 };
 use copybook::codec::resolved_manifest::{GenerateInputs, ManifestTool, ResolvedManifest};
-use copybook::core::source_bundle::SourceBundle;
+use copybook::core::source_bundle::{SourceBundle, logical_id_for_path};
 use copybook::core::{
     FeatureFlags, Field, FieldKind, Occurs, ParseOptions, Schema, parse_copybook_with_feature_flags,
 };
@@ -39,7 +39,7 @@ pub fn run(
     codepage: Codepage,
     strict: bool,
     strict_comments: bool,
-    dialect: crate::DialectPreference,
+    dialect: copybook::core::dialect::Dialect,
     feature_flags: &FeatureFlags,
 ) -> anyhow::Result<ExitCode> {
     info!("Inspecting copybook: {:?}", copybook);
@@ -58,7 +58,7 @@ pub fn run(
         codepage: codepage.to_string(),
         emit_filler: false,
         allow_inline_comments: !strict_comments,
-        dialect: dialect.into(),
+        dialect,
     };
     // #656 Phase D: CLI-resolved flags passed explicitly; no global state.
     let schema = parse_schema(&copybook_text, &options, feature_flags)?;
@@ -96,13 +96,14 @@ pub enum InspectQueryFormat {
 #[derive(clap::Args, Debug)]
 pub struct InspectQueryArgs {
     /// Record format (explicit, no auto-detection). Supplies framing for
-    /// source-backed ownership queries unless --profile does; the legacy
+    /// source-backed ownership queries unless --profile does; the
     /// layout report and --emit-manifest need no flag.
     #[arg(long)]
     pub format: Option<copybook::codec::RecordFormat>,
     /// Answer an ownership query from a pre-generated manifest document.
-    /// Reads no copybook and no record data; conflicts with COPYBOOK
-    /// and --profile, which the manifest already binds.
+    /// Reads no copybook and no record data; conflicts with COPYBOOK,
+    /// --profile, --format, --codepage, --dialect, --strict and
+    /// --strict-comments, which the manifest already binds.
     #[arg(long, value_name = "FILE")]
     pub manifest: Option<PathBuf>,
     /// Payload-relative byte to own. Exactly one of --payload-byte
@@ -158,11 +159,8 @@ pub fn build_manifest(
     };
     let schema = parse_schema(&copybook_text, &options, feature_flags)?;
 
-    let logical_id = copybook
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or("copybook");
-    let bundle = SourceBundle::single(logical_id, copybook_text.as_bytes())
+    let logical_id = logical_id_for_path(copybook);
+    let bundle = SourceBundle::single(&logical_id, copybook_text.as_bytes())
         .map_err(|error| anyhow::anyhow!("cannot build source bundle for {logical_id}: {error}"))?;
     ResolvedManifest::generate(GenerateInputs {
         bundle: &bundle,

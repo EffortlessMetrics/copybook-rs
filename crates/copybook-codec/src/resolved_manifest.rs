@@ -13,7 +13,7 @@
 //! ## Maturity
 //!
 //! The contract is evolving:
-//! [`RESOLVED_MANIFEST_STABILITY_CLASS`](crate::resolved_manifest::RESOLVED_MANIFEST_STABILITY_CLASS)
+//! [`crate::resolved_manifest::RESOLVED_MANIFEST_STABILITY_CLASS`]
 //! is `beta` until the profile contract it binds settles. Do not treat a beta
 //! manifest as a frozen interchange format.
 //!

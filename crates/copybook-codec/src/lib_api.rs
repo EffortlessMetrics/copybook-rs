@@ -17,7 +17,7 @@ use crate::zoned_overpunch::ZeroSignPolicy;
 use base64::Engine;
 use copybook_core::{Error, ErrorCode, Result, Schema};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::TryFrom;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::Arc;
@@ -2357,13 +2357,9 @@ fn encode_fields_to_bytes(
     if let Some(obj) = json.as_object() {
         encode_fields_recursive(
             &schema.fields,
-            obj,
+            &JsonScope::resolve(&schema.fields, obj),
             "",
-            &EncodeFieldsContext {
-                encoding_metadata,
-                flattened: false,
-                flattened_prior_names: None,
-            },
+            encoding_metadata,
             &mut buffer,
             0,
             options,
@@ -2412,73 +2408,43 @@ fn rdw_record_length_for_json(schema: &Schema, json: &Value) -> Option<usize> {
 /// to the element being written; it is zero outside arrays.
 fn encode_fields_recursive(
     fields: &[copybook_core::Field],
-    json_obj: &serde_json::Map<String, Value>,
+    scope: &JsonScope<'_>,
     path_prefix: &str,
-    context: &EncodeFieldsContext<'_>,
+    encoding_metadata: Option<&serde_json::Map<String, Value>>,
     buffer: &mut [u8],
     occurrence_shift: usize,
     options: &EncodeOptions,
 ) -> Result<()> {
-    let mut name_occurrences = HashMap::new();
-
     for field in fields {
-        let occurrence = name_occurrences
-            .get(field.name.as_str())
-            .copied()
-            .unwrap_or(0);
-        let json_field_name = emitted_field_name(
-            json_obj,
-            &field.name,
-            occurrence,
-            context.flattened,
-            context.flattened_prior_names,
-        );
         let field_path = if path_prefix.is_empty() {
             field.name.clone()
         } else {
             format!("{path_prefix}.{}", field.name)
         };
 
-        let field_names = FieldNames {
-            path: &field_path,
-            json: &json_field_name,
-            prior_name_occurrences: &name_occurrences,
-        };
-        encode_single_field(
-            field,
-            &field_names,
-            json_obj,
-            context.encoding_metadata,
-            buffer,
-            field.offset as usize + occurrence_shift,
-            options,
-        )?;
-
-        let emitted_group = json_obj.contains_key(&field.name);
-        if field.redefines_of.is_none() || emitted_group {
-            name_occurrences.insert(field.name.as_str(), occurrence + 1);
-        }
-
-        if matches!(field.kind, copybook_core::FieldKind::Group)
-            && field.redefines_of.is_some()
-            && !json_obj.contains_key(&field.name)
-        {
-            for child in &field.children {
-                if matches!(child.kind, copybook_core::FieldKind::Group)
-                    && child.redefines_of.is_some()
-                    && !json_obj.contains_key(&child.name)
-                {
-                    continue;
-                }
-                let has_emitted_child = json_obj.contains_key(&child.name)
-                    || json_obj.contains_key(&format!("{}__dup2", child.name));
-                if has_emitted_child {
-                    name_occurrences
-                        .entry(child.name.as_str())
-                        .and_modify(|count| *count += 1)
-                        .or_insert(1);
-                }
-            }
+        if let Some(json_field_name) = scope.key(field) {
+            encode_single_field(
+                field,
+                &FieldNames {
+                    path: &field_path,
+                    json: json_field_name,
+                },
+                scope,
+                encoding_metadata,
+                buffer,
+                field.offset as usize + occurrence_shift,
+                options,
+            )?;
+        } else if is_plain_group(field) {
+            encode_fields_recursive(
+                &field.children,
+                scope,
+                &field_path,
+                encoding_metadata,
+                buffer,
+                occurrence_shift,
+                options,
+            )?;
         }
     }
 
@@ -2547,42 +2513,302 @@ fn finalize_array_zoned_metadata(
 struct FieldNames<'a> {
     path: &'a str,
     json: &'a str,
-    prior_name_occurrences: &'a HashMap<&'a str, usize>,
 }
 
-struct EncodeFieldsContext<'a> {
-    encoding_metadata: Option<&'a serde_json::Map<String, Value>>,
-    flattened: bool,
-    flattened_prior_names: Option<&'a HashMap<&'a str, usize>>,
+/// How strongly a field is entitled to a key in a JSON object.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum KeyClaim {
+    /// The decoder always emits the field in this object.
+    Own,
+    /// The decoder emits the field here because it flattens a REDEFINES view.
+    FlattenedView,
+    /// The decoder never emits the field here. It may still be supplied by hand,
+    /// because children of an absent group are looked up in the enclosing object.
+    Borrowed,
 }
 
-fn emitted_field_name(
-    json_obj: &serde_json::Map<String, Value>,
-    field_name: &str,
-    occurrence: usize,
-    flattened: bool,
-    flattened_prior_names: Option<&HashMap<&str, usize>>,
-) -> String {
-    let candidate = if occurrence == 0 {
-        field_name.to_owned()
-    } else {
-        format!("{field_name}__dup{}", occurrence + 1)
-    };
-    if flattened
-        && occurrence == 0
-        && json_obj.contains_key(&candidate)
-        && flattened_prior_names.is_some_and(|names| names.contains_key(field_name))
-    {
-        let duplicate = format!("{field_name}__dup2");
-        if json_obj.contains_key(&duplicate) {
-            duplicate
-        } else {
-            candidate
+struct KeyClaimant<'a> {
+    field: &'a copybook_core::Field,
+    claim: KeyClaim,
+    /// Whether the field is a group whose children are not listed as claimants.
+    children_unlisted: bool,
+}
+
+impl KeyClaimant<'_> {
+    /// Whether the claim is for the named object of a group whose children can
+    /// also appear directly in the enclosing object.
+    fn is_optional_wrapper(&self) -> bool {
+        is_plain_group(self.field) && self.field.redefines_of.is_some()
+    }
+}
+
+/// A group that is one JSON object rather than an array of them.
+fn is_plain_group(field: &copybook_core::Field) -> bool {
+    matches!(field.kind, copybook_core::FieldKind::Group) && field.occurs.is_none()
+}
+
+/// Whether `value` has a JSON type the decoder could have emitted for `field`.
+fn holds_json_type(field: &copybook_core::Field, value: &Value) -> bool {
+    use copybook_core::FieldKind;
+
+    match value {
+        Value::Null => true,
+        Value::Array(_) => field.occurs.is_some(),
+        _ if field.occurs.is_some() => false,
+        Value::Object(_) => is_plain_group(field),
+        Value::String(_) => !is_plain_group(field),
+        Value::Number(_) => !matches!(field.kind, FieldKind::Group | FieldKind::Alphanum { .. }),
+        Value::Bool(_) => false,
+    }
+}
+
+/// A JSON object being encoded, with every contested key assigned to one field.
+///
+/// Fields of one object can share a name: duplicate siblings, children of a
+/// flattened REDEFINES view, and children of a group the JSON omits. A key must
+/// reach only the field it was written for, or a sibling's value would be
+/// written into (or rejected for) storage it does not describe.
+struct JsonScope<'a> {
+    object: &'a serde_json::Map<String, Value>,
+    /// Assigned keys, by field address, for names claimed by several fields.
+    /// `None` marks a field that has no value in this object.
+    contested: HashMap<*const copybook_core::Field, Option<String>>,
+}
+
+impl<'a> JsonScope<'a> {
+    fn resolve(
+        fields: &[copybook_core::Field],
+        object: &'a serde_json::Map<String, Value>,
+    ) -> Self {
+        // Children of an absent group borrow keys from this object, but which
+        // groups are absent depends on the assignment, so repeat until every
+        // absent group has had its children considered.
+        let mut absent_groups = HashSet::new();
+        loop {
+            let mut claimants = Vec::with_capacity(fields.len());
+            collect_key_claimants(fields, KeyClaim::Own, &absent_groups, &mut claimants);
+            let scope = Self {
+                object,
+                contested: assign_contested_keys(&claimants, object),
+            };
+
+            let considered = absent_groups.len();
+            absent_groups.extend(
+                claimants
+                    .iter()
+                    .filter(|claimant| {
+                        claimant.children_unlisted
+                            && scope
+                                .key(claimant.field)
+                                .and_then(|key| object.get(key))
+                                .is_none_or(Value::is_null)
+                    })
+                    .map(|claimant| std::ptr::from_ref(claimant.field)),
+            );
+            if absent_groups.len() == considered {
+                return scope;
+            }
         }
-    } else if json_obj.contains_key(&candidate) {
-        candidate
-    } else {
-        field_name.to_owned()
+    }
+
+    /// The key holding `field`'s value, or `None` when it has no value here.
+    fn key<'k>(&'k self, field: &'k copybook_core::Field) -> Option<&'k str> {
+        self.contested
+            .get(&std::ptr::from_ref(field))
+            .map_or(Some(field.name.as_str()), Option::as_deref)
+    }
+}
+
+/// List the fields that may own a key of one JSON object, in the order the
+/// decoder emits them.
+fn collect_key_claimants<'a>(
+    fields: &'a [copybook_core::Field],
+    claim: KeyClaim,
+    absent_groups: &HashSet<*const copybook_core::Field>,
+    claimants: &mut Vec<KeyClaimant<'a>>,
+) {
+    let mut deferred_group_views = Vec::new();
+
+    for field in fields {
+        if matches!(field.kind, copybook_core::FieldKind::Condition { .. }) {
+            continue;
+        }
+        if !is_plain_group(field) {
+            claimants.push(KeyClaimant {
+                field,
+                claim,
+                children_unlisted: false,
+            });
+        } else if field.level <= 1 {
+            // The decoder emits a record's children without a wrapper.
+            claimants.push(KeyClaimant {
+                field,
+                claim: KeyClaim::Borrowed,
+                children_unlisted: false,
+            });
+            let children_claim = if field.redefines_of.is_some() {
+                claim.max(KeyClaim::FlattenedView)
+            } else {
+                claim
+            };
+            collect_key_claimants(&field.children, children_claim, absent_groups, claimants);
+        } else if is_scalar_target_group_redefine(field, fields) {
+            let view_claim = claim.max(KeyClaim::FlattenedView);
+            collect_key_claimants(&field.children, view_claim, absent_groups, claimants);
+            deferred_group_views.push(KeyClaimant {
+                field,
+                claim: view_claim,
+                children_unlisted: false,
+            });
+        } else {
+            let absent = absent_groups.contains(&std::ptr::from_ref(field));
+            claimants.push(KeyClaimant {
+                field,
+                children_unlisted: !absent,
+                claim: if field.redefines_of.is_some() {
+                    KeyClaim::Borrowed
+                } else {
+                    claim
+                },
+            });
+            if absent {
+                collect_key_claimants(
+                    &field.children,
+                    KeyClaim::Borrowed,
+                    absent_groups,
+                    claimants,
+                );
+            }
+        }
+    }
+
+    claimants.append(&mut deferred_group_views);
+}
+
+/// Assign `NAME`, `NAME__dup2`, ... to the claimants of each shared name.
+///
+/// The parser already suffixes duplicate siblings, so names are compared by base.
+fn assign_contested_keys(
+    claimants: &[KeyClaimant<'_>],
+    object: &serde_json::Map<String, Value>,
+) -> HashMap<*const copybook_core::Field, Option<String>> {
+    let mut name_counts: HashMap<&str, usize> = HashMap::with_capacity(claimants.len());
+    for claimant in claimants {
+        let (base_name, _) = duplicate_name_base(&claimant.field.name);
+        *name_counts.entry(base_name).or_default() += 1;
+    }
+
+    let mut assigned = HashMap::new();
+    for (name, _) in name_counts.into_iter().filter(|(_, count)| *count > 1) {
+        let rivals: Vec<_> = claimants
+            .iter()
+            .filter(|claimant| duplicate_name_base(&claimant.field.name).0 == name)
+            .collect();
+        assign_keys_for_name(name, &rivals, object, &mut assigned);
+    }
+    assigned
+}
+
+/// Assign the keys of one shared name.
+///
+/// When the object holds fewer keys than there are claimants, fields the
+/// decoder always emits come first, then flattened views, then borrowers. The
+/// chosen fields take the keys the decoder would give them; the others have no
+/// value in this object.
+fn assign_keys_for_name(
+    base_name: &str,
+    rivals: &[&KeyClaimant<'_>],
+    object: &serde_json::Map<String, Value>,
+    assigned: &mut HashMap<*const copybook_core::Field, Option<String>>,
+) {
+    let duplicate_key = |number: usize| format!("{base_name}__dup{number}");
+    let (records, rivals): (Vec<&KeyClaimant<'_>>, Vec<_>) = rivals
+        .iter()
+        .copied()
+        .partition(|rival| is_plain_group(rival.field) && rival.field.level <= 1);
+
+    // A record is wrapped in an object of its own name only when no group
+    // inside it could be that object.
+    let record_key = (object.get(base_name).is_some_and(Value::is_object)
+        && !rivals.iter().any(|rival| is_plain_group(rival.field)))
+    .then(|| base_name.to_owned());
+    for record in records {
+        assigned.insert(std::ptr::from_ref(record.field), record_key.clone());
+    }
+
+    // The highest suffix present tells how many fields were given a key, even
+    // when the input leaves some of the lower ones out.
+    let mut key_count = 0;
+    let mut spare_objects = 0usize;
+    for number in 1..=rivals.len() {
+        let value = if number == 1 {
+            object.get(base_name)
+        } else {
+            object.get(&duplicate_key(number))
+        };
+        if let Some(value) = value {
+            key_count = number;
+            spare_objects += usize::from(value.is_object());
+        }
+    }
+
+    let mut chosen: Vec<bool> = rivals
+        .iter()
+        .map(|rival| rival.claim == KeyClaim::Own)
+        .collect();
+    let owned = chosen.iter().filter(|own| **own).count();
+    let owned_groups = rivals
+        .iter()
+        .filter(|rival| rival.claim == KeyClaim::Own && is_plain_group(rival.field))
+        .count();
+    let mut spare_keys = key_count.saturating_sub(owned);
+    spare_objects = spare_objects.saturating_sub(owned_groups);
+
+    for claim in [KeyClaim::FlattenedView, KeyClaim::Borrowed] {
+        // An object under a view's name is the view itself, so views choose
+        // before a child that happens to share their name.
+        for wrappers in [true, false] {
+            for (rival, chosen) in rivals.iter().zip(&mut chosen) {
+                if rival.claim != claim
+                    || rival.is_optional_wrapper() != wrappers
+                    || spare_keys == 0
+                    || (wrappers && spare_objects == 0)
+                {
+                    continue;
+                }
+                *chosen = true;
+                spare_keys -= 1;
+                spare_objects = spare_objects.saturating_sub(usize::from(wrappers));
+            }
+        }
+    }
+
+    // The decoder lets unsuffixed FILLER siblings overwrite one another, so a
+    // single key stands for all of them; use it wherever its value can fit.
+    let fillers_share_key = key_count < owned;
+
+    // Number collisions as `insert_decoded_field_with_key` does.
+    let mut taken = HashSet::new();
+    for (rival, chosen) in rivals.iter().zip(chosen) {
+        if fillers_share_key && rival.claim == KeyClaim::Own && is_filler_field(rival.field) {
+            let shared_key = object
+                .get(&rival.field.name)
+                .is_none_or(|value| holds_json_type(rival.field, value))
+                .then(|| rival.field.name.clone());
+            assigned.insert(std::ptr::from_ref(rival.field), shared_key);
+            continue;
+        }
+        let key = chosen.then(|| {
+            let mut key = rival.field.name.clone();
+            let mut number = 2;
+            while taken.contains(&key) {
+                key = duplicate_key(number);
+                number += 1;
+            }
+            taken.insert(key.clone());
+            key
+        });
+        assigned.insert(std::ptr::from_ref(rival.field), key);
     }
 }
 
@@ -2595,7 +2821,7 @@ fn emitted_field_name(
 fn encode_single_field(
     field: &copybook_core::Field,
     field_names: &FieldNames<'_>,
-    json_obj: &serde_json::Map<String, Value>,
+    scope: &JsonScope<'_>,
     encoding_metadata: Option<&serde_json::Map<String, Value>>,
     buffer: &mut [u8],
     current_offset: usize,
@@ -2603,12 +2829,14 @@ fn encode_single_field(
 ) -> Result<()> {
     use copybook_core::FieldKind;
 
+    let json_obj = scope.object;
+
     if let Some(occurs) = &field.occurs {
         return encode_occurs_field(
             field,
             occurs,
             field_names,
-            json_obj,
+            scope,
             encoding_metadata,
             buffer,
             current_offset,
@@ -2620,7 +2848,7 @@ fn encode_single_field(
         FieldKind::Group => encode_group_field(
             field,
             field_names,
-            json_obj,
+            scope,
             encoding_metadata,
             buffer,
             current_offset,
@@ -2852,7 +3080,7 @@ fn encode_occurs_field(
     field: &copybook_core::Field,
     occurs: &copybook_core::Occurs,
     field_names: &FieldNames<'_>,
-    json_obj: &serde_json::Map<String, Value>,
+    scope: &JsonScope<'_>,
     encoding_metadata: Option<&serde_json::Map<String, Value>>,
     buffer: &mut [u8],
     current_offset: usize,
@@ -2860,7 +3088,7 @@ fn encode_occurs_field(
 ) -> Result<()> {
     let element_len = field.len as usize;
 
-    let array = match json_obj.get(field_names.json) {
+    let array = match scope.object.get(field_names.json) {
         None | Some(Value::Null) => return Ok(()),
         Some(Value::Array(array)) => array,
         Some(value) => return Err(json_type_mismatch(field, "an array", value, "")),
@@ -2934,13 +3162,9 @@ fn encode_occurs_element(
         })?;
         encode_fields_recursive(
             &element_field.children,
-            element_obj,
+            &JsonScope::resolve(&element_field.children, element_obj),
             field_names.path,
-            &EncodeFieldsContext {
-                encoding_metadata,
-                flattened: false,
-                flattened_prior_names: None,
-            },
+            encoding_metadata,
             buffer,
             element_offset - field.offset as usize,
             options,
@@ -2951,7 +3175,10 @@ fn encode_occurs_element(
         encode_single_field(
             &element_field,
             field_names,
-            &element_obj,
+            &JsonScope {
+                object: &element_obj,
+                contested: HashMap::new(),
+            },
             encoding_metadata,
             buffer,
             element_offset,
@@ -2967,53 +3194,35 @@ fn encode_occurs_element(
 fn encode_group_field(
     field: &copybook_core::Field,
     field_names: &FieldNames<'_>,
-    json_obj: &serde_json::Map<String, Value>,
+    scope: &JsonScope<'_>,
     encoding_metadata: Option<&serde_json::Map<String, Value>>,
     buffer: &mut [u8],
     current_offset: usize,
     options: &EncodeOptions,
 ) -> Result<()> {
-    let occurrence_shift = current_offset - field.offset as usize;
-    if let Some(sub_obj) = json_obj.get(field_names.json).and_then(|v| v.as_object()) {
-        encode_fields_recursive(
-            &field.children,
-            sub_obj,
-            field_names.path,
-            &EncodeFieldsContext {
-                encoding_metadata,
-                flattened: false,
-                flattened_prior_names: None,
-            },
-            buffer,
-            occurrence_shift,
-            options,
-        )
-    } else {
+    let own_scope;
+    let children_scope = match scope.object.get(field_names.json) {
+        Some(Value::Object(sub_obj)) => {
+            own_scope = JsonScope::resolve(&field.children, sub_obj);
+            &own_scope
+        }
         // Level-01 groups are never emitted by name, so a field sharing the
         // record's name is not a value for the group itself.
-        if field.level > 1
-            && let Some(value) = json_obj.get(field_names.json)
-            && !value.is_null()
-        {
+        Some(value) if field.level > 1 && !value.is_null() => {
             return Err(json_type_mismatch(field, "an object", value, ""));
         }
-        encode_fields_recursive(
-            &field.children,
-            json_obj,
-            field_names.path,
-            &EncodeFieldsContext {
-                encoding_metadata,
-                flattened: field.redefines_of.is_some(),
-                flattened_prior_names: field
-                    .redefines_of
-                    .is_some()
-                    .then_some(field_names.prior_name_occurrences),
-            },
-            buffer,
-            occurrence_shift,
-            options,
-        )
-    }
+        // Children of an absent group may appear in the enclosing object.
+        _ => scope,
+    };
+    encode_fields_recursive(
+        &field.children,
+        children_scope,
+        field_names.path,
+        encoding_metadata,
+        buffer,
+        current_offset - field.offset as usize,
+        options,
+    )
 }
 
 /// Encode an alphanumeric (PIC X) field.
@@ -3027,6 +3236,20 @@ fn encode_alphanum_field(
     options: &EncodeOptions,
 ) -> Result<()> {
     let field_len = field.len as usize;
+
+    // Text keeps every character, but a fraction or an integer beyond 64 bits
+    // is already rounded to a float here, so its original digits are lost.
+    if options.coerce_numbers
+        && let Some(value @ Value::Number(number)) = json_obj.get(json_field_name)
+        && number.is_f64()
+    {
+        return Err(json_type_mismatch(
+            field,
+            "a string",
+            value,
+            " that is not a 64-bit integer (quote the value to keep its exact text)",
+        ));
+    }
 
     if let Some(text) = encodable_text(
         json_obj,

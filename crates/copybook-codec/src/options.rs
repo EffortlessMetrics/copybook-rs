@@ -208,6 +208,9 @@ pub struct EncodeOptions {
     /// Number of threads for parallel processing
     pub threads: usize,
     /// Whether to coerce non-string JSON numbers to strings before encoding
+    ///
+    /// PIC X fields accept only 64-bit integers; other numbers have already lost
+    /// their exact text, so they are rejected.
     pub coerce_numbers: bool,
     /// Policy for unmappable characters during encoding
     pub on_encode_unmappable: UnmappablePolicy,

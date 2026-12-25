@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![allow(
+    clippy::expect_used,
+    clippy::needless_pass_by_value,
+    clippy::unwrap_used
+)]
 
 //! Encoding must refuse values and layouts it cannot represent.
 //!
@@ -9,7 +13,10 @@
 
 use copybook_codec::options::TextTerminator;
 use copybook_codec::record::write_record;
-use copybook_codec::{Codepage, EncodeOptions, RecordFormat, encode_jsonl_to_file, encode_record};
+use copybook_codec::{
+    Codepage, DecodeOptions, EncodeOptions, JsonNumberMode, RecordFormat, decode_record,
+    encode_jsonl_to_file, encode_record,
+};
 use copybook_core::{Error, ErrorCode, Occurs, Schema, parse_copybook};
 use serde_json::{Value, json};
 
@@ -136,11 +143,157 @@ fn flattened_redefines_children_keep_their_own_float_and_edited_values() {
         [0x3F, 0x80, 0, 0, 0x40, 0, 0, 0]
     );
 
+    let double = "01 R.\n 05 V COMP-2.\n 05 X PIC X(8).\n 05 G REDEFINES X.\n 10 V COMP-2.";
+    assert_eq!(
+        encode(double, json!({"V": 1.0, "X": "", "V__dup2": 2.0})).unwrap(),
+        [0x3F, 0xF0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0]
+    );
+
     let edited = "01 R.\n 05 V PIC ZZ9.\n 05 X PIC X(3).\n 05 G REDEFINES X.\n 10 V PIC ZZ9.";
     assert_eq!(
         encode(edited, json!({"V": "1", "X": "", "V__dup2": "2"})).unwrap(),
         b"  1  2"
     );
+}
+
+#[test]
+fn coerced_number_with_lost_digits_is_rejected_for_alphanumeric_field() {
+    let copybook = "01 R.\n 05 A PIC X(20).";
+    for text in ["123456789012345678901234", "-12345678901234567890", "1.10"] {
+        let value: Value = serde_json::from_str(text).unwrap();
+        let error = encode_coerced(copybook, json!({ "A": value })).unwrap_err();
+        assert_eq!(error.code, ErrorCode::CBKE501_JSON_TYPE_MISMATCH, "{text}");
+        assert!(error.message.contains("quote the value"), "{error}");
+    }
+    assert_eq!(
+        encode_coerced(copybook, json!({"A": u64::MAX})).unwrap(),
+        b"18446744073709551615"
+    );
+    assert_eq!(
+        encode_coerced(copybook, json!({"A": i64::MIN})).unwrap(),
+        b"-9223372036854775808"
+    );
+}
+
+// --- Fields that share a name ----------------------------------------------
+
+/// Decode `data`, then encode the result unchanged and expect the same bytes.
+fn assert_round_trip(copybook: &str, data: &[u8]) {
+    let schema = parse_copybook(copybook).unwrap();
+    for mode in [JsonNumberMode::Lossless, JsonNumberMode::Native] {
+        let decode_options = DecodeOptions::new()
+            .with_codepage(Codepage::ASCII)
+            .with_format(RecordFormat::Fixed)
+            .with_json_number_mode(mode);
+        let decoded = decode_record(&schema, data, &decode_options).unwrap();
+        for coerce in [false, true] {
+            let options = options(RecordFormat::Fixed).with_coerce_numbers(coerce);
+            let encoded = encode_record(&schema, &decoded, &options).unwrap();
+            assert_eq!(encoded, data, "{copybook}\n{decoded}");
+        }
+    }
+}
+
+#[test]
+fn omitted_group_view_does_not_take_a_sibling_value() {
+    // The decoder emits no `G2`, so nothing in the record belongs to its child.
+    for view in ["G2", "FILLER"] {
+        for (sibling, bytes, child) in [
+            ("PIC S9(4) COMP", &[0, 7][..], "AMT PIC X(4)"),
+            ("COMP-1", &[0x3F, 0xC0, 0, 0][..], "AMT PIC X(4)"),
+            ("PIC X(4)", b"ABCD", "AMT PIC X(4)"),
+            ("PIC X(3)", b"ABC", "AMT PIC X(2) OCCURS 2 TIMES"),
+            ("PIC X(3) OCCURS 2 TIMES", b"ABCDEF", "AMT PIC X(4)"),
+            (
+                "PIC X(4)",
+                b"ABCD",
+                "AMT.\n 15 YY PIC X(2).\n 15 MM PIC X(2)",
+            ),
+            ("PIC X(4)", b"ABCD", "SUB.\n 15 AMT PIC X(4)"),
+        ] {
+            let group = format!("05 G1.\n 10 P PIC X(4).\n 05 {view} REDEFINES G1.\n 10 {child}.");
+            assert_round_trip(
+                &format!("01 R.\n 05 AMT {sibling}.\n {group}"),
+                &[bytes, b"WXYZ"].concat(),
+            );
+            assert_round_trip(
+                &format!("01 R.\n {group}\n 05 AMT {sibling}."),
+                &[b"WXYZ", bytes].concat(),
+            );
+        }
+    }
+}
+
+#[test]
+fn omitted_group_view_accepts_values_that_are_its_own() {
+    let copybook = "01 R.\n 05 AMT PIC X(2).\n 05 G1.\n 10 P PIC X(4).\n 05 G2 REDEFINES G1.\n 10 AMT PIC X(4).";
+    for fields in [
+        json!({"AMT": "AB", "G1": {}, "AMT__dup2": "WXYZ"}),
+        json!({"AMT": "AB", "G2": {"AMT": "WXYZ"}}),
+    ] {
+        assert_eq!(encode(copybook, fields).unwrap(), b"ABWXYZ");
+    }
+    let unique = "01 R.\n 05 G1.\n 10 P PIC X(4).\n 05 G2 REDEFINES G1.\n 10 Q PIC X(4).";
+    assert_eq!(
+        encode(unique, json!({"G1": {}, "Q": "WXYZ"})).unwrap(),
+        b"WXYZ"
+    );
+}
+
+#[test]
+fn null_group_does_not_take_a_sibling_value() {
+    let copybook = "01 R.\n 05 STAT PIC X.\n 05 D.\n 10 STAT PIC X OCCURS 2 TIMES.";
+    assert_eq!(
+        encode(copybook, json!({"STAT": "A", "D": null})).unwrap(),
+        b"A\0\0"
+    );
+}
+
+#[test]
+fn flattened_view_leaves_later_siblings_their_values() {
+    let copybook = "01 R.\n 05 V PIC X(2).\n 05 X PIC X(2).\n 05 G REDEFINES X.\n 10 V PIC X(2).\n 05 V PIC X(2).";
+    // One view of `X` must be cleared before encoding; either the flattened keys
+    // with their named group or the scalar then supplies the bytes.
+    let views = json!({"V": "AA", "X": null, "V__dup2": "BB", "V__dup3": "CC", "G": {"V": "BB"}});
+    assert_eq!(encode(copybook, views).unwrap(), b"AABBCC");
+    // Without the flattened keys, the two siblings still own both values.
+    assert_eq!(
+        encode(copybook, json!({"V": "AA", "X": "BB", "V__dup2": "CC"})).unwrap(),
+        b"AABBCC"
+    );
+}
+
+#[test]
+fn flattened_view_child_may_share_its_group_name() {
+    let copybook = "01 R.\n 05 X PIC X(4).\n 05 G REDEFINES X.\n 10 G PIC X(4).";
+    for fields in [
+        json!({"X": null, "G": "ABCD", "G__dup2": {"G": "ABCD"}}),
+        json!({"X": null, "G": "ABCD"}),
+        json!({"G": "ABCD"}),
+        json!({"G": {"G": "ABCD"}}),
+    ] {
+        assert_eq!(encode(copybook, fields).unwrap(), b"ABCD");
+    }
+    assert_type_mismatch(copybook, json!({"G": ["ABCD"]}));
+}
+
+#[test]
+fn filler_siblings_share_their_only_key_where_it_fits() {
+    // `decode_record` keeps one `FILLER` key, holding the last FILLER's value.
+    let same = "01 R.\n 05 FILLER PIC X(2).\n 05 A PIC X.\n 05 FILLER PIC X(2).";
+    assert_round_trip(same, b"  A  ");
+    let mixed = "01 R.\n 05 FILLER PIC X(2).\n 05 FILLER.\n 10 A PIC X(2).";
+    assert_round_trip(mixed, b"\0\0AB");
+}
+
+#[test]
+fn field_may_share_its_record_name() {
+    let scalar = "01 R.\n 05 R PIC X(4).";
+    for fields in [json!({"R": "ABCD"}), json!({"R": {"R": "ABCD"}})] {
+        assert_eq!(encode(scalar, fields).unwrap(), b"ABCD");
+    }
+    let group = "01 R.\n 05 R.\n 10 A PIC X(2).\n 05 B PIC X(2).";
+    assert_round_trip(group, b"ABCD");
 }
 
 // --- Fields outside the record ---------------------------------------------

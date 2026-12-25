@@ -2401,17 +2401,21 @@ fn rdw_record_length_for_json(schema: &Schema, json: &Value) -> Option<usize> {
         .checked_add(trailing_length)
 }
 
-/// Recursively encode fields into the buffer
+/// Recursively encode fields into the buffer.
+///
+/// Every field is written at its resolved layout offset, so SYNCHRONIZED slack
+/// and fields omitted by a projection keep their space. `occurrence_shift` is
+/// the distance from the first OCCURS element, which layout offsets describe,
+/// to the element being written; it is zero outside arrays.
 fn encode_fields_recursive(
     fields: &[copybook_core::Field],
     json_obj: &serde_json::Map<String, Value>,
     path_prefix: &str,
     context: &EncodeFieldsContext<'_>,
     buffer: &mut [u8],
-    offset: usize,
+    occurrence_shift: usize,
     options: &EncodeOptions,
-) -> Result<usize> {
-    let mut current_offset = offset;
+) -> Result<()> {
     let mut name_occurrences = HashMap::new();
 
     for field in fields {
@@ -2437,28 +2441,15 @@ fn encode_fields_recursive(
             json: &json_field_name,
             prior_name_occurrences: &name_occurrences,
         };
-        let field_offset = if field.redefines_of.is_some() {
-            match usize::try_from(field.offset) {
-                Ok(offset) => offset,
-                Err(_) => current_offset,
-            }
-        } else {
-            current_offset
-        };
-        let encoded_offset = encode_single_field(
+        encode_single_field(
             field,
             &field_names,
             json_obj,
             context.encoding_metadata,
             buffer,
-            field_offset,
+            field.offset as usize + occurrence_shift,
             options,
         )?;
-        current_offset = if field.redefines_of.is_some() {
-            current_offset.max(encoded_offset)
-        } else {
-            encoded_offset
-        };
 
         let emitted_group = json_obj.contains_key(&field.name);
         if field.redefines_of.is_none() || emitted_group {
@@ -2488,7 +2479,7 @@ fn encode_fields_recursive(
         }
     }
 
-    Ok(current_offset)
+    Ok(())
 }
 
 #[inline]
@@ -2606,7 +2597,7 @@ fn encode_single_field(
     buffer: &mut [u8],
     current_offset: usize,
     options: &EncodeOptions,
-) -> Result<usize> {
+) -> Result<()> {
     use copybook_core::FieldKind;
 
     if let Some(occurs) = &field.occurs {
@@ -2658,7 +2649,7 @@ fn encode_single_field(
                         &mut buffer[current_offset..current_offset + field_len],
                     )?;
                 }
-                Ok(current_offset + field_len)
+                Ok(())
             } else {
                 encode_zoned_decimal_field(
                     field,
@@ -2706,12 +2697,12 @@ fn encode_single_field(
                 signed: *signed,
             },
         ),
-        FieldKind::Condition { .. } => Ok(current_offset),
+        FieldKind::Condition { .. } => Ok(()),
         FieldKind::Renames { .. } => {
             // RENAMES fields are aliases with no storage of their own.
             // The actual bytes are written by the storage fields (members).
             // Skip encoding for RENAMES - the aliased fields handle it.
-            Ok(current_offset)
+            Ok(())
         }
         FieldKind::EditedNumeric {
             pic_string, scale, ..
@@ -2752,7 +2743,7 @@ fn encode_single_field(
                     buffer[current_offset + copy_len..current_offset + field_len].fill(space);
                 }
             }
-            Ok(current_offset + field.len as usize)
+            Ok(())
         }
         FieldKind::FloatSingle => {
             let field_len = field.len as usize;
@@ -2800,7 +2791,7 @@ fn encode_single_field(
                     )?;
                 }
             }
-            Ok(current_offset + field_len)
+            Ok(())
         }
         FieldKind::FloatDouble => {
             let field_len = field.len as usize;
@@ -2832,7 +2823,7 @@ fn encode_single_field(
                     )?;
                 }
             }
-            Ok(current_offset + field_len)
+            Ok(())
         }
     }
 }
@@ -2847,15 +2838,11 @@ fn encode_occurs_field(
     buffer: &mut [u8],
     current_offset: usize,
     options: &EncodeOptions,
-) -> Result<usize> {
-    let max_count = occurs_max_count(occurs);
+) -> Result<()> {
     let element_len = field.len as usize;
-    let allocation_len = element_len
-        .checked_mul(max_count as usize)
-        .ok_or_else(|| Error::new(ErrorCode::CBKS141_RECORD_TOO_LARGE, "OCCURS size overflow"))?;
 
     let Some(array) = json_obj.get(field_names.json).and_then(Value::as_array) else {
-        return Ok(current_offset + allocation_len);
+        return Ok(());
     };
 
     validate_occurs_array_len(array.len(), occurs, field)?;
@@ -2873,14 +2860,7 @@ fn encode_occurs_field(
         )?;
     }
 
-    Ok(current_offset + allocation_len)
-}
-
-fn occurs_max_count(occurs: &copybook_core::Occurs) -> u32 {
-    match occurs {
-        copybook_core::Occurs::Fixed { count } => *count,
-        copybook_core::Occurs::ODO { max, .. } => *max,
-    }
+    Ok(())
 }
 
 fn validate_occurs_array_len(
@@ -2941,7 +2921,7 @@ fn encode_occurs_element(
                 flattened_prior_names: None,
             },
             buffer,
-            element_offset,
+            element_offset - field.offset as usize,
             options,
         )?;
     } else {
@@ -2971,7 +2951,8 @@ fn encode_group_field(
     buffer: &mut [u8],
     current_offset: usize,
     options: &EncodeOptions,
-) -> Result<usize> {
+) -> Result<()> {
+    let occurrence_shift = current_offset - field.offset as usize;
     if let Some(sub_obj) = json_obj.get(field_names.json).and_then(|v| v.as_object()) {
         encode_fields_recursive(
             &field.children,
@@ -2983,7 +2964,7 @@ fn encode_group_field(
                 flattened_prior_names: None,
             },
             buffer,
-            current_offset,
+            occurrence_shift,
             options,
         )
     } else {
@@ -3000,7 +2981,7 @@ fn encode_group_field(
                     .then_some(field_names.prior_name_occurrences),
             },
             buffer,
-            current_offset,
+            occurrence_shift,
             options,
         )
     }
@@ -3015,7 +2996,7 @@ fn encode_alphanum_field(
     buffer: &mut [u8],
     current_offset: usize,
     options: &EncodeOptions,
-) -> Result<usize> {
+) -> Result<()> {
     let field_len = field.len as usize;
 
     if let Some(text) = json_obj
@@ -3051,7 +3032,7 @@ fn encode_alphanum_field(
         }
     }
 
-    Ok(current_offset + field_len)
+    Ok(())
 }
 
 #[derive(Copy, Clone)]
@@ -3173,7 +3154,7 @@ fn encode_zoned_decimal_field(
     current_offset: usize,
     options: &EncodeOptions,
     spec: DecimalSpec,
-) -> Result<usize> {
+) -> Result<()> {
     let field_len = field.len as usize;
 
     if let Some(text) = encodable_numeric_text(
@@ -3197,7 +3178,7 @@ fn encode_zoned_decimal_field(
             if current_offset + field_len <= buffer.len() && encoded.len() == field_len {
                 buffer[current_offset..current_offset + field_len].copy_from_slice(&encoded);
             }
-            return Ok(current_offset + field_len);
+            return Ok(());
         }
 
         let preserved_format = encoding_metadata
@@ -3234,7 +3215,7 @@ fn encode_zoned_decimal_field(
         }
     }
 
-    Ok(current_offset + field_len)
+    Ok(())
 }
 
 #[inline]
@@ -3246,7 +3227,7 @@ fn encode_packed_decimal_field(
     current_offset: usize,
     options: &EncodeOptions,
     spec: DecimalSpec,
-) -> Result<usize> {
+) -> Result<()> {
     let field_len = field.len as usize;
 
     if let Some(text) = encodable_numeric_text(
@@ -3263,7 +3244,7 @@ fn encode_packed_decimal_field(
         }
     }
 
-    Ok(current_offset + field_len)
+    Ok(())
 }
 
 #[derive(Copy, Clone)]
@@ -3281,7 +3262,7 @@ fn encode_binary_int_field(
     current_offset: usize,
     options: &EncodeOptions,
     spec: BinarySpec,
-) -> Result<usize> {
+) -> Result<()> {
     let field_len = field.len as usize;
 
     let value = match json_obj.get(json_field_name) {
@@ -3321,7 +3302,7 @@ fn encode_binary_int_field(
         }
     }
 
-    Ok(current_offset + field_len)
+    Ok(())
 }
 
 /// Decode a file to JSONL format

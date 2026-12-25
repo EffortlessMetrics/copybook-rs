@@ -475,7 +475,8 @@ mod panic_elimination_cli_audit_tests {
        01 MALFORMED-RECORD.
            05 FIELD-A PIC X(10).
            05 FIELD-B REDEFINES NONEXISTENT PIC 9(10).
-           05 FIELD-C OCCURS 1 TO 100 TIMES DEPENDING ON MISSING-COUNTER.
+           05 FIELD-C OCCURS 1 TO 100 TIMES
+              DEPENDING ON MISSING-COUNTER.
                10 ITEM PIC X(5).
         ";
 

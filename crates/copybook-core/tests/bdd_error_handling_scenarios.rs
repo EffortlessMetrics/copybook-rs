@@ -85,7 +85,8 @@ fn bdd_scenario_invalid_odo_clause() {
     let copybook = r#"
         01  RECORD.
             05  COUNT  PIC 9(3).
-            05  FIELD  PIC 9(5) OCCURS 0 TO 100 TIMES DEPENDING ON INVALID.
+            05  FIELD  PIC 9(5) OCCURS 0 TO 100 TIMES
+               DEPENDING ON INVALID.
     "#;
     let result = parse_copybook(copybook);
 

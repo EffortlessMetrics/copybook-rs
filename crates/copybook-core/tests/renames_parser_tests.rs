@@ -159,16 +159,19 @@ fn test_renames_requires_level_66() {
 
 /// Test that RENAMES without THRU/THROUGH is treated as a single-field rename.
 /// In COBOL, `66 ALIAS RENAMES FIELD-1.` is a valid single-field alias.
-/// The parser reads the first identifier after RENAMES as from_field and
-/// ignores trailing identifiers before the period.
+/// A second name without THRU is an error, not an ignored word.
 #[test]
 fn test_renames_without_thru_is_single_field() {
     let copybook = r"
        01 RECORD-E.
           05 FIELD-1 PIC X(10).
           05 FIELD-2 PIC X(10).
-       66 ALIAS-E RENAMES FIELD-1 FIELD-2.
+       66 ALIAS-E RENAMES FIELD-1.
     ";
+    assert!(
+        parse_copybook(&copybook.replace("RENAMES FIELD-1", "RENAMES FIELD-1 FIELD-2")).is_err(),
+        "a missing THRU must not shrink the alias to its first field"
+    );
 
     let schema = parse_copybook(copybook).expect("single-field RENAMES should parse");
     let alias = schema

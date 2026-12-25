@@ -298,7 +298,8 @@ mod panic_elimination_layout_tests {
         // Test case: ODO with invalid counter field causing lookup panic
         let invalid_odo_counter = r"
        01 RECORD.
-           05 ARRAY-DATA OCCURS 1 TO 100 TIMES DEPENDING ON MISSING-COUNTER.
+           05 ARRAY-DATA OCCURS 1 TO 100 TIMES
+              DEPENDING ON MISSING-COUNTER.
                10 ITEM PIC X(5).
         ";
 
@@ -626,7 +627,8 @@ mod panic_elimination_audit_tests {
                10 SCHEMA-VERSION PIC 9(3).
                10 RECORD-FORMAT PIC X(8).
                10 ENCODING-TYPE PIC X(10).
-           05 BUSINESS-DATA OCCURS 1 TO 50 TIMES DEPENDING ON SCHEMA-VERSION.
+           05 BUSINESS-DATA OCCURS 1 TO 50 TIMES
+              DEPENDING ON SCHEMA-VERSION.
                10 DATA-ELEMENT PIC X(200).
                10 ELEMENT-METADATA.
                    15 ELEMENT-TYPE PIC X(20).
@@ -729,7 +731,8 @@ mod panic_elimination_integration_tests {
                10 RECORD-TYPE PIC X(4).
                10 RECORD-LENGTH PIC 9(5).
                10 SEQUENCE-NUMBER PIC 9(10).
-           05 VARIABLE-SECTION OCCURS 1 TO 100 TIMES DEPENDING ON RECORD-LENGTH.
+           05 VARIABLE-SECTION OCCURS 1 TO 100 TIMES
+              DEPENDING ON RECORD-LENGTH.
                10 ITEM-CODE PIC X(10).
                10 ITEM-DATA.
                    15 NUMERIC-PART PIC S9(7)V99 COMP-3.
@@ -794,7 +797,8 @@ mod panic_elimination_integration_tests {
                            25 LEVEL-C PIC X(1).
            05 LAYOUT-STRESS-SECTION.
                10 HUGE-FIELD PIC X(10000).
-               10 ODO-ARRAY OCCURS 1 TO 1000 TIMES DEPENDING ON MISSING-COUNTER.
+               10 ODO-ARRAY OCCURS 1 TO 1000 TIMES
+                  DEPENDING ON MISSING-COUNTER.
                    15 ODO-ITEM PIC 9(10).
            05 PIC-STRESS-SECTION.
                10 ZERO-SIZE PIC X(0).

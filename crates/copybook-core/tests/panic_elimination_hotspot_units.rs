@@ -242,7 +242,8 @@ mod hotspot_layout_safety {
         // Test case: ODO with invalid counter reference
         let invalid_odo_counter = r"
         01 RECORD-WITH-BAD-ODO.
-            05 ARRAY-DATA OCCURS 1 TO 100 TIMES DEPENDING ON MISSING-COUNTER.
+            05 ARRAY-DATA OCCURS 1 TO 100 TIMES
+               DEPENDING ON MISSING-COUNTER.
                 10 ITEM PIC X(5).
         ";
 

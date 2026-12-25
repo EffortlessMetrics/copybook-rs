@@ -104,7 +104,7 @@ fn test_complex_layout_resolution() {
     assert_eq!(accounts.len, 15); // Base field size
     assert!(matches!(
         accounts.occurs,
-        Some(Occurs::ODO { min: 5, max: 5, .. })
+        Some(Occurs::ODO { min: 1, max: 5, .. })
     ));
 
     // Should have tail ODO info

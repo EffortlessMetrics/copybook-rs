@@ -1,4 +1,4 @@
-       * Simple copybook for testing
+      * Simple copybook for testing
         01  CUSTOMER-RECORD.
             05  CUSTOMER-ID         PIC 9(6).
             05  CUSTOMER-NAME       PIC X(30).

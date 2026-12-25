@@ -427,8 +427,8 @@ mod ac1_infrastructure_enhancement {
    88 CUSTOMER-INDIVIDUAL   VALUE 'IND'.
    88 CUSTOMER-BUSINESS     VALUE 'BUS'.
    88 CUSTOMER-GOVERNMENT   VALUE 'GOV'.
-   88 STATUS-VERIFIED       VALUE 'Y' OF VERIFIED-FLAG.
-   88 STATUS-ACTIVE         VALUE 'A' OF ACTIVE-FLAG.
+   88 STATUS-VERIFIED       VALUE 'Y'.
+   88 STATUS-ACTIVE         VALUE 'A'.
 ";
 
         let result = parse_copybook(COPYBOOK);

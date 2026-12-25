@@ -443,6 +443,20 @@ impl<'a> Lexer<'a> {
             }
 
             if line.is_continuation && i > 0 {
+                // A quote at the start of a continuation line resumes the
+                // literal left open above; it neither closes nor opens one.
+                let joined_len = result.trim_end_matches('\n').len();
+                let line_start = result[..joined_len].rfind('\n').map_or(0, |pos| pos + 1);
+                if let Some(quote) = open_quote(&result[line_start..joined_len])
+                    && let Some(rest) = line.content.trim_start().strip_prefix(quote)
+                {
+                    result.truncate(joined_len);
+                    result.push_str(rest);
+                    result.push('\n');
+                    i += 1;
+                    continue;
+                }
+
                 if result.ends_with('\n') {
                     result.pop();
                 }
@@ -684,6 +698,15 @@ fn inline_comment_start(line: &str) -> Option<usize> {
     }
 
     None
+}
+
+/// The quote character of a literal that is still open at the end of the text
+fn open_quote(text: &str) -> Option<char> {
+    text.chars().fold(None, |open, c| match open {
+        Some(quote) if c == quote => None,
+        None if c == '"' || c == '\'' => Some(c),
+        _ => open,
+    })
 }
 
 /// Process a free-form COBOL line

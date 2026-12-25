@@ -1102,19 +1102,18 @@ fn test_multiple_01_records_with_different_structures() {
 
 #[test]
 fn test_level88_value_zeros_figurative() {
-    // ZEROS is lexed as Token::Zero by the lexer, which the level-88
-    // value parser does not currently consume. Verify this is a known
-    // limitation (parse error) rather than a panic.
+    // ZEROS is lexed as Token::Zero, not as an identifier.
     let cpy = r"
        01 REC.
           05 BALANCE   PIC 9(7)V99.
              88 IS-ZERO VALUE ZEROS.
     ";
-    let result = parse_copybook(cpy);
-    // Known limitation: ZEROS figurative constant not handled in 88 values
+    let schema = parse_copybook(cpy).unwrap();
+    let condition = find_field(&schema, "IS-ZERO");
     assert!(
-        result.is_err(),
-        "ZEROS in level-88 VALUE is a known limitation"
+        matches!(&condition.kind, FieldKind::Condition { values } if values == &["ZEROS"]),
+        "{:?}",
+        condition.kind
     );
 }
 

@@ -3,7 +3,7 @@
        01 PATIENT-HEALTH-RECORD.
            05 PATIENT-IDENTIFICATION.
                10 PATIENT-ID             PIC 9(10) COMP-3.
-                   88 VALID-PATIENT-ID   VALUE 1000000000 THRU 9999999999.
+                   88 VALID-PATIENT-ID VALUE 1000000000 THRU 9999999999.
                10 MEDICAL-RECORD-NUMBER  PIC X(12).
                10 SSN-LAST-FOUR          PIC 9(4) COMP.
                10 DATE-OF-BIRTH          PIC 9(8) COMP-3.

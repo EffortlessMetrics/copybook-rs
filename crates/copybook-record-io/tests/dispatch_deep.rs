@@ -343,10 +343,10 @@ fn error_rdw_truncated_payload() {
 }
 
 #[test]
-fn error_rdw_header_only_2_bytes_lenient_returns_none() {
+fn error_rdw_header_only_2_bytes_lenient_is_underflow() {
     let mut c = Cursor::new(vec![0x00, 0x05]);
-    let result = read_record(&mut c, RecordFormat::RDW, None).unwrap();
-    assert!(result.is_none());
+    let err = read_record(&mut c, RecordFormat::RDW, None).unwrap_err();
+    assert_eq!(err.code, ErrorCode::CBKF221_RDW_UNDERFLOW);
 }
 
 #[test]

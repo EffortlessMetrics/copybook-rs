@@ -66,14 +66,15 @@ fn read_fixed_record(input: &mut impl Read, lrecl: Option<u32>) -> Result<Option
 ///
 /// Use [`read_record`] when the operation only needs the payload. This helper
 /// is the lossless dispatch path for callers that need to inspect or preserve
-/// the original RDW framing metadata.
+/// the original RDW framing metadata. It takes only the bytes of that record
+/// from `input`, so repeated calls on one stream return successive records.
 ///
 /// # Errors
 /// Returns an error when the delegated RDW framing read fails.
 #[inline]
 #[must_use = "Handle the Result or propagate the error"]
 pub fn read_rdw_record(input: &mut impl Read, strict_mode: bool) -> Result<Option<RDWRecord>> {
-    let mut reader = RDWRecordReader::new(input, strict_mode);
+    let mut reader = RDWRecordReader::unbuffered(input, strict_mode);
     reader.read_record()
 }
 

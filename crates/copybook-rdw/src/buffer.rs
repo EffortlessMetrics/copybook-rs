@@ -1,7 +1,27 @@
 use copybook_error::{Error, ErrorCode, Result};
-use std::io::BufRead;
+use std::io::{self, BufRead, ErrorKind, Read};
+
+/// Fill `buf` across short and interrupted reads; return the bytes read.
+///
+/// The count is below `buf.len()` only at true end of input, so a caller can
+/// tell a clean record boundary (0) from a truncated header or payload.
+pub fn read_available(input: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    let mut have = 0;
+    while have < buf.len() {
+        match input.read(&mut buf[have..]) {
+            Ok(0) => break,
+            Ok(read_now) => have += read_now,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(have)
+}
 
 /// Read a 2-byte big-endian RDW body length and consume those two bytes.
+///
+/// Sees only the bytes one `fill_buf` call returns, so a short result does
+/// not mean end of input. Use [`crate::RDWRecordReader`] for streams.
 ///
 /// # Errors
 /// Returns:
@@ -33,6 +53,9 @@ pub fn rdw_read_len<R: BufRead>(reader: &mut R) -> Result<u16> {
 }
 
 /// Borrow the RDW body slice for `len` bytes without consuming.
+///
+/// Sees only the bytes one `fill_buf` call returns, so a short result does
+/// not mean end of input. Use [`crate::RDWRecordReader`] for streams.
 ///
 /// # Errors
 /// Returns:
@@ -75,6 +98,9 @@ pub const fn rdw_validate_and_finish(body: &[u8]) -> &[u8] {
 }
 
 /// Probe if enough bytes exist to attempt RDW length parsing.
+///
+/// Sees only the bytes one `fill_buf` call returns, so a short result does
+/// not mean end of input. Use [`crate::RDWRecordReader`] for streams.
 ///
 /// - `0` or `1` byte buffered => `Ok(None)`
 /// - `>= 2` bytes buffered => `Ok(Some(()))`

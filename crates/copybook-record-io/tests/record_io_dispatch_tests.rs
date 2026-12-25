@@ -281,13 +281,10 @@ fn error_fixed_record_shorter_than_lrecl() {
 #[test]
 fn error_rdw_corrupted_header_truncated() {
     // Only 2 bytes instead of 4-byte RDW header.
-    // In lenient mode (default), the reader treats incomplete headers as EOF.
+    // A cut-off header is fatal even in lenient mode (the read_record default).
     let mut cursor = Cursor::new(vec![0x00, 0x05]);
-    let result = read_record(&mut cursor, RecordFormat::RDW, None).unwrap();
-    assert!(
-        result.is_none(),
-        "truncated RDW header in lenient mode returns None (EOF)"
-    );
+    let err = read_record(&mut cursor, RecordFormat::RDW, None).unwrap_err();
+    assert_eq!(err.code, ErrorCode::CBKF221_RDW_UNDERFLOW);
 }
 
 #[test]

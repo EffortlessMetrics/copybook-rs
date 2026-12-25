@@ -43,6 +43,13 @@ const CLAUSE_WORDS: &[&str] = &[
 ];
 
 impl Parser {
+    /// Words that cannot continue a picture or a list of key/index names.
+    pub(in crate::parser) fn is_clause_word(name: &str) -> bool {
+        CLAUSE_WORDS
+            .iter()
+            .any(|word| word.eq_ignore_ascii_case(name))
+    }
+
     /// Parse a field clause (PIC, USAGE, REDEFINES, etc.).
     pub(in crate::parser) fn parse_field_clause(&mut self, field: &mut Field) -> Result<()> {
         let Some(token) = self
@@ -173,11 +180,7 @@ impl Parser {
                 continue;
             }
             match self.current_token().and_then(try_extract_data_name) {
-                Some(name)
-                    if !CLAUSE_WORDS
-                        .iter()
-                        .any(|word| word.eq_ignore_ascii_case(&name)) =>
-                {
+                Some(name) if !Self::is_clause_word(&name) => {
                     self.advance();
                     found = true;
                 }

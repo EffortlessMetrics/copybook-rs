@@ -10,8 +10,8 @@ surface since #656 Phase E). Depend on it explicitly to opt in:
 
 ```toml
 [dependencies]
-copybook-audit = "0.8"
+copybook-audit = "0.9"
 ```
 
-See `docs/audit-api-reference.md` for the API contracts. Experimental APIs may
-change between minor versions; validate before production use.
+See the [audit API reference](https://github.com/EffortlessMetrics/copybook-rs/blob/main/docs/audit-api-reference.md).
+Experimental APIs may change between minor versions. Validate before production use.

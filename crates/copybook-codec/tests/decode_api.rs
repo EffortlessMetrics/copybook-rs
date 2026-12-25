@@ -130,56 +130,76 @@ fn project(schema: &Schema, selection: &[&str]) -> Schema {
     project_schema(schema, &selection).unwrap()
 }
 
-/// Two records whose tables share the name `T` and need 2 and 1 occurrences.
-const NAMESAKES: &str = "01 A.\n 05 C PIC 9.\n 05 T PIC X OCCURS 2 TO 3 DEPENDING ON C.\n\
-     01 B.\n 05 D PIC 9.\n 05 T PIC X OCCURS 1 TO 2 DEPENDING ON D.";
+/// The copybook parser rejects additional storage after a table with a
+/// variable count. The public layout API also accepts programmatic schemas
+/// (see core's dialect_d1_tests), so exercise both boundaries.
+fn combined_layout(records: [&str; 2], dialect: Dialect) -> anyhow::Result<Schema> {
+    let mut schema = Schema::new();
+    for record in records {
+        schema.fields.extend(parse_copybook(record)?.fields);
+    }
+    copybook_core::layout::resolve_layout(&mut schema, dialect)?;
+    Ok(schema)
+}
+
+const NAMESAKES: [&str; 2] = [
+    "01 A.\n 05 C PIC 9.\n 05 T PIC X OCCURS 2 TO 3 DEPENDING ON C.",
+    "01 B.\n 05 D PIC 9.\n 05 T PIC X OCCURS 1 TO 2 DEPENDING ON D.",
+];
 
 #[test]
-fn dialect_applies_to_every_table() {
+fn dialect_applies_to_every_table_in_a_programmatic_layout() -> anyhow::Result<()> {
+    let Err(error) = parse_copybook(&NAMESAKES.join("\n")) else {
+        anyhow::bail!("parser accepted storage after the first ODO table");
+    };
+    anyhow::ensure!(error.code == ErrorCode::CBKP021_ODO_NOT_TAIL);
     let strict = options(RecordFormat::Fixed).with_strict_mode(true);
-    let schema = parse(NAMESAKES, Dialect::ZeroTolerant);
-    assert!(decode(&schema, b"0xyz0ZZ", &strict).is_ok());
+    let schema = combined_layout(NAMESAKES, Dialect::ZeroTolerant)?;
+    decode(&schema, b"0xyz0ZZ", &strict)?;
 
-    // `C` and `D` both count to one, so only A.T is below its minimum.
-    let error = decode(&parse(NAMESAKES, Dialect::Normative), b"1xyz1ZZ", &strict).unwrap_err();
-    assert_eq!(error.code, ErrorCode::CBKS301_ODO_CLIPPED);
+    // Both counters hold one. Only A.T is below its minimum.
+    let schema = combined_layout(NAMESAKES, Dialect::Normative)?;
+    let Err(error) = decode(&schema, b"1xyz1ZZ", &strict) else {
+        anyhow::bail!("first table ignored its declared minimum");
+    };
+    anyhow::ensure!(error.code == ErrorCode::CBKS301_ODO_CLIPPED);
 
-    let from_zero = NAMESAKES.replace("2 TO 3", "0 TO 3");
-    assert!(decode(&parse(&from_zero, Dialect::Normative), b"0xyz1ZZ", &strict).is_ok());
-    let error = decode(
-        &parse(&from_zero, Dialect::OneTolerant),
+    let from_zero = [
+        "01 A. 05 C PIC 9. 05 T PIC X OCCURS 0 TO 3 DEPENDING ON C.",
+        "01 B. 05 D PIC 9. 05 T PIC X OCCURS 1 TO 2 DEPENDING ON D.",
+    ];
+    decode(
+        &combined_layout(from_zero, Dialect::Normative)?,
         b"0xyz1ZZ",
         &strict,
-    )
-    .unwrap_err();
-    assert_eq!(error.code, ErrorCode::CBKS301_ODO_CLIPPED);
+    )?;
+    let schema = combined_layout(from_zero, Dialect::OneTolerant)?;
+    let Err(error) = decode(&schema, b"0xyz1ZZ", &strict) else {
+        anyhow::bail!("first table ignored the one-tolerant minimum");
+    };
+    anyhow::ensure!(error.code == ErrorCode::CBKS301_ODO_CLIPPED);
+    Ok(())
 }
 
 #[test]
-fn projected_table_keeps_its_own_minimum() {
+fn projected_table_keeps_its_own_minimum() -> anyhow::Result<()> {
     let strict = options(RecordFormat::Fixed).with_strict_mode(true);
     let lenient = options(RecordFormat::Fixed);
-    // Both tables hold one element: too few for A.T, enough for B.T.
     let data = b"1xyz1ZZ";
-
-    let normative = parse(NAMESAKES, Dialect::Normative);
+    let normative = combined_layout(NAMESAKES, Dialect::Normative)?;
     for selection in ["A", "A.T"] {
         let schema = project(&normative, &[selection]);
-        let error = decode(&schema, data, &strict).unwrap_err();
-        assert_eq!(error.code, ErrorCode::CBKS301_ODO_CLIPPED);
-        assert_eq!(
-            decode(&schema, data, &lenient).unwrap(),
-            json!({"C": "1", "T": ["x", "y"]})
-        );
+        let Err(error) = decode(&schema, data, &strict) else {
+            anyhow::bail!("projecting {selection} lost the minimum");
+        };
+        anyhow::ensure!(error.code == ErrorCode::CBKS301_ODO_CLIPPED);
+        anyhow::ensure!(decode(&schema, data, &lenient)? == json!({"C": "1", "T": ["x", "y"]}));
     }
     for selection in ["B", "B.T"] {
-        assert_eq!(
-            decode(&project(&normative, &[selection]), data, &strict).unwrap(),
-            json!({"D": "1", "T": ["Z"]})
-        );
+        let schema = project(&normative, &[selection]);
+        anyhow::ensure!(decode(&schema, data, &strict)? == json!({"D": "1", "T": ["Z"]}));
     }
-
-    let zero_tolerant = parse(NAMESAKES, Dialect::ZeroTolerant);
+    let zero_tolerant = combined_layout(NAMESAKES, Dialect::ZeroTolerant)?;
     for (selection, expected) in [
         ("A", json!({"C": "0", "T": []})),
         ("A.T", json!({"C": "0", "T": []})),
@@ -187,25 +207,28 @@ fn projected_table_keeps_its_own_minimum() {
         ("B.T", json!({"D": "0", "T": []})),
     ] {
         let schema = project(&zero_tolerant, &[selection]);
-        assert_eq!(decode(&schema, b"0xyz0ZZ", &strict).unwrap(), expected);
+        anyhow::ensure!(decode(&schema, b"0xyz0ZZ", &strict)? == expected);
     }
+    Ok(())
 }
 
 #[test]
-fn projection_of_the_first_namesake_does_not_raise_its_count() {
-    let schema = parse(
-        "01 A.\n 05 C PIC 9.\n 05 T PIC X OCCURS 1 TO 5 DEPENDING ON C.\n\
-         01 B.\n 05 D PIC 9.\n 05 T PIC X OCCURS 3 TO 5 DEPENDING ON D.",
+fn projection_of_the_first_namesake_does_not_raise_its_count() -> anyhow::Result<()> {
+    let schema = combined_layout(
+        [
+            "01 A. 05 C PIC 9. 05 T PIC X OCCURS 1 TO 5 DEPENDING ON C.",
+            "01 B. 05 D PIC 9. 05 T PIC X OCCURS 3 TO 5 DEPENDING ON D.",
+        ],
         Dialect::Normative,
-    );
+    )?;
     let schema = project(&schema, &["A"]);
     for strict in [false, true] {
         let options = options(RecordFormat::Fixed).with_strict_mode(strict);
-        assert_eq!(
-            decode(&schema, b"1ABCDE3VWXYZ", &options).unwrap(),
-            json!({"C": "1", "T": ["A"]})
+        anyhow::ensure!(
+            decode(&schema, b"1ABCDE3VWXYZ", &options)? == json!({"C": "1", "T": ["A"]})
         );
     }
+    Ok(())
 }
 
 #[test]
@@ -222,8 +245,9 @@ fn projected_table_sharing_its_name_with_a_scalar_keeps_the_dialect() {
 }
 
 #[test]
-fn tables_sharing_a_name_are_checked_against_their_own_counter_when_encoding() {
-    let schema = parse(NAMESAKES, Dialect::ZeroTolerant);
+fn tables_sharing_a_name_are_checked_against_their_own_counter_when_encoding() -> anyhow::Result<()>
+{
+    let schema = combined_layout(NAMESAKES, Dialect::ZeroTolerant)?;
     let encode = EncodeOptions::new()
         .with_codepage(Codepage::ASCII)
         .with_format(RecordFormat::Fixed);
@@ -232,9 +256,51 @@ fn tables_sharing_a_name_are_checked_against_their_own_counter_when_encoding() {
         let fields = json!({"D": counter, "T": table});
         encode_record(&schema, &json!({ "fields": fields }), &encode)
     };
-    assert!(encode_b("0", json!([])).is_ok());
-    let error = encode_b("1", json!(["x", "y"])).unwrap_err();
-    assert_eq!(error.code, ErrorCode::CBKE521_ARRAY_LEN_OOB);
+    encode_b("0", json!([]))?;
+    let Err(error) = encode_b("1", json!(["x", "y"])) else {
+        anyhow::bail!("encoding ignored the projected counter");
+    };
+    anyhow::ensure!(error.code == ErrorCode::CBKE521_ARRAY_LEN_OOB);
+    Ok(())
+}
+
+#[test]
+fn only_the_last_table_may_shorten_a_concatenated_rdw_record() -> anyhow::Result<()> {
+    let schema = combined_layout(
+        [
+            "01 A. 05 C PIC 9. 05 T PIC X OCCURS 1 TO 3 DEPENDING ON C.",
+            "01 B. 05 D PIC 9. 05 U PIC X OCCURS 1 TO 2 DEPENDING ON D.",
+        ],
+        Dialect::Normative,
+    )?;
+    let encode = EncodeOptions::new()
+        .with_codepage(Codepage::ASCII)
+        .with_format(RecordFormat::RDW);
+    let fields = json!({"C": "1", "T": ["x"], "D": "1", "U": ["y"]});
+    let frame = encode_record(&schema, &fields, &encode)?;
+    // A's two unused slots still precede B. Only B's final slot is absent.
+    anyhow::ensure!(frame == b"\0\x06\0\x001x\0\x001y", "{frame:?}");
+
+    let inconsistent = json!({"C": "2", "T": ["x"], "D": "1", "U": ["y"]});
+    let Err(error) = encode_record(&schema, &inconsistent, &encode) else {
+        anyhow::bail!("accepted a stale counter in the first record");
+    };
+    anyhow::ensure!(error.code == ErrorCode::CBKE521_ARRAY_LEN_OOB);
+
+    let head = combined_layout(
+        [
+            "01 A. 05 C PIC 9. 05 T PIC X OCCURS 1 TO 3 DEPENDING ON C.",
+            "01 B. 05 LAST-FIELD PIC X.",
+        ],
+        Dialect::Normative,
+    )?;
+    let frame = encode_record(
+        &head,
+        &json!({"C": "1", "T": ["x"], "LAST-FIELD": "z"}),
+        &encode,
+    )?;
+    anyhow::ensure!(frame == b"\0\x05\0\x001x\0\x00z", "{frame:?}");
+    Ok(())
 }
 
 // --- Trailing PIC X -----------------------------------------------------------

@@ -16,7 +16,7 @@
 //! encodes exactly that.
 
 use crate::schema::{Field, FieldKind, Schema};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// How one field moved between base and head.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,19 +99,29 @@ impl SchemaDiff {
 /// assigned); unresolved schemas compare by whatever extents they carry.
 #[must_use]
 pub fn diff_schemas(base: &Schema, head: &Schema) -> SchemaDiff {
-    let base_fields = index_fields(&base.fields);
-    let head_fields = index_fields(&head.fields);
+    let base_rows = base.all_fields();
+    let head_rows = head.all_fields();
+    // Include a group on both sides if it is an array on either side.
+    // Otherwise adding OCCURS 1 would look like an additive, safe view.
+    let arrays: BTreeSet<_> = base_rows
+        .iter()
+        .chain(&head_rows)
+        .filter(|field| field.is_group() && field.occurs.is_some())
+        .map(|field| field.path.as_str())
+        .collect();
+    let base_fields = index_fields(&base_rows, &arrays);
+    let head_fields = index_fields(&head_rows, &arrays);
     let mut changes = Vec::new();
     for (path, base_layout) in &base_fields {
         match head_fields.get(path) {
             None => changes.push(FieldChange {
-                path: path.clone(),
+                path: path.0.to_owned(),
                 kind: FieldChangeKind::Removed,
                 base: Some(base_layout.clone()),
                 head: None,
             }),
             Some(head_layout) if head_layout != base_layout => changes.push(FieldChange {
-                path: path.clone(),
+                path: path.0.to_owned(),
                 kind: FieldChangeKind::Changed,
                 base: Some(base_layout.clone()),
                 head: Some(head_layout.clone()),
@@ -122,7 +132,7 @@ pub fn diff_schemas(base: &Schema, head: &Schema) -> SchemaDiff {
     for (path, head_layout) in &head_fields {
         if !base_fields.contains_key(path) {
             changes.push(FieldChange {
-                path: path.clone(),
+                path: path.0.to_owned(),
                 kind: FieldChangeKind::Added,
                 base: None,
                 head: Some(head_layout.clone()),
@@ -136,33 +146,40 @@ pub fn diff_schemas(base: &Schema, head: &Schema) -> SchemaDiff {
     }
 }
 
-/// Index data fields by path. Groups only name structure: their extent is
-/// implied by their children, so comparing them would double-report every
-/// nested move. Level-88 conditions and `RENAMES` aliases carry no record
-/// bytes and are likewise out of scope.
-fn index_fields(fields: &[Field]) -> BTreeMap<String, FieldLayout> {
+/// Only repeated groups have layout information beyond that of their
+/// children. Conditions and RENAMES aliases do not consume storage.
+fn index_fields<'a>(
+    fields: &[&'a Field],
+    arrays: &BTreeSet<&str>,
+) -> BTreeMap<(&'a str, Option<u32>), FieldLayout> {
     let mut index = BTreeMap::new();
-    append_fields(fields, &mut index);
-    index
-}
-
-fn append_fields(fields: &[Field], index: &mut BTreeMap<String, FieldLayout>) {
     for field in fields {
         match field.kind {
-            FieldKind::Group | FieldKind::Condition { .. } | FieldKind::Renames { .. } => {}
-            _ => {
-                index.insert(
-                    field.path.clone(),
-                    FieldLayout {
-                        offset: field.offset,
-                        len: field.len,
-                        signature: format!("{:?}|{:?}", field.kind, field.occurs),
-                    },
-                );
-            }
+            FieldKind::Condition { .. } | FieldKind::Renames { .. } => continue,
+            FieldKind::Group if !arrays.contains(field.path.as_str()) => continue,
+            _ => {}
         }
-        append_fields(&field.children, index);
+        // FILLER is intentionally not given a unique name by default.
+        // Its offset distinguishes repeated fields, including their children.
+        let filler_offset = field
+            .path
+            .split('.')
+            .any(|part| part == "FILLER")
+            .then_some(field.offset);
+        let mut signature = format!("{:?}|{:?}", field.kind, field.occurs);
+        if field.blank_when_zero {
+            signature.push_str("|BLANK WHEN ZERO");
+        }
+        index.insert(
+            (field.path.as_str(), filler_offset),
+            FieldLayout {
+                offset: field.offset,
+                len: field.len,
+                signature,
+            },
+        );
     }
+    index
 }
 
 #[cfg(test)]

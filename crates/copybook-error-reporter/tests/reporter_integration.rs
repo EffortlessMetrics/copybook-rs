@@ -30,6 +30,47 @@ fn strict_halts_on_first_data_error() {
 }
 
 #[test]
+fn strict_preserves_the_first_error_even_with_a_large_budget() -> Result<(), &'static str> {
+    let mut reporter = ErrorReporter::new(ErrorMode::Strict, Some(100));
+    let original = make_data_error("bad digit").with_record(17);
+    let result = reporter.report_error(original);
+    if !result.is_err_and(|error| {
+        error.code == ErrorCode::CBKD401_COMP3_INVALID_NIBBLE
+            && error.context.and_then(|ctx| ctx.record_index) == Some(17)
+    }) {
+        return Err("strict mode hid the first data error behind its budget");
+    }
+    Ok(())
+}
+
+#[test]
+fn explicit_conversion_errors_are_distinct_from_recovery_warnings() -> Result<(), &'static str> {
+    let code = ErrorCode::CBKC301_INVALID_EBCDIC_BYTE;
+    for mode in [ErrorMode::Strict, ErrorMode::Lenient] {
+        let mut reporter = ErrorReporter::new(mode, Some(100));
+        reporter.report_warning(make_error(code, "replaced"));
+        if reporter.has_errors() || reporter.warning_count() != 1 {
+            return Err("explicit replacement was not a warning");
+        }
+        let result = reporter.report_error(make_error(code, "unmappable"));
+        let expected = match mode {
+            ErrorMode::Strict if result.as_ref().is_err_and(|err| err.code == code) => {
+                ErrorSeverity::Fatal
+            }
+            ErrorMode::Lenient if result.is_ok() => ErrorSeverity::Error,
+            _ => return Err("conversion failure did not follow the selected error mode"),
+        };
+        if reporter.error_count() != 1
+            || reporter.warning_count() != 1
+            || reporter.summary().error_counts.get(&expected) != Some(&1)
+        {
+            return Err("conversion error was counted at the wrong severity");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn strict_halts_on_fatal_error() {
     let mut r = ErrorReporter::new(ErrorMode::Strict, None);
     assert!(
@@ -417,7 +458,6 @@ fn cbke_fatal_encode_errors_halt_in_lenient() {
 fn warning_class_codes_are_warnings_not_errors() {
     let codes = [
         ErrorCode::CBKD412_ZONED_BLANK_IS_ZERO,
-        ErrorCode::CBKC301_INVALID_EBCDIC_BYTE,
         ErrorCode::CBKD423_EDITED_PIC_BLANK_WHEN_ZERO,
         ErrorCode::CBKF104_RDW_SUSPECT_ASCII,
     ];

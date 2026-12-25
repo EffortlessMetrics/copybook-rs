@@ -2143,15 +2143,6 @@ fn encode_record_impl(
         return Ok(framed);
     }
 
-    // No raw data or not using raw - encode from fields
-    if let Some(object) = fields_value.as_object() {
-        let scope = JsonScope::resolve(&schema.fields, object);
-        if !(options.use_raw && object.get("__raw_b64").is_some_and(Value::is_string)) {
-            validate_redefines_views(&schema.fields, &scope, 0)?;
-        }
-        validate_lib_api_odo_encoding(schema, &scope, options)?;
-    }
-
     match options.format {
         RecordFormat::Fixed => {
             let payload = encode_fields_to_bytes(schema, fields_value, encoding_metadata, options)?;
@@ -2232,16 +2223,12 @@ fn encode_raw_replay(
             )
         })?;
 
-    // Logical payload length governs the reviewed bound, independent of
-    // framing: bare `Record` captures replay the bytes as the payload, while
-    // `RecordRDW` captures carry a header the replay validators parse.
-    // The parse calls below re-validate header consistency; they cannot
-    // disagree with the replay below because both read the same bytes.
+    // RDW may rebuild a changed frame. Measure its emitted payload below.
     let payload_len = match (options.format, capture) {
-        (RecordFormat::Fixed | RecordFormat::Text, _)
-        | (RecordFormat::RDW | RecordFormat::Vb, Some(RawCapture::Record)) => raw_data.len(),
-        (RecordFormat::RDW, _) => parse_raw_rdw_frame(&raw_data)?.1.len(),
-        (RecordFormat::Vb, _) => parse_vb_raw_rdw_frame(&raw_data)?.1.len(),
+        (RecordFormat::Vb, None | Some(RawCapture::RecordRdw)) => {
+            parse_vb_raw_rdw_frame(&raw_data)?.1.len()
+        }
+        _ => raw_data.len(),
     };
 
     // Fixed-width replay refuses short tails and overlong captures: only
@@ -2279,14 +2266,18 @@ fn encode_raw_replay(
             framed.extend_from_slice(options.text_terminator.as_bytes());
             Ok(framed)
         }
-        RecordFormat::RDW => encode_rdw_raw_replay(
-            raw_data,
-            capture,
-            fields,
-            schema,
-            encoding_metadata,
-            options,
-        ),
+        RecordFormat::RDW => {
+            let frame = encode_rdw_raw_replay(
+                raw_data,
+                capture,
+                fields,
+                schema,
+                encoding_metadata,
+                options,
+            )?;
+            let len = frame.len().saturating_sub(crate::record::RDW_HEADER_LEN);
+            return Ok(Some((frame, len)));
+        }
         RecordFormat::Vb => encode_vb_raw_replay(raw_data, capture),
     }
     .map(|framed| Some((framed, payload_len)))
@@ -2394,11 +2385,41 @@ fn encode_rdw_raw_replay(
     // Validate framing before field encoding so a malformed raw frame cannot
     // be masked by an unrelated field error.
     let (reserved, raw_payload) = parse_raw_rdw_frame(&raw_data)?;
-    let field_payload = encode_fields_to_bytes(schema, fields, encoding_metadata, options)?;
-    if field_payload == raw_payload {
+    if captured_fields_match(schema, raw_payload, fields, options) {
         return Ok(raw_data);
     }
+    let field_payload = encode_fields_to_bytes(schema, fields, encoding_metadata, options)?;
     Ok(crate::record::RDWRecord::try_with_reserved(field_payload, reserved)?.as_bytes())
+}
+
+/// Comparing re-encoded bytes would treat omitted FILLER, padding, and
+/// alternative numeric encodings as edits. Compare the decoded values instead.
+/// The envelope carries neither the FILLER switch nor the JSON number mode.
+fn captured_fields_match(
+    schema: &Schema,
+    payload: &[u8],
+    fields: &Value,
+    options: &EncodeOptions,
+) -> bool {
+    use crate::options::JsonNumberMode;
+
+    let mut decode = DecodeOptions::new()
+        .with_format(RecordFormat::RDW)
+        .with_codepage(options.codepage)
+        .with_preferred_zoned_encoding(options.preferred_zoned_encoding)
+        .with_float_format(options.float_format);
+    for emit_filler in [false, true] {
+        decode.emit_filler = emit_filler;
+        for mode in [JsonNumberMode::Lossless, JsonNumberMode::Native] {
+            decode.json_number_mode = mode;
+            if decode_record(schema, payload, &decode)
+                .is_ok_and(|record| record.get("fields") == Some(fields))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Require exactly one supplied view for every REDEFINES cluster (NORMATIVE).
@@ -2487,17 +2508,30 @@ fn redefines_clusters(fields: &[copybook_core::Field]) -> Vec<Vec<&copybook_core
     clusters
 }
 
-/// Validate ODO encoding constraints for direct `lib_api` encoding.
-fn validate_lib_api_odo_encoding(
+/// Validate each selected table independently. Concatenated level-01
+/// records can each declare an ODO table, even with the same bare name.
+fn validate_odo_tables(
     schema: &Schema,
+    fields: &[copybook_core::Field],
     scope: &JsonScope<'_>,
     options: &EncodeOptions,
 ) -> Result<()> {
-    // Only the last table in the layout is checked. `Schema::tail_odo` does not
-    // identify it: the name there can be shared, and a projection can drop it.
-    let Some(array_field) = last_odo_array(&schema.fields) else {
-        return Ok(());
-    };
+    for field in fields {
+        if matches!(field.occurs, Some(copybook_core::Occurs::ODO { .. })) {
+            validate_odo_table(schema, field, scope, options)?;
+        } else if !field.children.is_empty() {
+            validate_odo_tables(schema, &field.children, scope, options)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_odo_table(
+    schema: &Schema,
+    array_field: &copybook_core::Field,
+    scope: &JsonScope<'_>,
+    options: &EncodeOptions,
+) -> Result<()> {
     let Some(copybook_core::Occurs::ODO {
         min,
         max,
@@ -2611,6 +2645,12 @@ fn encode_fields_to_bytes(
     let scope = json
         .as_object()
         .map(|object| JsonScope::resolve(&schema.fields, object));
+    // Unchanged raw replay bypasses field encoding. Any rebuild, including
+    // an edit to a framed RDW capture, must obey the same view and ODO rules.
+    if let Some(scope) = &scope {
+        validate_redefines_views(&schema.fields, scope, 0)?;
+        validate_odo_tables(schema, &schema.fields, scope, options)?;
+    }
     let record_length = if options.format.is_variable() {
         scope
             .as_ref()
@@ -2653,10 +2693,7 @@ fn encode_fields_to_bytes(
 /// add zero-filled occurrences during a decode → encode round-trip. Preserve
 /// any fixed storage after a nested ODO group when calculating the length.
 fn rdw_record_length_for_json(schema: &Schema, scope: &JsonScope<'_>) -> Option<usize> {
-    let array_field = schema
-        .all_fields()
-        .into_iter()
-        .find(|field| matches!(field.occurs, Some(copybook_core::Occurs::ODO { .. })))?;
+    let array_field = last_odo_array(&schema.fields)?;
     let Some(copybook_core::Occurs::ODO { max, .. }) = array_field.occurs else {
         return None;
     };
@@ -2667,13 +2704,13 @@ fn rdw_record_length_for_json(schema: &Schema, scope: &JsonScope<'_>) -> Option<
         .checked_add(array_field.len.checked_mul(max)?)?;
     let maximum_array_end = usize::try_from(maximum_array_end).ok()?;
     let schema_length = usize::try_from(schema.lrecl_fixed?).ok()?;
-    let trailing_length = schema_length.checked_sub(maximum_array_end)?;
+    // Offsets are absolute. Trimming an earlier table would move or
+    // truncate a later level-01 record, even when that record is projected out.
+    if maximum_array_end != schema_length {
+        return None;
+    }
     let array = scope.find(&schema.fields, array_field)?.as_array()?;
-    let count = array.len();
-    let array_bytes = field_length.checked_mul(count)?;
-    field_offset
-        .checked_add(array_bytes)?
-        .checked_add(trailing_length)
+    field_offset.checked_add(field_length.checked_mul(array.len())?)
 }
 
 /// Fill text FILLER items with spaces, as the fields around them would be.
@@ -4012,15 +4049,11 @@ fn encode_zoned_decimal_field(
     )? {
         // Check BWZ policy: when field has BLANK WHEN ZERO and bwz_encode is enabled,
         // zero values are encoded as spaces instead of numeric zeros.
-        if field.blank_when_zero && options.bwz_encode {
-            let encoded = crate::numeric::encode_zoned_decimal_with_bwz(
-                &text,
-                spec.digits,
-                spec.scale,
-                spec.signed,
-                options.codepage,
-                options.bwz_encode,
-            )?;
+        if field.blank_when_zero
+            && crate::numeric::should_encode_as_blank_when_zero(&text, options.bwz_encode)
+        {
+            let encoded =
+                vec![crate::charset::space_byte(options.codepage); usize::from(spec.digits)];
             return write_encoded_field(field, &encoded, buffer, current_offset);
         }
 
@@ -4273,6 +4306,26 @@ fn with_fatal_record_index(error: Error, options: &DecodeOptions, summary: &RunS
     }
 }
 
+/// Called immediately after counting a failed record. Zero tolerates no
+/// errors, so it stops at the same point as a limit of one.
+fn stop_after_failure(summary: &RunSummary, strict: bool, limit: Option<u64>) -> bool {
+    strict || limit.is_some_and(|limit| summary.records_with_errors >= limit)
+}
+
+fn note_decode_failure(
+    summary: &mut RunSummary,
+    options: &DecodeOptions,
+    record_index: u64,
+    error: Error,
+) -> Result<()> {
+    summary.note_failure(record_index, &error);
+    telemetry::record_error(error.family_prefix());
+    if stop_after_failure(summary, options.strict_mode, options.max_errors) {
+        return Err(error.with_record(record_index));
+    }
+    Ok(())
+}
+
 fn process_fixed_records<R: Read, W: Write>(
     schema: &Schema,
     reader: R,
@@ -4323,11 +4376,7 @@ fn process_fixed_records<R: Read, W: Write>(
                 summary.records_processed += 1;
             }
             Err(error) => {
-                summary.note_failure(record_index, &error);
-                telemetry::record_error(error.family_prefix());
-                if options.strict_mode {
-                    return Err(error);
-                }
+                note_decode_failure(summary, options, record_index, error)?;
             }
         }
     }
@@ -4393,11 +4442,7 @@ fn process_text_records<R: Read, W: Write>(
                 summary.records_processed += 1;
             }
             Err(error) => {
-                summary.note_failure(record_index, &error);
-                telemetry::record_error(error.family_prefix());
-                if options.strict_mode {
-                    return Err(error);
-                }
+                note_decode_failure(summary, options, record_index, error)?;
             }
         }
     }
@@ -4439,15 +4484,24 @@ fn decode_worker_pool(
         max_window_size,
         move |work: DecodeWork, scratch: &mut crate::memory::ScratchBuffers| {
             let warning_count_before = warning_count();
-            let result = decode_record_with_scratch_and_raw(
+            // Count short RDW/VB payloads in input order alongside field
+            // errors. The reader may already be several records ahead.
+            let result = crate::file::rdw::validate_payload_length(
                 &schema,
-                &work.payload,
-                &options,
-                work.raw_data.as_deref(),
                 work.record_index,
-                Some(work.record_offset),
-                scratch,
-            );
+                work.payload.len(),
+            )
+            .and_then(|()| {
+                decode_record_with_scratch_and_raw(
+                    &schema,
+                    &work.payload,
+                    &options,
+                    work.raw_data.as_deref(),
+                    work.record_index,
+                    Some(work.record_offset),
+                    scratch,
+                )
+            });
             let warnings = warning_count().saturating_sub(warning_count_before);
             DecodeOutcome {
                 result,
@@ -4493,11 +4547,7 @@ fn process_decode_batch<W: Write>(
                 summary.records_processed += 1;
             }
             Err(error) => {
-                summary.note_failure(record_index, &error);
-                telemetry::record_error(error.family_prefix());
-                if options.strict_mode {
-                    first_error = Some(error);
-                }
+                first_error = note_decode_failure(summary, options, record_index, error).err();
             }
         }
     }
@@ -4635,11 +4685,7 @@ fn process_rdw_records<R: Read, W: Write>(
             record_index,
             rdw_record.payload.len(),
         ) {
-            summary.note_failure(record_index, &error);
-            telemetry::record_error(error.family_prefix());
-            if options.strict_mode {
-                return Err(error);
-            }
+            note_decode_failure(summary, options, record_index, error)?;
             continue;
         }
 
@@ -4659,11 +4705,7 @@ fn process_rdw_records<R: Read, W: Write>(
                 summary.records_processed += 1;
             }
             Err(error) => {
-                summary.note_failure(record_index, &error);
-                telemetry::record_error(error.family_prefix());
-                if options.strict_mode {
-                    return Err(error);
-                }
+                note_decode_failure(summary, options, record_index, error)?;
             }
         }
     }
@@ -4704,11 +4746,7 @@ fn process_vb_records<R: Read, W: Write>(
         if let Err(error) =
             crate::file::rdw::validate_payload_length(schema, record_index, vb_record.payload.len())
         {
-            summary.note_failure(record_index, &error);
-            telemetry::record_error(error.family_prefix());
-            if options.strict_mode {
-                return Err(error);
-            }
+            note_decode_failure(summary, options, record_index, error)?;
             continue;
         }
 
@@ -4728,11 +4766,7 @@ fn process_vb_records<R: Read, W: Write>(
                 summary.records_processed += 1;
             }
             Err(error) => {
-                summary.note_failure(record_index, &error);
-                telemetry::record_error(error.family_prefix());
-                if options.strict_mode {
-                    return Err(error);
-                }
+                note_decode_failure(summary, options, record_index, error)?;
             }
         }
     }
@@ -4798,24 +4832,6 @@ fn process_vb_records_parallel<R: Read, W: Write>(
         telemetry::record_read(record_bytes, options);
         if vb_record.rdw_reserved != 0 {
             increment_warning_counter();
-        }
-
-        if let Err(error) =
-            crate::file::rdw::validate_payload_length(schema, record_index, vb_record.payload.len())
-        {
-            summary.note_failure(record_index, &error);
-            telemetry::record_error(error.family_prefix());
-            if options.strict_mode {
-                let pending_result = if batch_len > 0 {
-                    process_decode_batch(&mut pool, batch_len, output, options, summary)
-                } else {
-                    Ok(())
-                };
-                let _ = pool.shutdown();
-                pending_result?;
-                return Err(error);
-            }
-            continue;
         }
 
         let full_raw_data = vb_raw_data(&vb_record, options.emit_raw);
@@ -4924,26 +4940,6 @@ fn process_rdw_records_parallel<R: Read, W: Write>(
         telemetry::record_read(record_bytes, options);
         if rdw_record.reserved() != 0 {
             increment_warning_counter();
-        }
-
-        if let Err(error) = crate::file::rdw::validate_payload_length(
-            schema,
-            record_index,
-            rdw_record.payload.len(),
-        ) {
-            summary.note_failure(record_index, &error);
-            telemetry::record_error(error.family_prefix());
-            if options.strict_mode {
-                let pending_result = if batch_len > 0 {
-                    process_decode_batch(&mut pool, batch_len, output, options, summary)
-                } else {
-                    Ok(())
-                };
-                let _ = pool.shutdown();
-                pending_result?;
-                return Err(error);
-            }
-            continue;
         }
 
         let full_raw_data = rdw_raw_data(&rdw_record, options.emit_raw);
@@ -5071,9 +5067,8 @@ fn process_encode_batch<W: Write>(
                 // `position` is batch-relative; report the record's absolute index.
                 summary.note_failure(records_before_batch + position as u64 + 1, &error);
                 telemetry::record_error(error.family_prefix());
-                if options.strict_mode {
-                    stop_after_error = true;
-                }
+                stop_after_error =
+                    stop_after_failure(summary, options.strict_mode, options.max_errors);
             }
         }
     }
@@ -5385,7 +5380,7 @@ fn process_encode_jsonl_sequential<R: BufRead, W: Write>(
             Err(error) => {
                 summary.note_failure(records_seen, &error);
                 telemetry::record_error(error.family_prefix());
-                if options.strict_mode {
+                if stop_after_failure(summary, options.strict_mode, options.max_errors) {
                     break;
                 }
             }

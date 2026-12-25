@@ -33,8 +33,16 @@ fn manifest_for(copybook: &str) -> ResolvedManifest {
 }
 
 fn manifest_under(copybook: &str, dialect: Dialect) -> ResolvedManifest {
+    let schema = parse_copybook(copybook).expect("copybook parses");
+    manifest_from_schema(copybook, schema, dialect)
+}
+
+fn manifest_from_schema(
+    copybook: &str,
+    mut schema: copybook_core::Schema,
+    dialect: Dialect,
+) -> ResolvedManifest {
     let bundle = SourceBundle::single("REC", copybook.as_bytes()).expect("bundle builds");
-    let mut schema = parse_copybook(copybook).expect("copybook parses");
     resolve_layout(&mut schema, dialect).expect("layout resolves");
     ResolvedManifest::generate(GenerateInputs {
         bundle: &bundle,
@@ -255,14 +263,34 @@ fn record_queries_find_the_odo_table_inside_a_later_filler_group() {
 
 /// N 0..1, then T X(3) one to three times at 1..10 and another T X(3) two to
 /// three times at 10..19, both at the path REC.FILLER.T.
-const TWIN_ODO_TABLES: &str = r"
+fn twin_odo_manifest(dialect: Dialect) -> anyhow::Result<ResolvedManifest> {
+    // The parser forbids new storage after an ODO. Exercise ambiguous paths
+    // via the programmatic schema API, starting with two equal-width tables.
+    let source = r"
        01 REC.
           05 N PIC 9(1).
           05 FILLER.
-             10 T PIC X(3) OCCURS 1 TO 3 TIMES DEPENDING ON N.
+             10 T PIC X(3) OCCURS 3 TIMES.
           05 FILLER.
              10 T PIC X(3) OCCURS 2 TO 3 TIMES DEPENDING ON N.
 ";
+    let mut schema = parse_copybook(source)?;
+    let Some(table) = schema
+        .fields
+        .iter_mut()
+        .flat_map(|record| &mut record.children)
+        .flat_map(|group| &mut group.children)
+        .find(|item| item.path == "REC.FILLER.T")
+    else {
+        anyhow::bail!("missing first table");
+    };
+    table.occurs = Some(copybook_core::Occurs::ODO {
+        min: 1,
+        max: 3,
+        counter_path: "N".to_owned(),
+    });
+    Ok(manifest_from_schema(source, schema, dialect))
+}
 
 /// Path, minimum, maximum, and tail flag of every ODO row.
 fn odo_rows(manifest: &ResolvedManifest) -> Vec<(&str, u32, u32, bool)> {
@@ -274,8 +302,8 @@ fn odo_rows(manifest: &ResolvedManifest) -> Vec<(&str, u32, u32, bool)> {
 }
 
 #[test]
-fn odo_tables_sharing_a_path_keep_their_own_bounds() {
-    let manifest = manifest_for(TWIN_ODO_TABLES);
+fn odo_tables_sharing_a_path_keep_their_own_bounds() -> anyhow::Result<()> {
+    let manifest = twin_odo_manifest(Dialect::Normative)?;
     assert_eq!(
         odo_rows(&manifest),
         [("REC.FILLER.T", 1, 3, false), ("REC.FILLER.T", 2, 3, true)]
@@ -298,11 +326,12 @@ fn odo_tables_sharing_a_path_keep_their_own_bounds() {
         assert_eq!(owner.occurrences[0].index, 1, "byte {byte}");
         assert_eq!(owner.occurrences[0].presence, presence, "byte {byte}");
     }
+    Ok(())
 }
 
 #[test]
-fn record_queries_refuse_odo_tables_sharing_a_path() {
-    let manifest = manifest_for(TWIN_ODO_TABLES);
+fn record_queries_refuse_odo_tables_sharing_a_path() -> anyhow::Result<()> {
+    let manifest = twin_odo_manifest(Dialect::Normative)?;
     let record = RecordPresence {
         odo_counts: vec![OdoCount {
             table_path: "REC.FILLER.T".to_owned(),
@@ -328,6 +357,7 @@ fn record_queries_refuse_odo_tables_sharing_a_path() {
             }
         );
     }
+    Ok(())
 }
 
 #[test]
@@ -448,7 +478,7 @@ fn tail_odo_table_is_listed_once_and_marked() {
 }
 
 #[test]
-fn tail_odo_minimum_follows_the_dialect() {
+fn tail_odo_minimum_follows_the_dialect() -> anyhow::Result<()> {
     use OccurrencePresence::{Guaranteed, Possible};
     // T starts at byte 1; its first occurrence is guaranteed only when the
     // minimum in effect is at least one.
@@ -481,11 +511,12 @@ fn tail_odo_minimum_follows_the_dialect() {
         let repetition = owner.repetition.as_ref().expect("repeats");
         assert_eq!(repetition.min_count, effective, "{case}");
     }
-    // The dialect governs the tail table only.
-    assert_eq!(
-        odo_rows(&manifest_under(TWIN_ODO_TABLES, Dialect::ZeroTolerant)),
-        [("REC.FILLER.T", 1, 3, false), ("REC.FILLER.T", 0, 3, true)]
+    // The effective minimum belongs to each table, including the non-tail one.
+    anyhow::ensure!(
+        odo_rows(&twin_odo_manifest(Dialect::ZeroTolerant)?)
+            == [("REC.FILLER.T", 0, 3, false), ("REC.FILLER.T", 0, 3, true)]
     );
+    Ok(())
 }
 
 #[test]

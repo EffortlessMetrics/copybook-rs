@@ -395,15 +395,16 @@ fn follow_links(path: &Path) -> PathBuf {
 }
 
 /// Create a temporary file in the directory of `target`, so that publishing it
-/// never crosses filesystems. It gets the permissions of any newly created
-/// file; the private default would make published outputs unreadable to others.
+/// never crosses filesystems. Keep replacements private until the existing
+/// file's permissions are applied. New outputs respect the process umask.
 fn temp_file_beside(target: &Path) -> io::Result<NamedTempFile> {
     let directory = target.parent().unwrap_or(Path::new("."));
     #[cfg(unix)]
-    return tempfile::Builder::new()
-        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666))
-        .tempfile_in(directory);
-    #[cfg(not(unix))]
+    if matches!(target.try_exists(), Ok(false)) {
+        return tempfile::Builder::new()
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666))
+            .tempfile_in(directory);
+    }
     NamedTempFile::new_in(directory)
 }
 

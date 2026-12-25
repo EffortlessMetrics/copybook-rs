@@ -1821,6 +1821,7 @@ fn ensure_sign_representable(decimal: &SmallDecimal, signed: bool) -> Result<()>
 ///
 /// # Errors
 /// Rejects invalid widths and values outside the declared picture.
+#[inline]
 pub fn decode_binary_decimal(
     data: &[u8],
     bits: u16,

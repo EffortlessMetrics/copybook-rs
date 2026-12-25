@@ -285,3 +285,18 @@ fn blank_when_zero_decides_on_the_numeric_value() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn blank_when_zero_preserves_zoned_override_for_nonzero_values() -> anyhow::Result<()> {
+    let schema = copybook_core::parse_copybook("01 N PIC 999 BLANK WHEN ZERO.")?;
+    let options = copybook_codec::EncodeOptions::new()
+        .with_codepage(copybook_codec::Codepage::CP037)
+        .with_bwz_encode(true)
+        .with_zoned_encoding_override(Some(copybook_codec::ZonedEncodingFormat::Ascii));
+    for (value, expected) in [("000", [0x40; 3]), ("123", *b"123")] {
+        let encoded =
+            copybook_codec::encode_record(&schema, &serde_json::json!({"N": value}), &options)?;
+        anyhow::ensure!(encoded == expected, "{value} encoded as {encoded:?}");
+    }
+    Ok(())
+}

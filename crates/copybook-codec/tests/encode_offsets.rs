@@ -182,7 +182,14 @@ fn redefines_view_is_written_to_its_own_occurs_element() {
 #[test]
 fn edited_redefines_view_changes_only_its_own_occurs_element() {
     let edited = replay_rdw(REDEFINES_IN_OCCURS, b"1111x2222y", |record| {
-        record["fields"]["T"][1]["B"] = json!("3333");
+        // Rebuilding an edited frame requires one non-null view in each
+        // occurrence. Keep A in the first and edit B in the second.
+        if let Some(table) = record.pointer_mut("/fields/T") {
+            *table = json!([
+                {"A": "1111", "B": null, "C": "x"},
+                {"A": null, "B": "3333", "C": "y"}
+            ]);
+        }
     });
     assert_eq!(edited, rdw(b"1111x3333y"));
 }

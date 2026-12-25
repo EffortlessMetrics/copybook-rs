@@ -133,13 +133,14 @@ fn test_schema_parse_with_comp3() {
 }
 
 #[test]
-fn test_schema_parse_with_binary() {
-    // Test parsing BINARY/COMP-4
-    let copybook = "01 BINARY-FIELD PIC S9(9) COMP-4.";
-    let schema = parse_copybook(copybook).expect("Should parse copybook");
-
-    assert_eq!(schema.all_fields().len(), 1);
-    assert_eq!(schema.all_fields()[0].name, "BINARY-FIELD");
+fn test_schema_parse_with_binary() -> anyhow::Result<()> {
+    let schema = parse_copybook("01 BINARY-FIELD PIC S9(9) BINARY.")?;
+    anyhow::ensure!(
+        schema
+            .find_field("BINARY-FIELD")
+            .is_some_and(|field| field.is_binary() && field.len == 4)
+    );
+    Ok(())
 }
 
 #[test]
@@ -246,15 +247,15 @@ fn test_schema_parse_invalid_odo_clause() {
 }
 
 #[test]
-fn test_schema_parse_with_comment() {
+fn test_schema_parse_with_comment() -> anyhow::Result<()> {
     // Test parsing with comments
     let copybook = r#"
-        * This is a comment
-        01  TEST-FIELD  PIC 9(5).  * End of line comment
+      * This is a comment
+        01  TEST-FIELD  PIC 9(5).  *> End of line comment
     "#;
-    let schema = parse_copybook(copybook).expect("Should parse copybook");
-
-    assert_eq!(schema.all_fields().len(), 1);
+    let schema = parse_copybook(copybook)?;
+    anyhow::ensure!(schema.all_fields().len() == 1 && schema.lrecl_fixed == Some(5));
+    Ok(())
 }
 
 #[test]

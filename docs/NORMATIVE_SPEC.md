@@ -70,36 +70,44 @@ PIC 9(3), input "123" → OK
 
 **Rule**: When encoding JSON with REDEFINES clusters, apply the following precedence:
 
-1. **Raw bytes** (if `--use-raw` and record-level `__raw_b64` present and values match canonical decode)
-2. **Single view** (if exactly one view under the cluster is non-null)
-3. **Error** (if multiple views are non-null → CBKE501_JSON_TYPE_MISMATCH)
+1. With `--use-raw` and a captured record, apply the replay rules below.
+2. For a field-based write, encode exactly one non-null view per cluster.
+3. Zero or multiple active views MUST fail with `CBKE501_JSON_TYPE_MISMATCH`.
 
 ### 2.2 Raw Byte Matching
 
-**Implementation**:
-- Decode raw bytes using current schema
-- Compare decoded values with JSON values
-- Use raw bytes only if values match exactly
-- Otherwise fall back to view-based encoding
+Use the canonical `raw_b64` value when present and fall back to the legacy
+`__raw_b64` key. The `raw_capture` marker records the framing.
+
+- For RDW output with `record+rdw`, validate the frame and compare its
+  decoded values with the JSON `fields` object under the same schema,
+  codepage and float format. A match MUST replay the entire frame, including
+  padding and unreported FILLER bytes. Changed fields require a fresh
+  field-based write under section 2.3. Unmarked legacy RDW data follows
+  this same rule.
+- For `record` captures and for fixed, text or VB output, raw bytes take
+  precedence over fields. Omit `--use-raw` to apply field edits. Framing
+  validation and configured output length bounds still apply.
 
 ### 2.3 View Selection
 
-**Implementation**:
-- Examine all fields in REDEFINES cluster
-- Count non-null JSON values
-- If count = 1: encode from that view
-- If count = 0: encode as zeros/spaces
-- If count > 1: error with cluster path in context
+Evaluate each REDEFINES cluster in its containing JSON object, including
+each OCCURS element separately. A view with a null value is inactive.
+Flattened children can still supply a group view, so remove their values
+as well when selecting a different view. Missing and conflicting views
+produce the same error code with the cluster path in the error context.
 
 **Example**:
 ```json
 {
   "FIELD_A": "123",
-  "FIELD_B": null,     // REDEFINES FIELD_A
-  "FIELD_C": "456"     // REDEFINES FIELD_A
+  "FIELD_B": null,
+  "FIELD_C": "456"
 }
-// Result: ERROR - multiple non-null views
 ```
+
+If FIELD_B and FIELD_C both redefine FIELD_A, this write fails because
+FIELD_A and FIELD_C are both active.
 
 **Rationale**: Prevents ambiguous writes that could corrupt data.
 
@@ -152,10 +160,11 @@ PIC 9(3), input "123" → OK
 **Rule**: `--use-raw` MUST preserve RDW reserved bytes when payload values match.
 
 **Implementation**:
-- Decode raw bytes to verify payload matches JSON
-- If match: use original RDW header verbatim
-- If mismatch: recompute length field, preserve reserved bytes
-- Always use big-endian length encoding
+- For `record+rdw`, compare the captured values under section 2.2.
+- Preserve the original frame verbatim on a match.
+- For an edited frame, recompute the big-endian payload length and keep
+  the original reserved bytes.
+- For payload-only `record` data, construct a fresh RDW with zero reserved bytes.
 
 ### 4.3 Length Recomputation
 
@@ -165,7 +174,7 @@ PIC 9(3), input "123" → OK
 - Calculate new payload length
 - Update bytes 0-1 with big-endian length
 - Preserve bytes 2-3 (reserved) from original
-- Emit warning if reserved bytes were non-zero
+- Apply the configured length bound to the resulting payload before writing it
 
 **Rationale**: Enables byte-identical round-trips while handling data modifications.
 
@@ -219,10 +228,11 @@ covered separately.
 **Rule**: FILLER fields (when emitted) MUST be named `_filler_<offset>`.
 
 **Implementation**:
-- Use zero-padded decimal byte offset
-- Format: `_filler_000123` for offset 123
-- Pad to 6 digits minimum
-- Include in output only when `--emit-filler` is specified
+- Use an eight-digit, zero-padded decimal byte offset, such as
+  `_filler_00000123` for offset 123.
+- Inside an OCCURS table use the first element's offset for each repeated key.
+- Emit the synthetic name only with `--emit-filler`. Named children of a
+  FILLER group can still appear without the group wrapper.
 
 **Rationale**: Provides deterministic, unique names for debugging and analysis.
 
@@ -361,7 +371,10 @@ Becomes: `05 LONG-FIELD-NAME PIC X(100).`
 
 **Implementation**:
 - Default: cp037 (US/Canada EBCDIC)
-- `ascii`: transparent 8-bit with ASCII overpunch (not Windows-1252)
+- `ascii` uses ASCII overpunch and preserves valid UTF-8 text bytes within
+  each field. On invalid UTF-8 the default `error` policy returns
+  `CBKC301_INVALID_EBCDIC_BYTE`. The `replace` and `skip` policies warn and
+  respectively substitute U+FFFD or omit each invalid sequence.
 - EBCDIC codepages: use static lookup tables
 - Binary fields: never apply character conversion
 

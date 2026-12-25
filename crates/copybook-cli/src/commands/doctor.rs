@@ -192,10 +192,9 @@ fn run_inner(
 /// return `false`; the diagnosis exit code is left to [`finish`], except
 /// that a failed write escalates a healthy verdict (see [`run_inner`]).
 ///
-/// The draft is a small text file for people to review and share, so it is
-/// written directly rather than through a private temporary file: a new file
-/// gets the usual umask permissions, and an overwrite keeps the target's mode
-/// and follows symlinks.
+/// A new draft gets the usual umask permissions. Replacing a draft preserves
+/// the target's mode and follows symlinks, but never truncates another hard
+/// link to that file (which might be an input).
 fn emit_drafted_profile(
     diagnosis: &Diagnosis,
     dialect_flag: Option<crate::DialectPreference>,
@@ -212,7 +211,7 @@ fn emit_drafted_profile(
     };
     let rendered = crate::profile_generate::render(&drafted);
     let written = if emission.overwrite {
-        std::fs::write(path, &rendered)
+        crate::utils::atomic_write(path, |file| file.write_all(rendered.as_bytes()))
     } else {
         write_new_file(path, rendered.as_bytes())
     };

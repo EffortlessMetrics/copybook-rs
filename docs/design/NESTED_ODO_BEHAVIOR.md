@@ -431,7 +431,7 @@ fn o6_odo_over_redefines_rejected_with_cbkp023() {
 
 ## JSON Stability Contract
 
-### O1-O4 (Supported Scenarios)
+### O1-O3 (Supported Scenarios)
 
 **JSON shape is stable** for:
 - Simple tail ODO → array of objects/scalars
@@ -452,7 +452,7 @@ fn o6_odo_over_redefines_rejected_with_cbkp023() {
 
 **Array length = `item_count` value** (clamped to min/max bounds per CBKS301/CBKS302 rules).
 
-### O5-O6 (Rejected Scenarios)
+### O4-O6 (Rejected Scenarios)
 
 **No JSON representation** - parsing fails before codec stage.
 
@@ -541,7 +541,7 @@ For Phase N1:
 For future phases:
 - **Follow IBM Enterprise COBOL semantics** where possible (industry standard)
 - **Provide escape hatches**: Pre-processing tools or normalization for unsupported patterns
-- **Maintain JSON stability**: No breaking changes to supported scenarios (O1-O4)
+- **Maintain JSON stability**: No breaking changes to supported scenarios (O1-O3)
 ## License
 
 Licensed under **AGPL-3.0-or-later**. See [LICENSE](../../LICENSE).

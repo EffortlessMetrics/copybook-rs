@@ -79,9 +79,15 @@ pub fn run(
         .with_float_format(options.float_format)
         .with_text_terminator(options.text_terminator);
 
-    // Both `--strict` and `--fail-fast` stop at the first bad record. A run that
-    // stopped early holds only a prefix of the data, so it
-    // must not replace an earlier complete output.
+    // A stopped run holds only a prefix of the data. Never publish it over
+    // an earlier complete file, even when the error limit exceeds one.
+    let stopped = |summary: &copybook::codec::RunSummary| {
+        summary.has_errors()
+            && (error_policy.strict_mode
+                || error_policy
+                    .max_errors
+                    .is_some_and(|limit| summary.records_with_errors >= limit))
+    };
     let Some((summary, write_to_stdout)) = run_with_output(
         input,
         output,
@@ -94,7 +100,7 @@ pub fn run(
                 options.execution_policy,
             )?)
         },
-        |summary| !(error_policy.strict_mode && summary.has_errors()),
+        |summary| !stopped(summary),
     )?
     else {
         return Ok(ExitCode::Ok);
@@ -128,7 +134,7 @@ pub fn run(
             first.error.code(),
         );
     }
-    if error_policy.strict_mode && summary.has_errors() && !write_to_stdout {
+    if stopped(&summary) && !write_to_stdout {
         failure_output.push_str("No output file was written.\n");
     }
     if !failure_output.is_empty() {
@@ -148,7 +154,7 @@ pub fn run(
             "Consider checking your input data format and copybook compatibility."
         )?;
         write_stderr_all(err_output.as_bytes())?;
-    } else if summary.records_with_errors > 0 && !error_policy.strict_mode {
+    } else if summary.records_with_errors > 0 && !stopped(&summary) {
         let mut err_output = String::new();
         err_output.push('\n');
         writeln!(
@@ -184,7 +190,11 @@ pub fn run(
         );
     }
 
-    info!("Encode completed successfully");
+    if stopped(&summary) {
+        write_stderr_all(b"Encoding stopped at the configured error limit.\n")?;
+    } else {
+        info!("Encode completed");
+    }
 
     // Return appropriate exit code based on normative specification
     Ok(determine_exit_code(&summary, ExitCode::Encode))

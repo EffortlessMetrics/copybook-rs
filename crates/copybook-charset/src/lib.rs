@@ -20,9 +20,9 @@
 //! - [`ebcdic_to_utf8`] — Decode an EBCDIC byte slice to a Rust `String`.
 //! - [`utf8_to_ebcdic`] — Encode a UTF-8 string into an EBCDIC byte vector.
 //!
-//! Both functions accept an [`UnmappablePolicy`] that controls behaviour when a
-//! character has no mapping in the target encoding (replace with a substitute
-//! character or return an error).
+//! [`ebcdic_to_utf8`] and [`utf8_to_ebcdic_with_policy`] accept an
+//! [`UnmappablePolicy`] for unmappable text. ASCII mode preserves UTF-8
+//! bytes and applies the same policy to malformed sequences on decode.
 
 mod codepage;
 mod zoned_sign;
@@ -336,13 +336,13 @@ fn get_ebcdic_table(codepage: Codepage) -> Option<&'static [u32; 256]> {
 /// ```
 ///
 /// # Errors
-/// Returns an error if the EBCDIC data contains invalid bytes that cannot be converted.
+/// Under [`UnmappablePolicy::Error`], returns an error for unmappable EBCDIC
+/// or invalid UTF-8 in an ASCII field.
 #[inline]
 #[must_use = "Handle the Result or propagate the error"]
 pub fn ebcdic_to_utf8(data: &[u8], codepage: Codepage, policy: UnmappablePolicy) -> Result<String> {
-    // ASCII pass-through mode (transparent 8-bit, not Windows-1252)
     if codepage == Codepage::ASCII {
-        return Ok(String::from_utf8_lossy(data).into_owned());
+        return decode_ascii(data, policy);
     }
 
     let table = get_ebcdic_table(codepage).ok_or_else(|| {
@@ -440,12 +440,35 @@ pub fn utf8_to_ebcdic(text: &str, codepage: Codepage) -> Result<Vec<u8>> {
     utf8_to_ebcdic_with_policy(text, codepage, UnmappablePolicy::Error)
 }
 
+/// The ASCII path carries UTF-8 without translation. A field boundary can
+/// cut a multibyte character, so validate each field independently.
+fn decode_ascii(data: &[u8], policy: UnmappablePolicy) -> Result<String> {
+    let invalid = match std::str::from_utf8(data) {
+        Ok(text) => return Ok(text.to_owned()),
+        Err(error) => error.valid_up_to(),
+    };
+    if policy == UnmappablePolicy::Error {
+        return Err(Error::new(
+            ErrorCode::CBKC301_INVALID_EBCDIC_BYTE,
+            format!("Invalid UTF-8 in ASCII field at byte offset {invalid}"),
+        ));
+    }
+    warn!(
+        offset = invalid,
+        ?policy,
+        "CBKC301_INVALID_EBCDIC_BYTE: Invalid UTF-8 in ASCII field"
+    );
+    if policy == UnmappablePolicy::Replace {
+        return Ok(String::from_utf8_lossy(data).into_owned());
+    }
+    Ok(data.utf8_chunks().map(|chunk| chunk.valid()).collect())
+}
+
 /// Convert UTF-8 string to EBCDIC bytes honoring an unmappable policy.
 ///
-/// `ASCII` stays transparent 8-bit pass-through under every policy,
-/// mirroring [`ebcdic_to_utf8`]: ASCII has no mapping table, so there is
-/// nothing to be unmappable against. For EBCDIC targets, `Error` rejects
-/// the first unmappable character, `Replace` substitutes `?` (`0x3F`) with
+/// `ASCII` preserves the input string's UTF-8 bytes under every policy.
+/// For EBCDIC targets, `Error` rejects
+/// the first unmappable character, `Replace` substitutes `?` (`0x6F`) with
 /// a warning, and `Skip` drops the character with a warning.
 ///
 /// # Examples
@@ -466,7 +489,7 @@ pub fn utf8_to_ebcdic_with_policy(
     codepage: Codepage,
     policy: UnmappablePolicy,
 ) -> Result<Vec<u8>> {
-    // ASCII pass-through mode (transparent 8-bit, not Windows-1252)
+    // Rust strings are valid UTF-8.
     if codepage == Codepage::ASCII {
         return Ok(text.as_bytes().to_vec());
     }
@@ -579,11 +602,20 @@ mod tests {
     }
 
     #[test]
-    fn test_ebcdic_to_utf8_ascii_passthrough_non_utf8() {
-        // Non-UTF8 bytes get replaced with U+FFFD via from_utf8_lossy
-        let data: &[u8] = &[0xFF, 0xFE];
-        let result = ebcdic_to_utf8(data, Codepage::ASCII, UnmappablePolicy::Error).unwrap();
-        assert!(result.contains('\u{FFFD}'));
+    fn test_ascii_policy_handles_incomplete_multibyte_tail() -> Result<()> {
+        let data = b"A\xc3\xa9\xe2\x82";
+        let decode = |policy| ebcdic_to_utf8(data, Codepage::ASCII, policy);
+        if !decode(UnmappablePolicy::Error).is_err_and(|e| {
+            e.code == ErrorCode::CBKC301_INVALID_EBCDIC_BYTE && e.message.contains("offset 3")
+        }) || decode(UnmappablePolicy::Replace)? != "Aé\u{fffd}"
+            || decode(UnmappablePolicy::Skip)? != "Aé"
+        {
+            return Err(Error::new(
+                ErrorCode::CBKI001_INVALID_STATE,
+                "ASCII policy did not preserve the valid multibyte prefix",
+            ));
+        }
+        Ok(())
     }
 
     #[test]

@@ -65,6 +65,19 @@ fn advise_and_compat_resolve_the_dialect_variable() {
 }
 
 #[test]
+fn compat_applies_the_dialect_variable_to_the_analyzed_layout() -> anyhow::Result<()> {
+    let dir = Workdir::new();
+    dir.write("c.cpy", "       01 REC.\n           05 CNT PIC 9(2).\n           05 T PIC X OCCURS 5 TO 9 DEPENDING ON CNT.\n");
+    let args = ["compat", "c.cpy", "c.cpy", "--format", "json"];
+    let env = dir.run_with_env(&args, &[("COPYBOOK_DIALECT", "0")]);
+    let zero = dir.run(&[&args[..], &["--dialect", "0"]].concat());
+    let normative = dir.run(&[&args[..], &["--dialect", "n"]].concat());
+    anyhow::ensure!(env.code == 0 && zero.code == 0 && normative.code == 0);
+    anyhow::ensure!(env.stdout == zero.stdout && env.stdout != normative.stdout);
+    Ok(())
+}
+
+#[test]
 fn list_features_needs_no_subcommand() {
     let dir = Workdir::new();
 

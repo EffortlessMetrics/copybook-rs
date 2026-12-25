@@ -24,7 +24,9 @@ let options = DecodeOptions::new()
     .with_codepage(Codepage::CP037)
     .with_json_number_mode(JsonNumberMode::Lossless);
 
-let json = decode_record(&schema, &vec![0x00; 4], &options)?;
+// Nine packed digits plus the positive sign nibble encode 1234567.89.
+let record_data = [0x12, 0x34, 0x56, 0x78, 0x9C];
+let json = decode_record(&schema, &record_data, &options)?;
 println!("{json}");
 ```
 
@@ -54,6 +56,7 @@ let options = DecodeOptions::new()
     .with_codepage(Codepage::CP037)
     .with_json_number_mode(JsonNumberMode::Lossless);
 
+let record_data = [0x12, 0x34, 0x56, 0x78, 0x9C];
 let mut scratch = ScratchBuffers::new();
 let json = decode_record_with_scratch(&schema, &record_data, &options, &mut scratch)?;
 ```
@@ -64,4 +67,4 @@ See [docs.rs/copybook-codec](https://docs.rs/copybook-codec).
 
 ## License
 
-Licensed under **AGPL-3.0-or-later**. See [LICENSE](../LICENSE).
+Licensed under **AGPL-3.0-or-later**. See [LICENSE](https://github.com/EffortlessMetrics/copybook-rs/blob/main/LICENSE).

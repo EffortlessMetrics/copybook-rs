@@ -31,7 +31,7 @@
 //! [`crate::advise::AssessmentStatus::Unknown`], never rendered as certainty.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -116,20 +116,19 @@ pub fn derive_verdict(statuses: &[AssessmentStatus]) -> Verdict {
 // ---------------------------------------------------------------------------
 
 /// Severity rank for change comparison: higher is worse on the evaluated
-/// path. `NotApplicable` never participates in a comparison (see
-/// [`compare_assessments`]).
+/// path. An absent scenario imposes no restrictions, just like a supported
+/// one. Adding a limitation is a regression and removing it is not.
 #[must_use]
 #[inline]
 pub const fn status_rank(status: AssessmentStatus) -> u8 {
     match status {
-        AssessmentStatus::Supported => 0,
+        AssessmentStatus::Supported | AssessmentStatus::NotApplicable => 0,
         AssessmentStatus::Limited => 1,
         AssessmentStatus::Beta => 2,
         AssessmentStatus::Unknown => 3,
         AssessmentStatus::Rejected => 4,
         AssessmentStatus::Invalid => 5,
         AssessmentStatus::ToolFailure => 6,
-        AssessmentStatus::NotApplicable => 7,
     }
 }
 
@@ -146,14 +145,11 @@ pub struct ScenarioChange {
 }
 
 impl ScenarioChange {
-    /// True when the head outcome is worse than the base outcome. A newly
-    /// appearing refusal (`NotApplicable` to rejected/invalid/failure) is a
-    /// regression even though `NotApplicable` ranks lowest: the head
-    /// copybook fails somewhere the base never reached.
+    /// True when the head worsens an outcome or introduces a new restriction.
     #[must_use]
     #[inline]
     pub const fn is_regression(&self) -> bool {
-        status_rank(self.head) > status_rank(self.base) || self.is_breaking()
+        status_rank(self.head) > status_rank(self.base)
     }
 
     /// True when the head outcome newly refuses input the base accepted.
@@ -180,7 +176,6 @@ pub fn compare_assessments(
     base: &[ScenarioAssessment],
     head: &[ScenarioAssessment],
 ) -> Vec<ScenarioChange> {
-    use std::collections::BTreeMap;
     let mut base_by_id: BTreeMap<&str, AssessmentStatus> = BTreeMap::new();
     for item in base {
         base_by_id.insert(item.scenario_id.as_str(), item.status);
@@ -539,12 +534,14 @@ pub enum ConstructKind {
     /// `SIGN SEPARATE` zoned fields map to [`ConstructKind::SignedZoned`]
     /// and [`ConstructKind::SignSeparate`] instead.
     DisplayNumeric,
-    /// Binary integer (`COMP`, #980 second family). Big-endian per
-    /// mainframe convention; see the ledger row for the covered widths.
+    /// Big-endian binary coefficient (`COMP`, #980 second family) with or
+    /// without an implied decimal point.
     BinaryInt,
     /// Packed decimal (`COMP-3`, #980 second family), signed, scaled, and
     /// unsigned with mainframe sign-nibble conventions.
     PackedDecimal,
+    /// Packed decimal with a known total number of digits, including scale.
+    PackedDecimalDigits(u16),
     /// Signed and/or scaled zoned decimal without `SIGN SEPARATE`
     /// (`PIC S9`, `V`-scaled, #980 third family). Overpunch sign encoding
     /// per EBCDIC/ASCII zone conventions; see the ledger row for the
@@ -658,11 +655,12 @@ pub fn assessment_for_status(status: crate::SupportStatus) -> AssessmentStatus {
 /// [`Verdict::PartialUnknown`], a caller-reported parse failure yields one
 /// `Invalid` assessment, and unmapped constructs yield `Unknown` with
 /// guidance. Scenario IDs are ledger IDs where a row exists, otherwise
-/// `matrix:<feature-id>`.
+/// `matrix:<feature-id>`. Each scenario contributes one row, with bounded
+/// construct references, even when hundreds of fields use the same feature.
 #[inline]
 #[must_use]
 pub fn analyze(input: &AdviseInput) -> AdviseResult {
-    let mut assessments = Vec::new();
+    let mut assessments = BTreeMap::new();
     let mut evidence_dropped = 0usize;
     if let Some(parse_error) = input.parse_error.as_deref() {
         let mut item = ScenarioAssessment::bounded("unparsed", AssessmentStatus::Invalid, "stable");
@@ -670,18 +668,28 @@ pub fn analyze(input: &AdviseInput) -> AdviseResult {
         item.set_next_action(format!(
             "Fix the reported parse error, then re-run: {parse_error}"
         ));
-        assessments.push(item);
+        assessments.insert("unparsed", item);
     }
     for construct in &input.constructs {
-        assessments.push(assess_construct(
-            construct,
-            &input.options,
-            &mut evidence_dropped,
-        ));
+        // The resolution gives each distinct outcome its own scenario ID.
+        // Collect ledger evidence once and count excess field references as
+        // dropped evidence, never as missing scenario assessments.
+        let resolved = resolve_assessment(&construct.kind, &input.options);
+        let item = assessments.entry(resolved.scenario_id).or_insert_with(|| {
+            assess_construct(
+                &construct.kind,
+                resolved,
+                &input.options,
+                &mut evidence_dropped,
+            )
+        });
+        if !item.push_evidence(format!("construct:{}", construct.detail)) {
+            evidence_dropped += 1;
+        }
     }
     let mut result = AdviseResult::bounded(
         input.options.clone(),
-        assessments,
+        assessments.into_values().collect(),
         evidence_dropped,
         RedactionState::locked_down(),
         input.tool_version.clone(),
@@ -713,11 +721,11 @@ struct ResolvedAssessment {
 /// from evidence authority (ledger `path::test` refs): a field name is never
 /// emitted as proof.
 fn assess_construct(
-    construct: &AdviseConstruct,
+    kind: &ConstructKind,
+    resolved: ResolvedAssessment,
     options: &EffectiveOptions,
     evidence_dropped: &mut usize,
 ) -> ScenarioAssessment {
-    let resolved = resolve_assessment(&construct.kind, options);
     let mut item =
         ScenarioAssessment::bounded(resolved.scenario_id, resolved.status, resolved.stability);
     item.record_formats = vec![options.format.clone()];
@@ -733,14 +741,7 @@ fn assess_construct(
             *evidence_dropped += 1;
         }
     }
-    if !item.push_evidence(format!("construct:{}", construct.detail)) {
-        *evidence_dropped += 1;
-    }
-    item.set_next_action(next_action_for(
-        &construct.kind,
-        resolved.scenario_id,
-        options,
-    ));
+    item.set_next_action(next_action_for(kind, resolved.scenario_id, options));
     item
 }
 
@@ -801,10 +802,19 @@ fn resolve_assessment(kind: &ConstructKind, options: &EffectiveOptions) -> Resol
         ConstructKind::BinaryInt => row_for_format(
             "struct.field.binary_int",
             "matrix:binary-int",
-            "COMP binary integers",
+            "COMP binary fields",
             options,
         ),
-        ConstructKind::PackedDecimal => row_for_format(
+        ConstructKind::PackedDecimalDigits(19..) => ResolvedAssessment {
+            scenario_id: "matrix:packed-decimal-precision",
+            status: AssessmentStatus::Rejected,
+            stability: "stable",
+            layers: &[AffectedLayer::Decode, AffectedLayer::Encode],
+            evidence: &[],
+            error_identity: Some("CBKD401_COMP3_INVALID_NIBBLE"),
+            note: Cow::Borrowed("COMP-3 supports at most 18 digits, including fractional digits."),
+        },
+        ConstructKind::PackedDecimal | ConstructKind::PackedDecimalDigits(_) => row_for_format(
             "struct.field.packed_decimal",
             "matrix:packed-decimal",
             "COMP-3 packed decimals",
@@ -822,29 +832,42 @@ fn resolve_assessment(kind: &ConstructKind, options: &EffectiveOptions) -> Resol
         | ConstructKind::EditedPic
         | ConstructKind::Comp1Comp2
         | ConstructKind::SignSeparate
-        | ConstructKind::Unmapped => {
-            let (scenario_id, feature_id, fixed, error_identity, note) = construct_plan(kind);
-            let (status, stability) = match fixed {
-                Some(status) => (status, "stable"),
-                None if feature_id == "none" => (AssessmentStatus::Unknown, "stable"),
-                None => match crate::find_feature(feature_id) {
-                    Some(feature) => (
-                        assessment_for_status(feature.status),
-                        stability_for(feature.status),
-                    ),
-                    None => (AssessmentStatus::Unknown, "stable"),
-                },
-            };
-            ResolvedAssessment {
-                scenario_id,
-                status,
-                stability,
-                layers: &[],
-                evidence: &[],
-                error_identity,
-                note: Cow::Borrowed(note),
-            }
-        }
+        | ConstructKind::Unmapped => matrix_assessment(kind, options),
+    }
+}
+
+fn matrix_assessment(kind: &ConstructKind, options: &EffectiveOptions) -> ResolvedAssessment {
+    let (scenario_id, feature_id, fixed, error_identity, note) = construct_plan(kind);
+    // The feature matrix describes the fixed and RDW paths. Its
+    // general feature status supplies no proof for a new framing.
+    let format = options.format.as_str();
+    if !matches!(kind, ConstructKind::Unmapped)
+        && !projection_for(scenario_id).map_or_else(
+            || matches!(format, "fixed" | "rdw"),
+            |row| row.formats.contains(&format),
+        )
+    {
+        return unevaluated_format(scenario_id, scenario_id, options);
+    }
+    let (status, stability) = match fixed {
+        Some(status) => (status, "stable"),
+        None if feature_id == "none" => (AssessmentStatus::Unknown, "stable"),
+        None => match crate::find_feature(feature_id) {
+            Some(feature) => (
+                assessment_for_status(feature.status),
+                stability_for(feature.status),
+            ),
+            None => (AssessmentStatus::Unknown, "stable"),
+        },
+    };
+    ResolvedAssessment {
+        scenario_id,
+        status,
+        stability,
+        layers: &[],
+        evidence: &[],
+        error_identity,
+        note: Cow::Borrowed(note),
     }
 }
 
@@ -863,6 +886,14 @@ fn row_for_format(
     if applicable {
         return row_assessment(id, None, None);
     }
+    unevaluated_format(fallback_id, family, options)
+}
+
+fn unevaluated_format(
+    fallback_id: &'static str,
+    family: &'static str,
+    options: &EffectiveOptions,
+) -> ResolvedAssessment {
     ResolvedAssessment {
         scenario_id: fallback_id,
         status: AssessmentStatus::Unknown,
@@ -938,6 +969,7 @@ fn construct_plan(
         | ConstructKind::DisplayNumeric
         | ConstructKind::BinaryInt
         | ConstructKind::PackedDecimal
+        | ConstructKind::PackedDecimalDigits(_)
         | ConstructKind::SignedZoned
         | ConstructKind::Unmapped => ("unmapped", "none", None, None, ""),
         ConstructKind::Renames => (
@@ -1266,9 +1298,8 @@ mod tests {
             .collect();
         assert_eq!(by_id["struct.odo.tail_fixed"], AssessmentStatus::Supported);
         assert_eq!(by_id["struct.odo.not_tail"], AssessmentStatus::Rejected);
-        // #978: the ledger rejects nested ODO by design (the supported O1-O4
-        // subset has no row), so scenario authority overrides the coarse
-        // matrix Partial that previously rendered as Limited.
+        // #978: nested ODO is rejected even though the coarse matrix
+        // includes supported tail cases.
         assert_eq!(by_id["struct.odo.nested"], AssessmentStatus::Rejected);
         assert_eq!(by_id["struct.renames.r1_r3"], AssessmentStatus::Limited);
         assert_eq!(
@@ -1415,7 +1446,7 @@ mod tests {
         );
         assert_eq!(nested.error_identity.as_deref(), Some("CBKP022_NESTED_ODO"));
         assert!(
-            nested.limitation_or_remediation.contains("O1-O4"),
+            nested.limitation_or_remediation.contains("O1-O3"),
             "nested note must carry the ledger caveat, got: {}",
             nested.limitation_or_remediation
         );
@@ -1747,6 +1778,26 @@ mod tests {
         assert_eq!(changes.len(), 1);
         assert!(!changes[0].is_regression());
         assert!(!changes[0].is_breaking());
+    }
+
+    #[test]
+    fn compat_any_counts_new_limits_and_ignores_removals() -> Result<(), &'static str> {
+        use AssessmentStatus::{Beta, Limited, NotApplicable, Supported, Unknown};
+        for status in [Supported, Limited, Beta, Unknown] {
+            let mut change = ScenarioChange {
+                scenario_id: "test".into(),
+                base: NotApplicable,
+                head: status,
+            };
+            if change.is_regression() != (status != Supported) || change.is_breaking() {
+                return Err("incorrect policy for a new assessment");
+            }
+            std::mem::swap(&mut change.base, &mut change.head);
+            if change.is_regression() || change.is_breaking() {
+                return Err("dropping an assessment cannot introduce a restriction");
+            }
+        }
+        Ok(())
     }
 
     #[test]

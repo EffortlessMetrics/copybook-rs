@@ -90,19 +90,21 @@ proptest! {
 
     #[test]
     fn prop_pic_decimal_produces_correct_size(
-        int_digits in 1usize..=10,
+        int_digits in 0usize..=10,
         dec_digits in 1usize..=4
     ) {
-        let pic = format!("9({})V9({})", int_digits, dec_digits);
-        let copybook = format!("01 FIELD PIC {}.", pic);
-        let schema = parse_copybook(&copybook).expect("Failed to parse copybook");
-
-        if let Some(field) = schema.fields.first() {
-            let expected_size = int_digits + dec_digits;
-            prop_assert_eq!(field.len as usize, expected_size,
-                "PIC 9({})V9({}) should produce field size {}",
-                int_digits, dec_digits, expected_size);
-        }
+        let pic = if int_digits == 0 {
+            format!("V{}", "9".repeat(dec_digits))
+        } else {
+            format!("9({int_digits})V9({dec_digits})")
+        };
+        let schema = parse_copybook(&format!("01 FIELD PIC {pic}."))
+            .map_err(|error| TestCaseError::fail(error.to_string()))?;
+        let field = schema.fields.first()
+            .ok_or_else(|| TestCaseError::fail(format!("PIC {pic} lost its field")))?;
+        prop_assert_eq!(field.len as usize, int_digits + dec_digits, "PIC {}", pic);
+        prop_assert!(matches!(field.kind, FieldKind::ZonedDecimal { scale, .. }
+            if usize::try_from(scale) == Ok(dec_digits)), "incorrect scale for PIC {}", pic);
     }
 }
 
@@ -408,7 +410,9 @@ proptest! {
             Just("X(0)"),
             Just("S"),
             Just("A(1)"),
-            Just("V9"),
+            Just("V"),
+            Just("VX"),
+            Just("V9V9"),
         ].prop_map(|s| s.to_string())
     ) {
         let copybook = format!("01 FIELD PIC {}.", invalid_pic);

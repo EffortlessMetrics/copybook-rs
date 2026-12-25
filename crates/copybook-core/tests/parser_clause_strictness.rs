@@ -66,6 +66,7 @@ fn unsupported_usage_is_rejected_wherever_it_appears() {
         "comp-5",
     ] {
         for entry in [
+            format!("PIC S9(4) {usage}"),
             format!("PIC S9(4)\n   {usage}"),
             format!("{usage} PIC S9(4)"),
             format!("PIC S9(4) OCCURS 3 TIMES {usage}"),

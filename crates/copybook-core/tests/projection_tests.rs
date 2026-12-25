@@ -7,6 +7,31 @@
 use copybook_core::{ErrorCode, parse_copybook, project_schema};
 
 #[test]
+fn projection_requires_a_path_for_ambiguous_short_names() -> anyhow::Result<()> {
+    let schema = parse_copybook("01 R. 05 A. 10 ID PIC X. 05 B. 10 ID PIC X.")?;
+    let error = project_schema(&schema, &["id".into()])
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("ambiguous ID was accepted"))?;
+    anyhow::ensure!(error.code == ErrorCode::CBKS703_PROJECTION_FIELD_NOT_FOUND);
+    anyhow::ensure!(error.message.contains("R.A.ID") && error.message.contains("R.B.ID"));
+    let right = project_schema(&schema, &["R.B.ID".into()])?;
+    anyhow::ensure!(right.find_field("R.B.ID").is_some() && right.find_field("R.A").is_none());
+    Ok(())
+}
+
+#[test]
+fn projection_uses_the_counter_in_the_array_scope() -> anyhow::Result<()> {
+    let schema = parse_copybook(
+        "01 R.\n 05 A.\n  10 N PIC 9.\n 05 B.\n  10 N PIC 9.\n  10 ROWS OCCURS 1 TO 4 DEPENDING ON N.\n   15 ITEM PIC X.",
+    )?;
+    let projected = project_schema(&schema, &["ITEM".into()])?;
+    anyhow::ensure!(projected.find_field("R.B.N").is_some());
+    anyhow::ensure!(projected.find_field("R.A").is_none());
+    anyhow::ensure!(projected.find_field("R.B.ROWS.ITEM").is_some());
+    Ok(())
+}
+
+#[test]
 fn test_projection_simple_field_selection() {
     let copybook = r#"
         01  CUSTOMER-RECORD.

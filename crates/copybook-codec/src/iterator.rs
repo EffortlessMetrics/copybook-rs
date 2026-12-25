@@ -635,7 +635,8 @@ impl<R: Read> RecordIterator<R> {
     /// Returns `CBKF221_RDW_UNDERFLOW` on a truncated header or payload,
     /// `CBKR211_RDW_RESERVED_NONZERO` when the policy enforces reserved
     /// bytes and the header reserved bytes are non-zero,
-    /// `CBKF104_RDW_SUSPECT_ASCII` when the length bytes are ASCII digits, and
+    /// `CBKF104_RDW_SUSPECT_ASCII` on an all-digit header or a digit-like
+    /// length followed by a truncated payload, and
     /// `CBKF226_RECORD_BOUND_EXCEEDED` when the declared payload exceeds
     /// the reviewed record bound.
     #[inline]
@@ -700,15 +701,13 @@ impl<R: Read> RecordIterator<R> {
             );
         }
 
-        // Digit length bytes mean the header went through a text transfer.
-        // Same position and identity as `RDWRecordReader`.
-        if header.looks_ascii_corrupt() {
-            return Err(Error::new(
+        // Digit pairs are legal binary lengths. As in RDWRecordReader,
+        // reject only an all-digit header or a missing declared payload.
+        let suspect_length = header.looks_ascii_corrupt();
+        let ascii_error = || {
+            Error::new(
                 ErrorCode::CBKF104_RDW_SUSPECT_ASCII,
-                format!(
-                    "RDW appears to be ASCII-corrupted: {:02X} {:02X} {:02X} {:02X}",
-                    rdw_header[0], rdw_header[1], rdw_header[2], rdw_header[3]
-                ),
+                format!("RDW appears to be ASCII-corrupted: {rdw_header:02X?}"),
             )
             .with_context(ErrorContext {
                 record_index: Some(*record_index + 1),
@@ -716,7 +715,10 @@ impl<R: Read> RecordIterator<R> {
                 byte_offset: Some(0),
                 line_number: None,
                 details: Some("Suspected ASCII transfer corruption".to_string()),
-            }));
+            })
+        };
+        if suspect_length && reserved.to_be_bytes().iter().all(u8::is_ascii_digit) {
+            return Err(ascii_error());
         }
 
         // Reject an over-cap declared payload before any allocation.
@@ -749,6 +751,9 @@ impl<R: Read> RecordIterator<R> {
                 *raw_data_with_header = Some(framed);
                 *record_index += 1;
                 Ok(Some(buffer.clone()))
+            }
+            Err(error) if suspect_length && error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                Err(ascii_error())
             }
             Err(error) => Err(Self::rdw_payload_read_error_for(
                 *record_index,

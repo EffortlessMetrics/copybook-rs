@@ -76,17 +76,14 @@ fn test_column_7_continuation() -> TestResult {
 
 #[test]
 fn test_continuation_whitespace_handling() -> TestResult {
-    // Implementation currently normalizes the continuation spacing for the field name.
-    let with_spaces = r"       01 FIELD-WITH-SPACES
-      -      AND-MORE-SPACES PIC X(10).
-";
-
-    let schema = parse_copybook(with_spaces)?;
-    let record = schema
-        .fields
-        .first()
-        .context("continued field should be present")?;
-    assert_eq!(record.name, "FIELD-WITH-SPACES");
+    // A space before the continuation separates words. A spare word cannot
+    // silently disappear from the data entry.
+    let with_spaces = "       01 FIELD-WITH-SPACES    \n      -      AND-MORE-SPACES PIC X(10).";
+    let error = parse_copybook(with_spaces)
+        .err()
+        .context("unexpected word was silently dropped")?;
+    anyhow::ensure!(error.code == ErrorCode::CBKP011_UNSUPPORTED_CLAUSE);
+    anyhow::ensure!(error.message.contains("AND-MORE-SPACES"));
     Ok(())
 }
 
@@ -138,31 +135,31 @@ fn test_inline_comment_handling() -> TestResult {
 
 #[test]
 fn test_edited_pic_error_detection() -> TestResult {
-    // Edited PIC handling is partially supported in the parser
-    let edited_pics = vec![
-        ("01 FIELD1 PIC ZZ9.99.", false),     // Z for zero suppression
-        ("01 FIELD2 PIC 999/99/99.", true),   // / for insertion
-        ("01 FIELD3 PIC 999,999.99.", false), // , for insertion
-        ("01 FIELD4 PIC $999.99.", false),    // $ for currency
-        ("01 FIELD5 PIC +999.99.", false),    // + for sign
-        ("01 FIELD6 PIC -999.99.", false),    // - for sign
-        ("01 FIELD7 PIC 999.99CR.", false),   // CR for credit
-        ("01 FIELD8 PIC 999.99DB.", false),   // DB for debit
-    ];
-
-    for (edited_pic, should_parse) in edited_pics {
-        let result = parse_copybook(edited_pic);
-        if should_parse {
-            result.with_context(|| format!("Should parse for: {edited_pic}"))?;
-        } else {
-            let Err(error) = result else {
-                bail!("Should fail for: {edited_pic}");
-            };
-            assert!(matches!(
-                error.code,
-                ErrorCode::CBKP051_UNSUPPORTED_EDITED_PIC | ErrorCode::CBKP001_SYNTAX
-            ));
-        }
+    // A leading S is not a supported sign-edit symbol. The corresponding
+    // unsigned or explicitly edited picture still carries its full width.
+    for pic in [
+        "ZZ9.99",
+        "999/99/99",
+        "999,999.99",
+        "$999.99",
+        "+999.99",
+        "-999.99",
+        "999.99CR",
+        "999.99DB",
+    ] {
+        let schema = parse_copybook(&format!("01 FIELD1 PIC {pic}."))?;
+        anyhow::ensure!(
+            schema.lrecl_fixed == Some(u32::try_from(pic.len())?),
+            "{pic}"
+        );
+        let invalid = format!("01 FIELD1 PIC S{pic}.");
+        let error = parse_copybook(&invalid)
+            .err()
+            .with_context(|| invalid.clone())?;
+        anyhow::ensure!(
+            error.code == ErrorCode::CBKP101_INVALID_PIC,
+            "{invalid}: {error}"
+        );
     }
     Ok(())
 }

@@ -42,6 +42,8 @@ struct CompatReport {
     head_fingerprint: Option<String>,
     changes: Vec<CompatChange>,
     schema_breaking: bool,
+    base_lrecl: Option<u32>,
+    head_lrecl: Option<u32>,
     schema_changes: Vec<CompatSchemaChange>,
 }
 
@@ -278,6 +280,8 @@ fn render(
                     })
                     .collect(),
                 schema_breaking,
+                base_lrecl: schema_diff.and_then(|diff| diff.base_lrecl),
+                head_lrecl: schema_diff.and_then(|diff| diff.head_lrecl),
                 schema_changes,
             };
             let mut rendered = serde_json::to_string_pretty(&report)

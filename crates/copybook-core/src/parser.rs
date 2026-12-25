@@ -911,32 +911,24 @@ impl Parser {
                     self.advance();
                 }
                 Token::Period => {
-                    // Period could be decimal point or sentence terminator.
-                    // Only treat as decimal point if:
-                    // 1. On the same line as the PIC start
-                    // 2. The last part is NOT a closing paren (e.g., `PIC X(20).` → terminator)
-                    // 3. Something follows on the same line that looks like more PIC
-                    let t = token.clone();
-                    let last_is_rparen = pic_parts
-                        .last()
-                        .is_some_and(|s| s == ")" || s.ends_with(')'));
-                    if !last_is_rparen
-                        && t.line == token_line
+                    // A decimal point touches the picture on both sides, even
+                    // after a repetition count. A separator before the next
+                    // entry (including a single-digit level) ends the picture.
+                    if previous_pic_end == Some(token.span.start)
                         && let Some(next) = self.peek_next()
-                    {
-                        let is_pic_continuation = matches!(
+                        && token.span.end == next.span.start
+                        && matches!(
                             next.token,
                             Token::Number(_)
                                 | Token::PicClause(_)
                                 | Token::EditedPic(_)
                                 | Token::Identifier(_)
-                        );
-                        if next.line == token_line && is_pic_continuation {
-                            previous_pic_end = Some(token.span.end);
-                            pic_parts.push(".".to_string());
-                            self.advance();
-                            continue;
-                        }
+                        )
+                    {
+                        previous_pic_end = Some(token.span.end);
+                        pic_parts.push(".".to_string());
+                        self.advance();
+                        continue;
                     }
                     break;
                 }
@@ -951,6 +943,7 @@ impl Parser {
                         break;
                     }
                 }
+                Token::Identifier(id) if Self::is_clause_word(id) => break,
                 Token::Identifier(id) if id.starts_with('V') || id.starts_with('v') => {
                     previous_pic_end = Some(token.span.end);
                     pic_parts.push(id.clone());
@@ -983,10 +976,7 @@ impl Parser {
         let unconsumed_pic_token = self.current_token().is_some_and(|token| {
             token.line == token_line
                 && match &token.token {
-                    Token::Identifier(id) => {
-                        let id = id.to_ascii_uppercase();
-                        id != "JUSTIFIED" && id != "JUST"
-                    }
+                    Token::Identifier(id) => !Self::is_clause_word(id),
                     Token::PicClause(_) | Token::EditedPic(_) | Token::Number(_) => true,
                     _ => false,
                 }

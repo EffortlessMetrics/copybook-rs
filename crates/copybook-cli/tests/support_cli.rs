@@ -612,7 +612,7 @@ fn support_advise_numeric_fields_are_supported() {
 }
 
 #[test]
-fn support_advise_signed_zoned_fields_are_supported() {
+fn support_advise_signed_zoned_fields_are_supported() -> anyhow::Result<()> {
     // #980 third family: signed overpunch and V-scaled zoned fields in one
     // copybook resolve to the signed-zoned ledger row with evidence and an
     // explicit overpunch convention plus the copybook-only limit.
@@ -635,9 +635,15 @@ fn support_advise_signed_zoned_fields_are_supported() {
         .expect("support --advise --format json should emit valid JSON");
     assert_eq!(value["verdict"], "supported");
     let scenarios = value["scenarios"].as_array().cloned().unwrap_or_default();
-    assert_eq!(scenarios.len(), 2);
+    anyhow::ensure!(scenarios.len() == 1);
     for scenario in &scenarios {
         assert_eq!(scenario["scenario_id"], "struct.field.signed_zoned");
+        let refs = scenario["evidence_refs"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        anyhow::ensure!(refs.iter().any(|value| value == "construct:REC.BAL"));
+        anyhow::ensure!(refs.iter().any(|value| value == "construct:REC.AMT"));
         assert_eq!(scenario["status"], "supported");
         assert!(
             !scenario["evidence_refs"]
@@ -658,6 +664,7 @@ fn support_advise_signed_zoned_fields_are_supported() {
             "row must state its limit, got: {scenario}"
         );
     }
+    Ok(())
 }
 
 #[test]

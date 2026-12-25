@@ -17,7 +17,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! copybook-audit = "0.5"
+//! copybook-audit = "0.9"
 //! ```
 //!
 //! **Performance Note**: Keep this dependency out of hot paths unless you require

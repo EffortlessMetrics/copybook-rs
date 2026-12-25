@@ -252,20 +252,17 @@ fn emit_profile(dir: &Scratch, target: &str, extra: &[&str]) -> Assert {
 }
 
 #[test]
-fn overwriting_a_profile_updates_the_file_in_place() {
+fn overwriting_a_profile_preserves_input_under_a_second_hard_link() -> anyhow::Result<()> {
     let dir = Scratch::new();
-    let target = dir.file("t.toml", "# old\n".repeat(1000));
-    std::fs::hard_link(&target, dir.path("alias.toml")).expect("hard link");
+    let input = dir.file("t.bin", b"HELLOWORLD");
+    std::fs::hard_link(&input, dir.path("t.toml"))?;
 
     emit_profile(&dir, "t.toml", &["--overwrite-profile"]).code(0);
 
-    let drafted = std::fs::read_to_string(&target).unwrap();
-    assert!(!drafted.contains("# old"), "{drafted}");
-    // A rename would have left the other name on the old contents.
-    assert_eq!(
-        std::fs::read_to_string(dir.path("alias.toml")).unwrap(),
-        drafted
-    );
+    let drafted = std::fs::read_to_string(dir.path("t.toml"))?;
+    anyhow::ensure!(drafted.contains("maximum_record_length = 5"), "{drafted}");
+    anyhow::ensure!(std::fs::read(input)? == b"HELLOWORLD");
+    Ok(())
 }
 
 #[cfg(unix)]

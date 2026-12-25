@@ -320,7 +320,7 @@ Field Projection:\n\
         /// Enable strict mode (default: false for lenient mode)
         #[arg(long, default_value = "false")]
         strict: bool,
-        /// Maximum errors before stopping
+        /// Stop on the Nth failed record (0 stops on the first)
         #[arg(long)]
         max_errors: Option<u64>,
         /// Stop on first error (default: false)
@@ -404,7 +404,7 @@ Field Projection:\n\
         /// Enable strict mode (default: false for lenient mode)
         #[arg(long, default_value = "false")]
         strict: bool,
-        /// Maximum errors before stopping
+        /// With --no-fail-fast, stop on the Nth failed record (0 stops on the first)
         #[arg(long)]
         max_errors: Option<u64>,
         /// Stop on the first record that fails to encode. This is the default;
@@ -506,7 +506,7 @@ Field Projection:
         /// Enable strict mode validation
         #[arg(long)]
         strict: bool,
-        /// Maximum errors before stopping
+        /// Maximum error examples in the report (default 10). Verification keeps scanning
         #[arg(long)]
         max_errors: Option<u64>,
         /// Number of sample records to include in report

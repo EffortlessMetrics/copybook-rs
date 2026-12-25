@@ -88,12 +88,78 @@ fn lenient_decode_exits_with_the_family_of_its_failures() {
     let short = b"\x00\x04\x00\x00001A";
     dir.write("data.rdw", bad_number);
     dir.write("both.rdw", [&bad_number[..], short].concat());
+    // Retained diagnostics stop after ten failures, the exit policy does not.
+    dir.write("late.rdw", [bad_number.repeat(10), short.to_vec()].concat());
 
     let options = ["-o", "out", "--format", "rdw", "--codepage", "ascii"];
-    for (input, code) in [("data.rdw", 2), ("both.rdw", 4)] {
+    for (input, code) in [("data.rdw", 2), ("both.rdw", 4), ("late.rdw", 4)] {
         let run = dir.run(&[&["decode", "c.cpy", input][..], &options].concat());
         assert_eq!(run.code, code, "{input}: {}", run.stderr);
     }
+}
+
+#[test]
+fn ascii_invalid_utf8_fails_by_default_and_only_explicit_recovery_changes_text()
+-> anyhow::Result<()> {
+    let dir = Workdir::new();
+    dir.write("c.cpy", "       01 R.\n           05 NAME PIC X(4).\n");
+    dir.write("data.bin", b"caf\xe9");
+    let options = [&FIXED_ASCII[..], &["--strict"]].concat();
+    let args = [
+        &["decode", "c.cpy", "data.bin", "-o", "out.jsonl"][..],
+        &options,
+    ]
+    .concat();
+    let failure = dir.run(&args);
+    anyhow::ensure!(
+        failure.code == 2 && failure.stderr.contains("CBKC301"),
+        "{}",
+        failure.stderr
+    );
+    anyhow::ensure!(!dir.path("out.jsonl").exists());
+    let verify = dir.run(&[&["verify", "c.cpy", "data.bin"][..], &options].concat());
+    anyhow::ensure!(
+        verify.code != 0 && verify.stdout.contains("CBKC301"),
+        "{}",
+        verify.stdout
+    );
+    for (policy, expected) in [("replace", "caf\u{fffd}"), ("skip", "caf")] {
+        let run = dir.run(&[&args[..], &["--on-decode-unmappable", policy]].concat());
+        anyhow::ensure!(run.code == 0, "{}", run.stderr);
+        let output: serde_json::Value = serde_json::from_slice(&dir.read("out.jsonl"))?;
+        anyhow::ensure!(
+            output
+                .pointer("/fields/NAME")
+                .is_some_and(|v| v == expected),
+            "{output}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stdout_write_failures_are_fatal_even_on_final_flush() -> anyhow::Result<()> {
+    let dir = Workdir::new();
+    dir.write("c.cpy", TWO_FIELDS);
+    for records in [1, 4096] {
+        dir.write(
+            "in.jsonl",
+            "{\"ID-N\":\"001\",\"NM\":\"ABC\"}\n".repeat(records),
+        );
+        dir.write("data.bin", "001ABC".repeat(records));
+        for (command, input) in [("decode", "data.bin"), ("encode", "in.jsonl")] {
+            let output = dir
+                .command(&[&[command, "c.cpy", input, "-o", "-"][..], &FIXED_ASCII].concat())
+                .stdout(std::fs::OpenOptions::new().write(true).open("/dev/full")?)
+                .output()?;
+            anyhow::ensure!(
+                output.status.code() == Some(5),
+                "{command} with {records} records: {output:?}"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// `copybook decode ... -o - | head -1` is a normal way to look at a file.
@@ -257,7 +323,30 @@ fn hints_name_the_failing_record() {
     let verify = dir.run(&[&["verify", "c.cpy", "data.bin"][..], &FIXED_ASCII].concat());
     assert!(verify.stdout.contains("Record 1501:"), "{}", verify.stdout);
 
-    for text in [decode.stderr, verify.stdout] {
+    let strict = |threads| {
+        dir.run(
+            &[
+                &[
+                    "decode",
+                    "c.cpy",
+                    "data.bin",
+                    "-o",
+                    "out",
+                    "--strict",
+                    "--threads",
+                    threads,
+                ][..],
+                &FIXED_ASCII,
+            ]
+            .concat(),
+        )
+    };
+    for text in [
+        decode.stderr,
+        strict("1").stderr,
+        strict("4").stderr,
+        verify.stdout,
+    ] {
         let (hint, explained) = paste_hint(&dir, &text);
         assert!(hint.contains("--record 1501"), "{hint}");
         assert_eq!(explained.code, 0, "{hint}: {}", explained.stdout);

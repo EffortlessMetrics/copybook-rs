@@ -47,12 +47,17 @@ copybook-rs emits a versioned JSON envelope for each decoded record. Each line i
 
 `raw_capture` is the authoritative provenance for newly emitted whole-record
 raw data. During RDW encoding with `--use-raw`, `record` is wrapped in a new RDW
-header and `record+rdw` is validated as an existing frame whose reserved bytes
-are preserved when changed fields rebuild its payload and length. The marker
-selects framing, not immutability. For compatibility,
-an input with `raw_b64` or legacy `__raw_b64` but no marker retains the
-historical RDW header-plus-payload interpretation; the encoder never guesses
-from byte length or contents.
+header. For `record+rdw`, the encoder validates the existing frame and compares
+its decoded values to `fields` using the supplied schema, codepage and float format.
+Matching fields preserve the entire frame, including unreported padding. Edited
+fields must satisfy the regular encoding rules. The encoder rebuilds the whole
+payload and length, retaining the reserved bytes. Legacy captures without a
+marker follow this framed RDW rule.
+
+Payload-only `record` captures, fixed, text and VB replay give raw bytes
+precedence over field edits. To apply edits in those cases omit `--use-raw`.
+When the envelope includes `fields`, edit that object. Top-level copies of
+its values exist for compatibility and are ignored on input.
 
 ## Field Ordering
 
@@ -92,8 +97,9 @@ Numeric fields are rendered according to the `--json-number` mode (default: `los
 
 ### Lossless Mode (default)
 
-All numeric values are rendered as **JSON strings** with fixed-scale representation.
-This preserves the exact decimal value without floating-point precision loss.
+Integer and decimal values are rendered as **JSON strings** with fixed-scale
+representation. Finite COMP-1 and COMP-2 values render as JSON numbers in both
+modes. NaN and infinity render as `null`.
 
 | COBOL Type | PIC | Raw Value | JSON Output |
 | ---------- | --- | --------- | ----------- |
@@ -109,9 +115,9 @@ Rules:
 
 ### Native Mode
 
-Numeric values are rendered as **JSON numbers** where the value fits in an IEEE 754
-double (53-bit integer mantissa) without precision loss. Values exceeding this range
-fall back to string representation.
+Integer and decimal values render as **JSON numbers** when their magnitude is
+at most 2^53 and the decimal representation passes the round-trip check.
+Otherwise they remain strings.
 
 | COBOL Type | PIC | Raw Value | JSON Output |
 | ---------- | --- | --------- | ----------- |
@@ -119,7 +125,8 @@ fall back to string representation.
 | Binary integer | `PIC 9(4) COMP` | 42 | `42` |
 | Large binary | `PIC 9(18) COMP` | 9007199254740993 | `"9007199254740993"` |
 
-The threshold for fallback to string is `|value| > 2^53`.
+Native numbers can omit trailing fractional zeros. Use lossless mode when the
+original decimal scale must survive re-encoding.
 
 See [NORMATIVE_SPEC.md](NORMATIVE_SPEC.md) section 1.1 for the fixed-scale rendering rules.
 
@@ -131,8 +138,10 @@ are emitted in declaration order. A scalar-target group nested under a level-01 
 declaration position and retains a named group view after the enclosing sibling scan. A level-01
 redefining group emits its children through root traversal without a named group wrapper. Any
 group `REDEFINES` with fixed `OCCURS` takes the array traversal and is emitted as a named array,
-without scalar-target flattening. Group-over-group REDEFINES without `OCCURS` are intentionally
-omitted. Each emitted/supported view is decoded independently from the underlying bytes.
+without scalar-target flattening. Group-over-group REDEFINES without `OCCURS` are
+omitted when the redefined group is present in full. When projection drops or
+trims that group, the selected view is emitted. Each emitted view decodes
+independently from the underlying bytes.
 If a flattened child or deferred group view collides with an existing field in the same JSON map,
 the later view receives the deterministic `__dupN` suffix (`NAME`, `NAME__dup2`, and so on) rather
 than overwriting the earlier value. Standard and scratch decoding use the same traversal order.
@@ -159,14 +168,16 @@ intentionally omitted group views follow the rules above.
 For **encoding** (JSON to binary), REDEFINES follows precedence rules defined in
 [NORMATIVE_SPEC.md](NORMATIVE_SPEC.md) section 2:
 1. If exactly one view is non-null, encode from that view.
-2. If all views are null, fill with zeros.
-3. If multiple views are non-null, return error `CBKE501_JSON_TYPE_MISMATCH`.
+2. If all views are null or multiple views are non-null, return
+   `CBKE501_JSON_TYPE_MISMATCH`. Clear flattened alternatives as well as
+   their group when choosing the original view.
 
 ## FILLER Naming Convention
 
-COBOL FILLER fields (unnamed padding) are omitted from output by default. When
-`--emit-filler` is specified, FILLER fields are included with synthetic names
-derived from their byte offset in the record:
+Unnamed FILLER storage is omitted by default. A FILLER group can still expose
+its named children. Omitted text FILLER encodes as spaces. With `--emit-filler`,
+synthetic names use the byte offset in the record (the first occurrence for
+repeated elements):
 
 ```
 _filler_XXXXXXXX
@@ -306,8 +317,8 @@ The `ACTIVE` and `INACTIVE` conditions do not appear in the `fields` object.
 
 ## RENAMES Handling
 
-Level-66 RENAMES fields define aliases over contiguous byte ranges. They are decoded
-as alphanumeric strings spanning the aliased storage region.
+Level-66 RENAMES fields define aliases over contiguous byte ranges. An alias
+over text decodes as an alphanumeric string spanning the aliased region.
 
 ```cobol
 01 RECORD.
@@ -327,8 +338,8 @@ Produces:
 ```
 
 RENAMES fields are resolved using their `resolved_renames` metadata (offset and length)
-and decoded as raw byte spans converted via the active codepage. They are always
-rendered as strings regardless of the underlying field types.
+and decoded via the active codepage. An alias covering packed decimal, binary
+or floating-point storage renders as `null`.
 
 For **encoding**, RENAMES fields are skipped -- the aliased storage fields handle the
 actual byte writes. Including a RENAMES field in encode input has no effect.

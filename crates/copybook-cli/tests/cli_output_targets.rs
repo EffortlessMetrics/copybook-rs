@@ -48,6 +48,38 @@ fn failed_encode_keeps_the_previous_output() {
 }
 
 #[test]
+fn strict_encode_never_replaces_output_even_if_fail_fast_is_disabled() -> anyhow::Result<()> {
+    let dir = encode_workdir();
+    dir.write("out.bin", "previous output");
+    for threads in ["1", "4"] {
+        let run = dir.run(&[
+            "encode",
+            "c.cpy",
+            "in.jsonl",
+            "-o",
+            "out.bin",
+            "--format",
+            "fixed",
+            "--codepage",
+            "ascii",
+            "--threads",
+            threads,
+            "--strict",
+            "--no-fail-fast",
+        ]);
+        anyhow::ensure!(run.code == 3, "{}", run.stderr);
+        anyhow::ensure!(dir.read("out.bin") == b"previous output");
+        anyhow::ensure!(
+            run.stderr.contains("No output file was written."),
+            "{}",
+            run.stderr
+        );
+        anyhow::ensure!(!run.stderr.contains("skipped in lenient mode"));
+    }
+    Ok(())
+}
+
+#[test]
 fn failed_encode_creates_no_output() {
     let dir = encode_workdir();
 
@@ -228,6 +260,35 @@ fn null_device_is_written_not_replaced() {
 
 #[cfg(unix)]
 #[test]
+fn symlink_between_output_and_input_is_refused_in_both_directions() -> anyhow::Result<()> {
+    let dir = Workdir::new();
+    dir.write("c.cpy", TWO_FIELDS);
+    dir.write("data.bin", "001ABC");
+    std::os::unix::fs::symlink("data.bin", dir.path("alias"))?;
+    for (input, output) in [("data.bin", "alias"), ("alias", "data.bin")] {
+        let run = dir.run(&[
+            "decode",
+            "c.cpy",
+            input,
+            "-o",
+            output,
+            "--format",
+            "fixed",
+            "--codepage",
+            "ascii",
+        ]);
+        anyhow::ensure!(
+            run.code == 3 && run.stderr.contains("subcode=404"),
+            "{}",
+            run.stderr
+        );
+        anyhow::ensure!(dir.read("data.bin") == b"001ABC");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn output_keeps_ordinary_permissions_and_follows_symlinks() {
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -318,4 +379,44 @@ fn emitted_filler_is_encoded_back() {
 
     assert_eq!(encode.code, 0, "{}", encode.stderr);
     assert_eq!(dir.read("e.bin"), b"AB1XYZCD");
+}
+
+#[test]
+fn filler_and_its_named_view_round_trip_without_ambiguous_writes() -> anyhow::Result<()> {
+    let dir = Workdir::new();
+    dir.write("data.bin", "1234Z");
+    let options = ["--format", "fixed", "--codepage", "ascii"];
+    for (fields, flags) in [
+        (
+            "05 FILLER PIC X(4).\n           05 B REDEFINES FILLER PIC 9(4).",
+            &[][..],
+        ),
+        (
+            "05 A PIC X(4).\n           05 FILLER REDEFINES A PIC 9(4).",
+            &["--emit-filler"],
+        ),
+        (
+            "05 A PIC X(4).\n           05 FILLER REDEFINES A.\n              10 B PIC 99.\n              10 C PIC 99.",
+            &["--emit-filler"],
+        ),
+    ] {
+        dir.write(
+            "c.cpy",
+            format!("       01 R.\n           {fields}\n           05 D PIC X.\n"),
+        );
+        let decode = dir.run(
+            &[
+                &["decode", "c.cpy", "data.bin", "-o", "d.jsonl"][..],
+                &options,
+                flags,
+            ]
+            .concat(),
+        );
+        anyhow::ensure!(decode.code == 0, "{fields}: {}", decode.stderr);
+        let encode =
+            dir.run(&[&["encode", "c.cpy", "d.jsonl", "-o", "e.bin"][..], &options].concat());
+        anyhow::ensure!(encode.code == 0, "{fields}: {}", encode.stderr);
+        anyhow::ensure!(dir.read("e.bin") == b"1234Z", "{fields}");
+    }
+    Ok(())
 }

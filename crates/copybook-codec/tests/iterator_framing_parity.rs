@@ -251,22 +251,37 @@ fn explain_locates_an_unusable_odo_counter() {
 }
 
 #[test]
-fn ascii_digits_in_the_rdw_length_are_rejected_like_bulk_decode() {
-    let schema = parse_copybook(FLAT).unwrap();
+fn digit_like_binary_rdw_lengths_match_bulk_decode() -> anyhow::Result<()> {
+    let schema = parse_copybook(FLAT)?;
     let options = options(RecordFormat::RDW);
-    // "08" as text claims 0x3038 = 12344 bytes, and that many are present, so
-    // only the corruption check can object.
+    // The bytes for "08" are also a legitimate 12,344-byte payload length.
     let mut data = b"08\x00\x00".to_vec();
     data.resize(4 + 0x3038, b'1');
-
-    let bulk = decode_file_to_jsonl(&schema, Cursor::new(&data), Vec::new(), &options).unwrap_err();
-    assert_eq!(bulk.code, ErrorCode::CBKF104_RDW_SUSPECT_ASCII);
-
+    let mut output = Vec::new();
+    let bulk = decode_file_to_jsonl(&schema, Cursor::new(&data), &mut output, &options)?;
+    anyhow::ensure!(bulk.records_processed == 1 && !bulk.has_errors());
     let items = outcomes(&schema, &data, &options);
-    assert_eq!(items.len(), 1);
-    let error = items[0].as_ref().unwrap_err();
-    assert_eq!(error.code, bulk.code);
-    assert_eq!(record_index(error), Some(1));
+    let [Ok(record)] = items.as_slice() else {
+        anyhow::bail!("expected a single complete record");
+    };
+    anyhow::ensure!(record == std::str::from_utf8(&output)?.trim_end());
+
+    let mut text_header = data.clone();
+    text_header.splice(2..4, *b"00");
+    data.pop();
+    for invalid in [data, text_header] {
+        let failure = decode_file_to_jsonl(&schema, Cursor::new(&invalid), Vec::new(), &options);
+        let Err(bulk) = failure else {
+            anyhow::bail!("bulk accepted a suspect RDW header");
+        };
+        anyhow::ensure!(bulk.code == ErrorCode::CBKF104_RDW_SUSPECT_ASCII);
+        let items = outcomes(&schema, &invalid, &options);
+        let [Err(error)] = items.as_slice() else {
+            anyhow::bail!("iterator accepted a suspect RDW header");
+        };
+        anyhow::ensure!(error.code == bulk.code && record_index(error) == Some(1));
+    }
+    Ok(())
 }
 
 /// The good record is never resynthesised from misframed bytes: iteration

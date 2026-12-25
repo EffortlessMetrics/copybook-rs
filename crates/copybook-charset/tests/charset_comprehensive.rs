@@ -728,16 +728,21 @@ fn ascii_passthrough_preserves_all_bytes() {
 }
 
 #[test]
-fn ascii_passthrough_non_utf8_uses_lossy() {
-    // Non-UTF8 bytes in ASCII mode get replaced via from_utf8_lossy.
-    let data: &[u8] = &[0x48, 0x65, 0x6C, 0xFF, 0x6F]; // "Hel\xFFo"
-    let dec = ebcdic_to_utf8(data, Codepage::ASCII, UnmappablePolicy::Error).unwrap();
-    assert!(
-        dec.contains('\u{FFFD}'),
-        "Non-UTF8 byte should become U+FFFD"
-    );
-    assert!(dec.starts_with("Hel"), "Valid prefix preserved");
-    assert!(dec.ends_with('o'), "Valid suffix preserved");
+fn ascii_non_utf8_respects_the_selected_policy() -> Result<(), &'static str> {
+    let data = b"Hel\xffo\xfe!";
+    let decode = |policy| ebcdic_to_utf8(data, Codepage::ASCII, policy);
+    if !decode(UnmappablePolicy::Error)
+        .is_err_and(|e| e.code == ErrorCode::CBKC301_INVALID_EBCDIC_BYTE)
+    {
+        return Err("the default policy must refuse malformed UTF-8");
+    }
+    if !decode(UnmappablePolicy::Replace).is_ok_and(|s| s == "Hel\u{fffd}o\u{fffd}!") {
+        return Err("replace must substitute only malformed sequences");
+    }
+    if !decode(UnmappablePolicy::Skip).is_ok_and(|s| s == "Helo!") {
+        return Err("skip must preserve all valid text");
+    }
+    Ok(())
 }
 
 // ============================================================================

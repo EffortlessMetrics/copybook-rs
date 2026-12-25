@@ -375,15 +375,15 @@ I/O Error: No space left on device (os error 28)
 ```
 
 #### CBKC301_INVALID_EBCDIC_BYTE
-**Description**: Invalid EBCDIC byte encountered during conversion
-**Severity**: Warning (replace mode), Fatal (error mode)
+**Description**: Unmappable EBCDIC character or malformed UTF-8 in an ASCII field
+**Severity**: Warning on replacement or skip. Unrecovered conversion errors stop strict processing and count as errors in lenient mode.
 **Context**: Record number, field path, byte offset, hex value
 **Resolution**: Fix data corruption or use replacement mode
 
 ```
 Warning: CBKC301_INVALID_EBCDIC_BYTE at record 300
 Field: ROOT.CUSTOMER.NAME
-Offset: 15, byte: 0xFF (unmappable in CP037)
+Offset: 15, byte: 0x00 (unmappable in CP037)
 Replaced with: U+FFFD
 ```
 

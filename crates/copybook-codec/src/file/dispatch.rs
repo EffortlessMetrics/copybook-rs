@@ -5,7 +5,7 @@
 //! format choice used by codec operations and keeps the legacy single-record
 //! helpers available through [`crate::record`].
 
-use crate::options::RecordFormat;
+use crate::options::{RecordFormat, TextTerminator};
 use copybook_error::{Error, ErrorCode, Result};
 use std::io::{Read, Write};
 
@@ -77,10 +77,45 @@ pub fn read_rdw_record(input: &mut impl Read, strict_mode: bool) -> Result<Optio
     reader.read_record()
 }
 
-/// Write one record using the selected framing format.
+/// Refuse a payload that line framing cannot carry.
+///
+/// Text readers end a record at the first LF and strip one CR before it, so
+/// an LF anywhere, or a trailing CR under an LF terminator, changes the record
+/// that is read back.
 ///
 /// # Errors
-/// Returns an error when the delegated framing write fails.
+/// Returns `CBKR101_FIXED_RECORD_ERROR` naming the offending byte offset.
+pub(crate) fn check_text_payload(payload: &[u8], terminator: TextTerminator) -> Result<()> {
+    let (offset, problem) = if let Some(offset) = payload.iter().position(|byte| *byte == b'\n') {
+        (offset, "a line feed (0x0A)")
+    } else if terminator == TextTerminator::Lf
+        && let Some((b'\r', body)) = payload.split_last()
+    {
+        (
+            body.len(),
+            "a trailing carriage return (0x0D) before an LF terminator",
+        )
+    } else {
+        return Ok(());
+    };
+    Err(Error::new(
+        ErrorCode::CBKR101_FIXED_RECORD_ERROR,
+        format!(
+            "Text framing cannot carry this record: payload byte {offset} is {problem}; \
+             use fixed or variable-length framing for binary data"
+        ),
+    ))
+}
+
+/// Write one record using the selected framing format.
+///
+/// Text framing cannot escape its terminator, so binary fields (COMP, COMP-3,
+/// floating point) can produce payloads it is unable to represent. Such
+/// records are refused before any byte is written.
+///
+/// # Errors
+/// Returns an error when the delegated framing write fails, or
+/// `CBKR101_FIXED_RECORD_ERROR` when a text payload contains LF or ends in CR.
 #[inline]
 #[must_use = "Handle the Result or propagate the error"]
 pub fn write_record(output: &mut impl Write, data: &[u8], format: RecordFormat) -> Result<()> {
@@ -108,6 +143,7 @@ pub fn write_record(output: &mut impl Write, data: &[u8], format: RecordFormat) 
         RecordFormat::Text => {
             // Canonical LF terminator; the encode path selects LF vs CRLF
             // from `EncodeOptions::text_terminator` instead.
+            check_text_payload(data, TextTerminator::Lf)?;
             output.write_all(data).map_err(|e| {
                 Error::new(
                     ErrorCode::CBKR101_FIXED_RECORD_ERROR,

@@ -9,6 +9,7 @@
 //! | [`encode_jsonl_to_file`] | JSONL → Binary | Whole file |
 #![allow(clippy::missing_inline_in_public_items)]
 
+use crate::file::dispatch::check_text_payload;
 use crate::options::{
     DecodeOptions, EncodeOptions, ExecutionPolicy, RecordFormat, ZonedEncodingFormat,
 };
@@ -1919,6 +1920,7 @@ fn encode_record_impl(
             let mut payload =
                 encode_fields_to_bytes(schema, fields_value, encoding_metadata, options)?;
             policy.check_encoded_payload(payload.len(), options.format, record_index)?;
+            check_text_payload(&payload, options.text_terminator)?;
             payload.extend_from_slice(options.text_terminator.as_bytes());
             Ok(payload)
         }
@@ -2008,6 +2010,7 @@ fn encode_raw_replay(
                     "raw_capture 'record+rdw' conflicts with text record format",
                 ));
             }
+            check_text_payload(&raw_data, options.text_terminator)?;
             let mut framed = raw_data;
             framed.extend_from_slice(options.text_terminator.as_bytes());
             Ok(framed)
@@ -2638,15 +2641,20 @@ fn encode_single_field(
             sign_separate,
         } => {
             if let Some(sign_sep) = sign_separate {
-                let field_len = field.len as usize;
-                if let Some(text) = json_obj.get(field_names.json).and_then(|v| v.as_str()) {
+                if let Some(text) = encodable_text(
+                    json_obj,
+                    field,
+                    field_names.json,
+                    "a zoned decimal string",
+                    options.coerce_numbers,
+                )? {
                     crate::numeric::encode_zoned_decimal_sign_separate(
-                        text,
+                        &text,
                         *digits,
                         *scale,
                         sign_sep,
                         options.codepage,
-                        &mut buffer[current_offset..current_offset + field_len],
+                        field_storage(field, buffer, current_offset)?,
                     )?;
                 }
                 Ok(())
@@ -2708,10 +2716,10 @@ fn encode_single_field(
             pic_string, scale, ..
         } => {
             // Phase E3.1: Encode edited PIC fields
-            if let Some(text) = encodable_numeric_text(
+            if let Some(text) = encodable_text(
                 json_obj,
                 field,
-                &field.name,
+                field_names.json,
                 "an edited numeric string",
                 options.coerce_numbers,
             )? {
@@ -2732,22 +2740,16 @@ fn encode_single_field(
                     options.codepage,
                     options.on_encode_unmappable,
                 )?;
-                let field_len = field.len as usize;
-                let copy_len = bytes.len().min(field_len);
-
-                if current_offset + field_len <= buffer.len() {
-                    buffer[current_offset..current_offset + copy_len]
-                        .copy_from_slice(&bytes[..copy_len]);
-                    // Pad with codepage-aware space (0x40 for EBCDIC, 0x20 for ASCII)
-                    let space = crate::charset::space_byte(options.codepage);
-                    buffer[current_offset + copy_len..current_offset + field_len].fill(space);
-                }
+                let storage = field_storage(field, buffer, current_offset)?;
+                let copy_len = bytes.len().min(storage.len());
+                storage[..copy_len].copy_from_slice(&bytes[..copy_len]);
+                // Pad with codepage-aware space (0x40 for EBCDIC, 0x20 for ASCII)
+                storage[copy_len..].fill(crate::charset::space_byte(options.codepage));
             }
             Ok(())
         }
         FieldKind::FloatSingle => {
-            let field_len = field.len as usize;
-            if let Some(val) = json_obj.get(&field.name) {
+            if let Some(val) = json_obj.get(field_names.json) {
                 let f = match val {
                     Value::Number(n) => {
                         let f64_val = n.as_f64().unwrap_or(0.0);
@@ -2766,15 +2768,26 @@ fn encode_single_field(
                             f64_val as f32
                         }
                     }
-                    Value::String(s) => s.parse::<f32>().map_err(|e| {
-                        Error::new(
-                            ErrorCode::CBKE501_JSON_TYPE_MISMATCH,
-                            format!(
-                                "Cannot parse '{}' as f32 for field '{}': {}",
-                                s, field.name, e
-                            ),
-                        )
-                    })?,
+                    Value::String(s) => {
+                        let parsed = s.parse::<f32>().map_err(|e| {
+                            Error::new(
+                                ErrorCode::CBKE501_JSON_TYPE_MISMATCH,
+                                format!(
+                                    "Cannot parse '{}' as f32 for field '{}': {}",
+                                    s, field.name, e
+                                ),
+                            )
+                        })?;
+                        // Rust parses out-of-range decimals such as `1e39` to
+                        // infinity; only text that names infinity may encode it.
+                        if parsed.is_infinite() && s.contains(|c: char| c.is_ascii_digit()) {
+                            return Err(Error::new(
+                                ErrorCode::CBKE531_FLOAT_ENCODE_OVERFLOW,
+                                format!("Value overflow for COMP-1 field '{}'", field.name),
+                            ));
+                        }
+                        parsed
+                    }
                     Value::Null => f32::NAN,
                     _ => {
                         return Err(Error::new(
@@ -2783,30 +2796,38 @@ fn encode_single_field(
                         ));
                     }
                 };
-                if current_offset + field_len <= buffer.len() {
-                    crate::numeric::encode_float_single_with_format(
-                        f,
-                        &mut buffer[current_offset..current_offset + field_len],
-                        options.float_format,
-                    )?;
-                }
+                crate::numeric::encode_float_single_with_format(
+                    f,
+                    field_storage(field, buffer, current_offset)?,
+                    options.float_format,
+                )?;
             }
             Ok(())
         }
         FieldKind::FloatDouble => {
-            let field_len = field.len as usize;
-            if let Some(val) = json_obj.get(&field.name) {
+            if let Some(val) = json_obj.get(field_names.json) {
                 let f = match val {
                     Value::Number(n) => n.as_f64().unwrap_or(0.0),
-                    Value::String(s) => s.parse::<f64>().map_err(|e| {
-                        Error::new(
-                            ErrorCode::CBKE501_JSON_TYPE_MISMATCH,
-                            format!(
-                                "Cannot parse '{}' as f64 for field '{}': {}",
-                                s, field.name, e
-                            ),
-                        )
-                    })?,
+                    Value::String(s) => {
+                        let parsed = s.parse::<f64>().map_err(|e| {
+                            Error::new(
+                                ErrorCode::CBKE501_JSON_TYPE_MISMATCH,
+                                format!(
+                                    "Cannot parse '{}' as f64 for field '{}': {}",
+                                    s, field.name, e
+                                ),
+                            )
+                        })?;
+                        // Rust parses out-of-range decimals such as `1e400` to
+                        // infinity; only text that names infinity may encode it.
+                        if parsed.is_infinite() && s.contains(|c: char| c.is_ascii_digit()) {
+                            return Err(Error::new(
+                                ErrorCode::CBKE531_FLOAT_ENCODE_OVERFLOW,
+                                format!("Value overflow for COMP-2 field '{}'", field.name),
+                            ));
+                        }
+                        parsed
+                    }
                     Value::Null => f64::NAN,
                     _ => {
                         return Err(Error::new(
@@ -2815,13 +2836,11 @@ fn encode_single_field(
                         ));
                     }
                 };
-                if current_offset + field_len <= buffer.len() {
-                    crate::numeric::encode_float_double_with_format(
-                        f,
-                        &mut buffer[current_offset..current_offset + field_len],
-                        options.float_format,
-                    )?;
-                }
+                crate::numeric::encode_float_double_with_format(
+                    f,
+                    field_storage(field, buffer, current_offset)?,
+                    options.float_format,
+                )?;
             }
             Ok(())
         }
@@ -2841,8 +2860,10 @@ fn encode_occurs_field(
 ) -> Result<()> {
     let element_len = field.len as usize;
 
-    let Some(array) = json_obj.get(field_names.json).and_then(Value::as_array) else {
-        return Ok(());
+    let array = match json_obj.get(field_names.json) {
+        None | Some(Value::Null) => return Ok(()),
+        Some(Value::Array(array)) => array,
+        Some(value) => return Err(json_type_mismatch(field, "an array", value, "")),
     };
 
     validate_occurs_array_len(array.len(), occurs, field)?;
@@ -2968,6 +2989,14 @@ fn encode_group_field(
             options,
         )
     } else {
+        // Level-01 groups are never emitted by name, so a field sharing the
+        // record's name is not a value for the group itself.
+        if field.level > 1
+            && let Some(value) = json_obj.get(field_names.json)
+            && !value.is_null()
+        {
+            return Err(json_type_mismatch(field, "an object", value, ""));
+        }
         encode_fields_recursive(
             &field.children,
             json_obj,
@@ -2999,13 +3028,16 @@ fn encode_alphanum_field(
 ) -> Result<()> {
     let field_len = field.len as usize;
 
-    if let Some(text) = json_obj
-        .get(json_field_name)
-        .and_then(|value| value.as_str())
-    {
+    if let Some(text) = encodable_text(
+        json_obj,
+        field,
+        json_field_name,
+        "a string",
+        options.coerce_numbers,
+    )? {
         // Validate encoded byte length doesn't exceed field capacity.
         let bytes = crate::charset::utf8_to_ebcdic_with_policy(
-            text,
+            &text,
             options.codepage,
             options.on_encode_unmappable,
         )?;
@@ -3022,14 +3054,11 @@ fn encode_alphanum_field(
             .with_field(field.path.clone()));
         }
 
-        let copy_len = bytes.len();
-
-        if current_offset + field_len <= buffer.len() {
-            buffer[current_offset..current_offset + copy_len].copy_from_slice(&bytes);
-            // Pad with codepage-aware space (0x40 for EBCDIC, 0x20 for ASCII)
-            let space = crate::charset::space_byte(options.codepage);
-            buffer[current_offset + copy_len..current_offset + field_len].fill(space);
-        }
+        let (value, padding) =
+            field_storage(field, buffer, current_offset)?.split_at_mut(bytes.len());
+        value.copy_from_slice(&bytes);
+        // Pad with codepage-aware space (0x40 for EBCDIC, 0x20 for ASCII)
+        padding.fill(crate::charset::space_byte(options.codepage));
     }
 
     Ok(())
@@ -3079,7 +3108,7 @@ fn parse_zoned_encoding_format_str(value: &str) -> Option<ZonedEncodingFormat> {
     }
 }
 
-/// Extract a string representation from a JSON value for encoding numeric fields.
+/// Extract a string representation from a JSON value for encoding text and numeric fields.
 ///
 /// When `coerce_numbers` is true, `Value::Number` inputs are converted to their
 /// string representation (e.g., `42` → `"42"`, `123.45` → `"123.45"`).
@@ -3104,13 +3133,79 @@ fn json_type_name(value: &Value) -> &'static str {
     }
 }
 
-/// Look up a numeric field's text value, rejecting a present-but-unusable JSON type.
+/// Build the `CBKE501` error for a value whose JSON type `field` cannot hold.
+fn json_type_mismatch(
+    field: &copybook_core::Field,
+    expected: &str,
+    value: &Value,
+    hint: &str,
+) -> Error {
+    Error::new(
+        ErrorCode::CBKE501_JSON_TYPE_MISMATCH,
+        format!(
+            "Field '{}' expects {expected}, found {}{hint}",
+            field.name,
+            json_type_name(value),
+        ),
+    )
+}
+
+/// Borrow the bytes `field` occupies in the record being encoded.
+///
+/// # Errors
+/// Returns `CBKE521_ARRAY_LEN_OOB` when the record ends before the field does,
+/// which happens when a short OCCURS DEPENDING ON array shrinks a record whose
+/// layout places storage after it.
+fn field_storage<'a>(
+    field: &copybook_core::Field,
+    buffer: &'a mut [u8],
+    offset: usize,
+) -> Result<&'a mut [u8]> {
+    let record_len = buffer.len();
+    let end = offset.saturating_add(field.len as usize);
+    buffer.get_mut(offset..end).ok_or_else(|| {
+        Error::new(
+            ErrorCode::CBKE521_ARRAY_LEN_OOB,
+            format!(
+                "Field '{}' needs bytes {offset}..{end}, but the encoded record has only {record_len}",
+                field.path
+            ),
+        )
+        .with_field(field.path.clone())
+    })
+}
+
+/// Store a fixed-size numeric encoding, refusing one the layout did not size.
+fn write_encoded_field(
+    field: &copybook_core::Field,
+    encoded: &[u8],
+    buffer: &mut [u8],
+    offset: usize,
+) -> Result<()> {
+    let storage = field_storage(field, buffer, offset)?;
+    if encoded.len() != storage.len() {
+        return Err(Error::new(
+            ErrorCode::CBKE515_STRING_LENGTH_VIOLATION,
+            format!(
+                "Field '{}' encoded to {} bytes, but the layout reserves {}",
+                field.path,
+                encoded.len(),
+                storage.len()
+            ),
+        )
+        .with_field(field.path.clone()));
+    }
+    storage.copy_from_slice(encoded);
+    Ok(())
+}
+
+/// Look up a field's text value, rejecting a present-but-unusable JSON type.
 ///
 /// Returns `Ok(None)` when the field is absent or `null`, which leaves the field at
 /// its default bytes. When the field *is* present but carries a type this encoder
 /// cannot use, this returns [`ErrorCode::CBKE501_JSON_TYPE_MISMATCH`] rather than
-/// silently writing zeros over the value the caller supplied.
-fn encodable_numeric_text(
+/// silently writing NUL bytes over the value the caller supplied.
+fn encodable_text(
     json_obj: &serde_json::Map<String, Value>,
     field: &copybook_core::Field,
     json_field_name: &str,
@@ -3132,14 +3227,7 @@ fn encodable_numeric_text(
     } else {
         ""
     };
-    Err(Error::new(
-        ErrorCode::CBKE501_JSON_TYPE_MISMATCH,
-        format!(
-            "Field '{}' expects {expected}, found {}{hint}",
-            field.name,
-            json_type_name(value),
-        ),
-    ))
+    Err(json_type_mismatch(field, expected, value, hint))
 }
 
 #[inline]
@@ -3155,9 +3243,7 @@ fn encode_zoned_decimal_field(
     options: &EncodeOptions,
     spec: DecimalSpec,
 ) -> Result<()> {
-    let field_len = field.len as usize;
-
-    if let Some(text) = encodable_numeric_text(
+    if let Some(text) = encodable_text(
         json_obj,
         field,
         json_field_name,
@@ -3175,10 +3261,7 @@ fn encode_zoned_decimal_field(
                 options.codepage,
                 options.bwz_encode,
             )?;
-            if current_offset + field_len <= buffer.len() && encoded.len() == field_len {
-                buffer[current_offset..current_offset + field_len].copy_from_slice(&encoded);
-            }
-            return Ok(());
+            return write_encoded_field(field, &encoded, buffer, current_offset);
         }
 
         let preserved_format = encoding_metadata
@@ -3210,9 +3293,7 @@ fn encode_zoned_decimal_field(
             zero_policy,
         )?;
 
-        if current_offset + field_len <= buffer.len() && encoded.len() == field_len {
-            buffer[current_offset..current_offset + field_len].copy_from_slice(&encoded);
-        }
+        write_encoded_field(field, &encoded, buffer, current_offset)?;
     }
 
     Ok(())
@@ -3228,9 +3309,7 @@ fn encode_packed_decimal_field(
     options: &EncodeOptions,
     spec: DecimalSpec,
 ) -> Result<()> {
-    let field_len = field.len as usize;
-
-    if let Some(text) = encodable_numeric_text(
+    if let Some(text) = encodable_text(
         json_obj,
         field,
         json_field_name,
@@ -3239,9 +3318,7 @@ fn encode_packed_decimal_field(
     )? {
         let encoded =
             crate::numeric::encode_packed_decimal(&text, spec.digits, spec.scale, spec.signed)?;
-        if current_offset + field_len <= buffer.len() && encoded.len() == field_len {
-            buffer[current_offset..current_offset + field_len].copy_from_slice(&encoded);
-        }
+        write_encoded_field(field, &encoded, buffer, current_offset)?;
     }
 
     Ok(())
@@ -3263,8 +3340,6 @@ fn encode_binary_int_field(
     options: &EncodeOptions,
     spec: BinarySpec,
 ) -> Result<()> {
-    let field_len = field.len as usize;
-
     let value = match json_obj.get(json_field_name) {
         None => None,
         Some(v) if v.is_null() => None,
@@ -3297,9 +3372,7 @@ fn encode_binary_int_field(
             })?
         };
         let encoded = crate::numeric::encode_binary_int(num, spec.bits, spec.signed)?;
-        if current_offset + field_len <= buffer.len() && encoded.len() == field_len {
-            buffer[current_offset..current_offset + field_len].copy_from_slice(&encoded);
-        }
+        write_encoded_field(field, &encoded, buffer, current_offset)?;
     }
 
     Ok(())

@@ -1182,15 +1182,9 @@ fn resolve_array_count(
                 record_index,
                 byte_offset: u64::from(counter_field.offset),
             };
-            // Layout resolution applies the dialect to the tail array's minimum.
-            let minimum = schema
-                .tail_odo
-                .as_ref()
-                .filter(|tail| is_tail_odo_array(field, tail, &schema.fields))
-                .map_or(*min, |tail| tail.min_count);
             let validation = crate::odo_redefines::validate_odo_decode(
                 counter_value,
-                minimum,
+                *min,
                 *max,
                 &validation_context,
                 options,
@@ -1202,28 +1196,6 @@ fn resolve_array_count(
             Ok(validation.actual_count)
         }
     }
-}
-
-/// Whether `array` is the ODO array that `tail` describes.
-///
-/// `tail` records a bare name, which arrays of several records can share. The
-/// last one in the layout is the tail.
-fn is_tail_odo_array(
-    array: &copybook_core::Field,
-    tail: &copybook_core::TailODO,
-    record_fields: &[copybook_core::Field],
-) -> bool {
-    fn has_later_namesake(fields: &[copybook_core::Field], array: &copybook_core::Field) -> bool {
-        fields.iter().any(|field| {
-            field.offset > array.offset
-                && field.name == array.name
-                && matches!(field.occurs, Some(copybook_core::Occurs::ODO { .. }))
-                || has_later_namesake(&field.children, array)
-        })
-    }
-
-    let tail_name = tail.array_path.rsplit('.').next();
-    tail_name == Some(array.name.as_str()) && !has_later_namesake(record_fields, array)
 }
 
 /// Find the counter of an ODO array in the group nearest to the array.
@@ -1437,7 +1409,9 @@ fn is_omitted_filler(field: &copybook_core::Field, siblings: &[copybook_core::Fi
         || is_filler_field(field)
             && field.redefines_of.is_some()
             && siblings.iter().any(|sibling| {
-                sibling.redefines_of.is_none() && shares_redefined_storage(sibling, field)
+                sibling.redefines_of.is_none()
+                    && shares_redefined_storage(sibling, field)
+                    && !is_trimmed_group(sibling)
             })
 }
 
@@ -1818,9 +1792,9 @@ fn decode_scalar_field_value_standard(
 /// Whether a redefining group contributes its fields to the enclosing object.
 ///
 /// A group view of another group is left out of the JSON, because the redefined
-/// group already carries its bytes. The parser requires the redefined item to be
-/// a sibling, so when it is missing a projection left it out and nothing else
-/// carries the bytes of the selected view.
+/// group already carries its bytes. That does not hold when a projection left
+/// out the redefined group, which the parser requires to be a sibling, or kept
+/// only part of it.
 fn is_flattened_group_view(
     field: &copybook_core::Field,
     sibling_fields: &[copybook_core::Field],
@@ -1833,7 +1807,46 @@ fn is_flattened_group_view(
         && !sibling_fields.iter().any(|sibling| {
             (sibling.path == target || sibling.name == target)
                 && matches!(sibling.kind, copybook_core::FieldKind::Group)
+                && !is_trimmed_group(sibling)
         })
+}
+
+/// Whether a projection removed fields that hold some of the bytes of `field`.
+///
+/// Layout leaves bytes of a group without a field only as SYNCHRONIZED slack.
+/// Slack at the end of a table element is not recorded, so fewer than 8 missing
+/// bytes there count as slack.
+fn is_trimmed_group(field: &copybook_core::Field) -> bool {
+    use copybook_core::FieldKind;
+
+    if !matches!(field.kind, FieldKind::Group) {
+        return false;
+    }
+
+    let mut covered_end = field.offset;
+    for child in &field.children {
+        if matches!(
+            child.kind,
+            FieldKind::Condition { .. } | FieldKind::Renames { .. }
+        ) {
+            continue;
+        }
+        if redefined_offset(child) > covered_end || is_trimmed_group(child) {
+            return true;
+        }
+        covered_end = covered_end.max(child.offset.saturating_add(child.effective_length()));
+    }
+
+    let trailing_slack = if field.occurs.is_some() && contains_synchronized(field) {
+        7
+    } else {
+        0
+    };
+    covered_end.saturating_add(trailing_slack) < field.offset.saturating_add(field.len)
+}
+
+fn contains_synchronized(field: &copybook_core::Field) -> bool {
+    field.synchronized || field.children.iter().any(contains_synchronized)
 }
 
 /// Decode a scalar field value using shared scratch buffers
@@ -2459,41 +2472,30 @@ fn validate_lib_api_odo_encoding(
     scope: &JsonScope<'_>,
     options: &EncodeOptions,
 ) -> Result<()> {
-    let Some(tail_odo) = &schema.tail_odo else {
+    // Only the last table in the layout is checked. `Schema::tail_odo` does not
+    // identify it: the name there can be shared, and a projection can drop it.
+    let Some(array_field) = last_odo_array(&schema.fields) else {
+        return Ok(());
+    };
+    let Some(copybook_core::Occurs::ODO {
+        min,
+        max,
+        counter_path,
+    }) = &array_field.occurs
+    else {
         return Ok(());
     };
 
-    let array_field =
-        crate::odo_redefines::find_field_by_path_or_unique_name(schema, &tail_odo.array_path)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::CBKS121_COUNTER_NOT_FOUND,
-                    format!(
-                        "ODO array field '{}' not found in schema",
-                        tail_odo.array_path
-                    ),
-                )
-                .with_context(
-                    crate::odo_redefines::create_comprehensive_error_context(
-                        0,
-                        &tail_odo.array_path,
-                        0,
-                        None,
-                    ),
-                )
-            })?;
-
-    let counter_field =
-        crate::odo_redefines::find_field_by_path_or_unique_name(schema, &tail_odo.counter_path)
-            .ok_or_else(|| {
-                crate::odo_redefines::handle_missing_counter_field(
-                    &tail_odo.counter_path,
-                    &tail_odo.array_path,
-                    schema,
-                    0,
-                    0,
-                )
-            })?;
+    let counter_field = find_counter_field(counter_path, &array_field.path, &[], &schema.fields)
+        .map_err(|_| {
+            crate::odo_redefines::handle_missing_counter_field(
+                counter_path,
+                &array_field.path,
+                schema,
+                0,
+                0,
+            )
+        })?;
 
     if let Some(array) = scope
         .find(&schema.fields, array_field)
@@ -2545,16 +2547,24 @@ fn validate_lib_api_odo_encoding(
             byte_offset: u64::from(array_field.offset),
         };
 
-        crate::odo_redefines::validate_odo_encode(
-            array.len(),
-            tail_odo.min_count,
-            tail_odo.max_count,
-            &context,
-            options,
-        )?;
+        crate::odo_redefines::validate_odo_encode(array.len(), *min, *max, &context, options)?;
     }
 
     Ok(())
+}
+
+/// The ODO array at the highest offset.
+fn last_odo_array(fields: &[copybook_core::Field]) -> Option<&copybook_core::Field> {
+    fields
+        .iter()
+        .filter_map(|field| {
+            if matches!(field.occurs, Some(copybook_core::Occurs::ODO { .. })) {
+                Some(field)
+            } else {
+                last_odo_array(&field.children)
+            }
+        })
+        .max_by_key(|array| array.offset)
 }
 
 /// Parse a JSON counter field value (string or number) into an element count.
@@ -4158,18 +4168,19 @@ pub fn decode_file_to_jsonl_with_policy(
 
     match options.format {
         RecordFormat::Fixed => {
-            process_fixed_records(schema, input, &mut output, options, policy, &mut summary)?;
+            process_fixed_records(schema, input, &mut output, options, policy, &mut summary)
         }
         RecordFormat::RDW => {
-            process_rdw_records(schema, input, &mut output, options, policy, &mut summary)?;
+            process_rdw_records(schema, input, &mut output, options, policy, &mut summary)
         }
         RecordFormat::Vb => {
-            process_vb_records(schema, input, &mut output, options, policy, &mut summary)?;
+            process_vb_records(schema, input, &mut output, options, policy, &mut summary)
         }
         RecordFormat::Text => {
-            process_text_records(schema, input, &mut output, options, policy, &mut summary)?;
+            process_text_records(schema, input, &mut output, options, policy, &mut summary)
         }
     }
+    .map_err(|error| with_fatal_record_index(error, options, &summary))?;
 
     let elapsed_ms = start_time.elapsed().as_millis();
     summary.processing_time_ms = u64::try_from(elapsed_ms).unwrap_or(u64::MAX);
@@ -4196,6 +4207,30 @@ pub fn decode_file_to_jsonl_with_policy(
     );
 
     Ok(summary)
+}
+
+/// Name the record that ended a decode run, unless the error already does.
+///
+/// Output and internal failures belong to no record and are left alone.
+fn with_fatal_record_index(error: Error, options: &DecodeOptions, summary: &RunSummary) -> Error {
+    let located = error
+        .context
+        .as_ref()
+        .is_some_and(|context| context.record_index.is_some());
+    if located
+        || error.code() == ErrorCode::CBKC201_JSON_WRITE_ERROR
+        || error.family_prefix() == "CBKI"
+    {
+        return error;
+    }
+    match summary.failures.last() {
+        // Strict runs stop at the failure they noted last.
+        Some(failure) if options.strict_mode => error.with_record(failure.record_index),
+        // Otherwise framing broke after the records counted so far. With none
+        // counted, the layout itself may have been refused before any read.
+        _ if summary.total_records() > 0 => error.with_record(summary.total_records() + 1),
+        _ => error,
+    }
 }
 
 fn process_fixed_records<R: Read, W: Write>(
@@ -5467,20 +5502,20 @@ mod tests {
     }
 
     #[test]
-    fn rdw_odo_length_preserves_storage_after_nested_group() -> Result<()> {
+    fn rdw_odo_length_counts_storage_outside_nested_group() -> Result<()> {
         let copybook_text = r"
             01 RECORD.
                05 HEADER PIC X(1).
+               05 STATUS-CODE PIC X(2).
                05 WRAP.
                   10 CNT PIC 9(3).
                   10 ITEMS OCCURS 1 TO 5 DEPENDING ON CNT PIC X(4).
-               05 TRAILER PIC X(2).
         ";
         let schema = parse_copybook(copybook_text)?;
         let json = serde_json::json!({
             "HEADER": "H",
-            "WRAP": {"CNT": "002", "ITEMS": ["ABCD", "WXYZ"]},
-            "TRAILER": "TT"
+            "STATUS-CODE": "TT",
+            "WRAP": {"CNT": "002", "ITEMS": ["ABCD", "WXYZ"]}
         });
 
         let scope = JsonScope::resolve(&schema.fields, json.as_object().unwrap());

@@ -212,7 +212,8 @@ pub enum Occurs {
     },
     /// Variable-size array (OCCURS DEPENDING ON)
     ODO {
-        /// Minimum number of elements
+        /// Minimum number of elements. In a parsed schema this is the minimum
+        /// in effect under the dialect, which can differ from the declared one.
         min: u32,
         /// Maximum number of elements
         max: u32,

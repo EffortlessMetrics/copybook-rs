@@ -289,14 +289,14 @@ fn test_projection_complex_nested_structure() {
             05  HEADER.
                 10  TRANSACTION-ID  PIC 9(10).
                 10  TIMESTAMP       PIC 9(8).
+            05  SUMMARY.
+                10  TOTAL-AMOUNT    PIC 9(9)V99.
             05  BODY.
                 10  ITEM-COUNT      PIC 9(3).
                 10  ITEMS OCCURS 1 TO 100 TIMES
                         DEPENDING ON ITEM-COUNT.
                     15  ITEM-CODE   PIC X(10).
                     15  QUANTITY    PIC 9(5).
-            05  FOOTER.
-                10  TOTAL-AMOUNT    PIC 9(9)V99.
     "#;
 
     let schema = parse_copybook(copybook).expect("Parse failed");
@@ -305,7 +305,7 @@ fn test_projection_complex_nested_structure() {
     let projected = project_schema(&schema, &["ITEMS".to_string(), "TOTAL-AMOUNT".to_string()])
         .expect("Projection failed");
 
-    // Should have TRANSACTION-RECORD with BODY (containing ITEM-COUNT and ITEMS) and FOOTER
+    // Should have TRANSACTION-RECORD with BODY (containing ITEM-COUNT and ITEMS) and SUMMARY
     assert_eq!(projected.fields.len(), 1);
     assert_eq!(projected.fields[0].name, "TRANSACTION-RECORD");
 
@@ -315,9 +315,9 @@ fn test_projection_complex_nested_structure() {
         .map(|f| f.name.as_str())
         .collect();
 
-    // Should include BODY (for ITEMS) and FOOTER (for TOTAL-AMOUNT)
+    // Should include BODY (for ITEMS) and SUMMARY (for TOTAL-AMOUNT)
     assert!(top_level_children.contains(&"BODY"));
-    assert!(top_level_children.contains(&"FOOTER"));
+    assert!(top_level_children.contains(&"SUMMARY"));
 
     // HEADER should not be included
     assert!(!top_level_children.contains(&"HEADER"));

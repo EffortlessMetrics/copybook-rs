@@ -121,19 +121,120 @@ fn records_encoded_under_a_dialect_decode_under_it() {
     assert_eq!(line["fields"], fields);
 }
 
-/// The dialect belongs to the tail table even when another table shares its name.
+fn parse(copybook: &str, dialect: Dialect) -> Schema {
+    parse_copybook_with_options(copybook, &ParseOptions::new().with_dialect(dialect)).unwrap()
+}
+
+fn project(schema: &Schema, selection: &[&str]) -> Schema {
+    let selection: Vec<String> = selection.iter().map(ToString::to_string).collect();
+    project_schema(schema, &selection).unwrap()
+}
+
+/// Two records whose tables share the name `T` and need 2 and 1 occurrences.
+const NAMESAKES: &str = "01 A.\n 05 C PIC 9.\n 05 T PIC X OCCURS 2 TO 3 DEPENDING ON C.\n\
+     01 B.\n 05 D PIC 9.\n 05 T PIC X OCCURS 1 TO 2 DEPENDING ON D.";
+
 #[test]
-fn dialect_minimum_applies_to_the_tail_table_only() {
-    let schema = parse_copybook_with_options(
-        "01 A.\n 05 C PIC 9.\n 05 T PIC X OCCURS 1 TO 2 DEPENDING ON C.\n\
-         01 B.\n 05 D PIC 9.\n 05 T PIC X OCCURS 1 TO 2 DEPENDING ON D.",
-        &ParseOptions::new().with_dialect(Dialect::ZeroTolerant),
-    )
-    .unwrap();
+fn dialect_applies_to_every_table() {
     let strict = options(RecordFormat::Fixed).with_strict_mode(true);
-    assert!(decode(&schema, b"1x 0  ", &strict).is_ok());
-    let error = decode(&schema, b"0  1x ", &strict).unwrap_err();
+    let schema = parse(NAMESAKES, Dialect::ZeroTolerant);
+    assert!(decode(&schema, b"0xyz0ZZ", &strict).is_ok());
+
+    // `C` and `D` both count to one, so only A.T is below its minimum.
+    let error = decode(&parse(NAMESAKES, Dialect::Normative), b"1xyz1ZZ", &strict).unwrap_err();
     assert_eq!(error.code, ErrorCode::CBKS301_ODO_CLIPPED);
+
+    let from_zero = NAMESAKES.replace("2 TO 3", "0 TO 3");
+    assert!(decode(&parse(&from_zero, Dialect::Normative), b"0xyz1ZZ", &strict).is_ok());
+    let error = decode(
+        &parse(&from_zero, Dialect::OneTolerant),
+        b"0xyz1ZZ",
+        &strict,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, ErrorCode::CBKS301_ODO_CLIPPED);
+}
+
+#[test]
+fn projected_table_keeps_its_own_minimum() {
+    let strict = options(RecordFormat::Fixed).with_strict_mode(true);
+    let lenient = options(RecordFormat::Fixed);
+    // Both tables hold one element: too few for A.T, enough for B.T.
+    let data = b"1xyz1ZZ";
+
+    let normative = parse(NAMESAKES, Dialect::Normative);
+    for selection in ["A", "A.T"] {
+        let schema = project(&normative, &[selection]);
+        let error = decode(&schema, data, &strict).unwrap_err();
+        assert_eq!(error.code, ErrorCode::CBKS301_ODO_CLIPPED);
+        assert_eq!(
+            decode(&schema, data, &lenient).unwrap(),
+            json!({"C": "1", "T": ["x", "y"]})
+        );
+    }
+    for selection in ["B", "B.T"] {
+        assert_eq!(
+            decode(&project(&normative, &[selection]), data, &strict).unwrap(),
+            json!({"D": "1", "T": ["Z"]})
+        );
+    }
+
+    let zero_tolerant = parse(NAMESAKES, Dialect::ZeroTolerant);
+    for (selection, expected) in [
+        ("A", json!({"C": "0", "T": []})),
+        ("A.T", json!({"C": "0", "T": []})),
+        ("B", json!({"D": "0", "T": []})),
+        ("B.T", json!({"D": "0", "T": []})),
+    ] {
+        let schema = project(&zero_tolerant, &[selection]);
+        assert_eq!(decode(&schema, b"0xyz0ZZ", &strict).unwrap(), expected);
+    }
+}
+
+#[test]
+fn projection_of_the_first_namesake_does_not_raise_its_count() {
+    let schema = parse(
+        "01 A.\n 05 C PIC 9.\n 05 T PIC X OCCURS 1 TO 5 DEPENDING ON C.\n\
+         01 B.\n 05 D PIC 9.\n 05 T PIC X OCCURS 3 TO 5 DEPENDING ON D.",
+        Dialect::Normative,
+    );
+    let schema = project(&schema, &["A"]);
+    for strict in [false, true] {
+        let options = options(RecordFormat::Fixed).with_strict_mode(strict);
+        assert_eq!(
+            decode(&schema, b"1ABCDE3VWXYZ", &options).unwrap(),
+            json!({"C": "1", "T": ["A"]})
+        );
+    }
+}
+
+#[test]
+fn projected_table_sharing_its_name_with_a_scalar_keeps_the_dialect() {
+    let schema = parse(
+        "01 A.\n 05 H.\n 10 T PIC X.\n 05 D PIC 9.\n 05 T PIC X OCCURS 2 TO 3 DEPENDING ON D.",
+        Dialect::ZeroTolerant,
+    );
+    let strict = options(RecordFormat::Fixed).with_strict_mode(true);
+    assert_eq!(
+        decode(&project(&schema, &["A.T"]), b"h1xyz", &strict).unwrap(),
+        json!({"D": "1", "T": ["x"]})
+    );
+}
+
+#[test]
+fn tables_sharing_a_name_are_checked_against_their_own_counter_when_encoding() {
+    let schema = parse(NAMESAKES, Dialect::ZeroTolerant);
+    let encode = EncodeOptions::new()
+        .with_codepage(Codepage::ASCII)
+        .with_format(RecordFormat::Fixed);
+    let schema = project(&schema, &["B"]);
+    let encode_b = |counter: &str, table: Value| {
+        let fields = json!({"D": counter, "T": table});
+        encode_record(&schema, &json!({ "fields": fields }), &encode)
+    };
+    assert!(encode_b("0", json!([])).is_ok());
+    let error = encode_b("1", json!(["x", "y"])).unwrap_err();
+    assert_eq!(error.code, ErrorCode::CBKE521_ARRAY_LEN_OOB);
 }
 
 // --- Trailing PIC X -----------------------------------------------------------
@@ -226,6 +327,52 @@ fn projected_group_view_round_trips() {
     assert_eq!(
         encode_record(&schema, &json!({ "fields": fields }), &encode).unwrap(),
         b"12x"
+    );
+}
+
+/// `D` is only in the projection because it holds the counter of `T`, so the
+/// rest of its bytes reach the JSON through the view alone.
+#[test]
+fn selected_view_is_decoded_when_only_part_of_its_storage_is() {
+    let copybook = |view: &str| {
+        format!(
+            "01 R.\n 05 D.\n 10 C PIC 9.\n 10 D1 PIC X(2).\n 05 {view} REDEFINES D.\n 10 V1 PIC X(3).\n\
+             \x2005 T PIC X OCCURS 0 TO 3 DEPENDING ON C."
+        )
+    };
+    let named = parse(&copybook("V"), Dialect::Normative);
+    let variable = options(RecordFormat::RDW);
+    let expected = json!({"D": {"C": "2"}, "V1": "2ab", "V": {"V1": "2ab"}, "T": ["X", "Y"]});
+    for view in ["V", "V1"] {
+        let schema = project(&named, &[view, "T"]);
+        assert_eq!(decode(&schema, b"2abXY", &variable).unwrap(), expected);
+    }
+
+    // With the whole group selected, or no projection, the view adds nothing.
+    let whole = json!({"D": {"C": "2", "D1": "ab"}, "T": ["X", "Y"]});
+    let schema = project(&named, &["D", "V", "T"]);
+    assert_eq!(decode(&schema, b"2abXY", &variable).unwrap(), whole);
+    assert_eq!(decode(&named, b"2abXY", &variable).unwrap(), whole);
+
+    let unnamed = parse(&copybook("FILLER"), Dialect::Normative);
+    assert_eq!(
+        decode(&project(&unnamed, &["V1", "T"]), b"2abXY", &variable).unwrap(),
+        json!({"D": {"C": "2"}, "V1": "2ab", "T": ["X", "Y"]})
+    );
+    assert_eq!(decode(&unnamed, b"2abXY", &variable).unwrap(), whole);
+}
+
+/// SYNCHRONIZED slack is not a field that a projection removed.
+#[test]
+fn slack_bytes_do_not_make_a_redefined_group_look_partial() {
+    let schema = parse(
+        "01 R.\n 05 D.\n 10 A PIC X.\n 10 N PIC S9(4) COMP SYNC.\n\
+         \x2005 V REDEFINES D.\n 10 V1 PIC X(4).",
+        Dialect::Normative,
+    );
+    assert_eq!(
+        decode(&schema, b"x\0\0\x05", &options(RecordFormat::Fixed)).unwrap(),
+        json!({"D": {"A": "x", "N": "5"}})
     );
 }
 

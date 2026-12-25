@@ -16,18 +16,22 @@ impl Parser {
         let name = self.parse_field_name(level)?;
         let mut field = Field::new(level, name);
 
-        if level == 66 {
+        if matches!(level, 66 | 88) {
+            // A separator comma after the name means the same as a space.
             self.skip_line_breaks();
-            if !self.check(&Token::Renames) {
-                return Err(self.error_here(
-                    ErrorCode::CBKP001_SYNTAX,
-                    format!("Level-66 field '{}' must have RENAMES clause", field.name),
-                ));
+            while self.consume(&Token::Comma) {
+                self.skip_line_breaks();
             }
         }
 
+        if level == 66 && !self.check(&Token::Renames) {
+            return Err(self.error_here(
+                ErrorCode::CBKP001_SYNTAX,
+                format!("Level-66 field '{}' must have RENAMES clause", field.name),
+            ));
+        }
+
         if level == 88 {
-            self.skip_line_breaks();
             let has_values = match self.current_token().map(|token_pos| &token_pos.token) {
                 Some(Token::Value) => true,
                 Some(Token::Identifier(word)) => word.eq_ignore_ascii_case("VALUES"),

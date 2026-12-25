@@ -92,11 +92,6 @@ fn odo_min2_record(count: u8) -> Vec<u8> {
     data
 }
 
-/// Build an EBCDIC record for `ODO_MIN0_CPY` with the given count value.
-fn odo_min0_record(count: u8) -> Vec<u8> {
-    odo_min2_record(count) // Same layout, different schema
-}
-
 /// Simple EBCDIC record for `SIMPLE_CPY` (13 bytes).
 #[allow(dead_code)]
 fn simple_record() -> Vec<u8> {
@@ -111,13 +106,6 @@ fn setup_odo_min2(count: u8) -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("create temp dir");
     std::fs::write(dir.path().join("schema.cpy"), ODO_MIN2_CPY).unwrap();
     std::fs::write(dir.path().join("data.bin"), odo_min2_record(count)).unwrap();
-    dir
-}
-
-fn setup_odo_min0(count: u8) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().expect("create temp dir");
-    std::fs::write(dir.path().join("schema.cpy"), ODO_MIN0_CPY).unwrap();
-    std::fs::write(dir.path().join("data.bin"), odo_min0_record(count)).unwrap();
     dir
 }
 
@@ -246,8 +234,140 @@ fn decode_dialect_normative_valid_count() {
     assert_no_panic(&stderr_str(&output));
 }
 
+// 6. The dialect decides whether decode and verify accept a counter
 // =========================================================================
-// 6. Decode with --dialect 0 allows counter=0 on min_count=2 schema
+
+const PROFILE: &str = r#"
+schema_version = 2
+[source]
+dialect = "DIALECT"
+[framing]
+kind = "rdw"
+reserved_bytes = "lenient"
+[representation]
+codepage = "cp037"
+[decode]
+unmappable = "error"
+json_numbers = "lossless"
+[encode]
+unmappable = "error"
+[limits]
+maximum_record_length = 32760
+maximum_errors = 100
+"#;
+
+/// Where a run takes its dialect from.
+#[derive(Debug, Clone, Copy)]
+enum DialectSource {
+    Flag,
+    Environment,
+    Profile,
+}
+
+/// A strict `decode` or `verify` run on the RDW file `data.rdw` in `dir`.
+fn strict_rdw_command(
+    dir: &tempfile::TempDir,
+    subcommand: &str,
+    source: DialectSource,
+    dialect: &str,
+) -> Command {
+    let mut command = Command::cargo_bin("copybook").unwrap();
+    command
+        .env_remove("COPYBOOK_DIALECT")
+        .args([subcommand, "--strict"]);
+    if let DialectSource::Profile = source {
+        let name = match dialect {
+            "n" => "normative",
+            "0" => "zero-tolerant",
+            _ => "one-tolerant",
+        };
+        let profile = temp_path(dir, "profile.toml");
+        std::fs::write(&profile, PROFILE.replace("DIALECT", name)).unwrap();
+        command.arg("--profile").arg(profile);
+    } else {
+        command.args(["--format", "rdw", "--codepage", "cp037"]);
+        if let DialectSource::Flag = source {
+            command.args(["--dialect", dialect]);
+        } else {
+            command.env("COPYBOOK_DIALECT", dialect);
+        }
+    }
+    command
+        .arg(temp_path(dir, "schema.cpy"))
+        .arg(temp_path(dir, "data.rdw"));
+    command
+}
+
+/// Decode and verify one RDW record under `dialect` from every source.
+///
+/// `items` is the expected table, or `None` when the counter must be rejected.
+fn check_dialect(copybook: &str, count: u8, dialect: &str, items: Option<&serde_json::Value>) {
+    let dir = write_temp_file("schema.cpy", copybook.as_bytes());
+    let payload = &odo_min2_record(count)[..2 + 4 * usize::from(count)];
+    let header = [0, u8::try_from(payload.len()).unwrap(), 0, 0];
+    std::fs::write(temp_path(&dir, "data.rdw"), [&header[..], payload].concat()).unwrap();
+
+    for source in [
+        DialectSource::Flag,
+        DialectSource::Environment,
+        DialectSource::Profile,
+    ] {
+        let case = format!("dialect {dialect} from {source:?}, count {count}");
+        let out_path = temp_path(&dir, "out.jsonl");
+        let decode = strict_rdw_command(&dir, "decode", source, dialect)
+            .arg("--output")
+            .arg(&out_path)
+            .output()
+            .expect("run decode");
+        let verify = strict_rdw_command(&dir, "verify", source, dialect)
+            .output()
+            .expect("run verify");
+
+        assert_eq!(
+            decode.status.success(),
+            items.is_some(),
+            "decode, {case}: {}",
+            stderr_str(&decode)
+        );
+        assert_eq!(
+            verify.status.success(),
+            items.is_some(),
+            "verify, {case}: {}",
+            stderr_str(&verify)
+        );
+        if let Some(items) = items {
+            let jsonl = std::fs::read_to_string(&out_path).unwrap();
+            let record: serde_json::Value = serde_json::from_str(&jsonl).unwrap();
+            assert_eq!(&record["fields"]["ITEMS"], items, "{case}");
+        } else {
+            for output in [&decode, &verify] {
+                let text = stdout_str(output) + &stderr_str(output);
+                assert!(text.contains("CBKS301_ODO_CLIPPED"), "{case}: {text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn zero_tolerant_dialect_accepts_counts_below_the_declared_minimum() {
+    check_dialect(ODO_MIN2_CPY, 0, "0", Some(&serde_json::json!([])));
+    check_dialect(
+        ODO_MIN2_CPY,
+        1,
+        "0",
+        Some(&serde_json::json!([{"ITEM-VAL": "ITM0"}])),
+    );
+    check_dialect(ODO_MIN2_CPY, 1, "n", None);
+}
+
+#[test]
+fn one_tolerant_dialect_requires_one_occurrence() {
+    check_dialect(ODO_MIN0_CPY, 0, "1", None);
+    check_dialect(ODO_MIN0_CPY, 0, "n", Some(&serde_json::json!([])));
+}
+
+// =========================================================================
+// 7. Decode with --dialect 0 invents no elements in a fixed record
 // =========================================================================
 
 #[test]
@@ -271,7 +391,6 @@ fn decode_dialect_zero_tolerant_allows_zero_count() {
         .arg(&out_path)
         .output()
         .expect("run decode");
-    // Zero-tolerant should allow count=0 even when declared min is 2
     assert_eq!(
         output.status.code(),
         Some(0),
@@ -279,40 +398,9 @@ fn decode_dialect_zero_tolerant_allows_zero_count() {
         stderr_str(&output)
     );
     assert_no_panic(&stderr_str(&output));
-}
-
-// =========================================================================
-// 7. Decode with --dialect 1 and ODO min_count=0 raises min to 1
-// =========================================================================
-
-#[test]
-fn decode_dialect_one_tolerant_with_min0_schema() {
-    let dir = setup_odo_min0(1); // count=1, min_count=0 but one-tolerant clamps to 1
-    let out_path = temp_path(&dir, "out.jsonl");
-    let output = Command::cargo_bin("copybook")
-        .unwrap()
-        .args([
-            "decode",
-            "--format",
-            "fixed",
-            "--codepage",
-            "cp037",
-            "--dialect",
-            "1",
-        ])
-        .arg(temp_path(&dir, "schema.cpy"))
-        .arg(temp_path(&dir, "data.bin"))
-        .arg("--output")
-        .arg(&out_path)
-        .output()
-        .expect("run decode");
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "stderr: {}",
-        stderr_str(&output)
-    );
-    assert_no_panic(&stderr_str(&output));
+    let jsonl = std::fs::read_to_string(&out_path).unwrap();
+    let record: serde_json::Value = serde_json::from_str(&jsonl).unwrap();
+    assert_eq!(record["fields"]["ITEMS"], serde_json::json!([]));
 }
 
 // =========================================================================

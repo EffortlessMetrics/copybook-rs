@@ -569,12 +569,7 @@ impl Parser {
         // Collect all fields for counter lookups
         let all_fields = Self::collect_all_fields(fields);
 
-        // Validate each field group hierarchically
-        for field in fields {
-            self.validate_odo_in_group(field, &all_fields, false)?;
-        }
-
-        Ok(())
+        self.validate_odo_in_siblings(fields, None, &all_fields, false)
     }
 
     /// Check if a field is inside a REDEFINES region by walking the path
@@ -677,44 +672,77 @@ impl Parser {
         // Determine if we're now inside an OCCURS/ODO region
         let child_inside_occurs = inside_occurs || field.occurs.is_some();
 
-        // Recursively validate children and check ODO tail constraints
-        for (i, child) in field.children.iter().enumerate() {
-            // Check if child is ODO and enforce tail position rule
-            if child
-                .occurs
-                .as_ref()
-                .is_some_and(|o| matches!(o, Occurs::ODO { .. }))
-                && !self.is_odo_at_tail_sibling_based(child, &field.children, i)
+        self.validate_odo_in_siblings(
+            &field.children,
+            Some(field),
+            all_fields,
+            child_inside_occurs,
+        )
+    }
+
+    /// Validate a sibling list (`parent` is `None` for the top-level items),
+    /// including that no storage follows an ODO array. The array may end a
+    /// sibling's subtree at any depth: whatever comes after that sibling still
+    /// moves with the array's length.
+    fn validate_odo_in_siblings(
+        &self,
+        siblings: &[Field],
+        parent: Option<&Field>,
+        all_fields: &[&Field],
+        inside_occurs: bool,
+    ) -> Result<()> {
+        for (i, sibling) in siblings.iter().enumerate() {
+            let mut later_storage = siblings
+                .iter()
+                .skip(i + 1)
+                .filter(|later| self.is_storage_field(later));
+
+            if matches!(sibling.occurs, Some(Occurs::ODO { .. })) && later_storage.next().is_some()
+            {
+                return Err(Error::new(
+                    ErrorCode::CBKP021_ODO_NOT_TAIL,
+                    match parent {
+                        Some(parent) => format!(
+                            "ODO array '{}' must be last storage field under '{}'",
+                            sibling.path, parent.path
+                        ),
+                        None => format!(
+                            "ODO array '{}' must be the last storage in the copybook",
+                            sibling.path
+                        ),
+                    },
+                ));
+            }
+
+            self.validate_odo_in_group(sibling, all_fields, inside_occurs)?;
+
+            // A REDEFINES view shares the storage of an earlier sibling, so it
+            // does not follow the array.
+            if let Some(array) = Self::find_nested_odo(sibling)
+                && let Some(later) = later_storage.find(|later| later.redefines_of.is_none())
             {
                 return Err(Error::new(
                     ErrorCode::CBKP021_ODO_NOT_TAIL,
                     format!(
-                        "ODO array '{}' must be last storage field under '{}'",
-                        child.path, field.path
+                        "ODO array '{}' must be last, but storage field '{}' follows '{}'",
+                        array.path, later.path, sibling.path
                     ),
                 ));
             }
-
-            // Recursively validate this child's subtree, passing down OCCURS context
-            self.validate_odo_in_group(child, all_fields, child_inside_occurs)?;
         }
 
         Ok(())
     }
 
-    /// Check if ODO array is the last storage sibling (structural, sibling-based logic)
-    fn is_odo_at_tail_sibling_based(
-        &self,
-        _odo_field: &Field,
-        siblings: &[Field],
-        odo_index: usize,
-    ) -> bool {
-        // Check if there are any storage fields after this ODO field among siblings
-        !siblings
-            .iter()
-            .skip(odo_index + 1)
-            .any(|sibling| self.is_storage_field(sibling))
-        // Return true if no storage siblings found after ODO
+    /// Find an ODO array below `field`
+    fn find_nested_odo(field: &Field) -> Option<&Field> {
+        field.children.iter().find_map(|child| {
+            if matches!(child.occurs, Some(Occurs::ODO { .. })) {
+                Some(child)
+            } else {
+                Self::find_nested_odo(child)
+            }
+        })
     }
 
     /// Check if a field is a storage field (excludes level 88 and non-storage field types)

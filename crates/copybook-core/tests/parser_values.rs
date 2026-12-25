@@ -224,3 +224,29 @@ fn decimal_value_literals_add_no_field() {
         }
     }
 }
+
+// --- Separator commas -------------------------------------------------------
+
+#[test]
+fn a_separator_comma_may_follow_a_level_66_or_88_name() {
+    for separator in [", ", ",\n ", "\n , "] {
+        let schema = parse(&format!(
+            "01 R.\n 05 A PIC X.\n 88 C{separator}VALUE 'Y'.\n 88 D{separator}VALUES 'N'.\n 05 B PIC X.\n 66 AL{separator}RENAMES B.\n"
+        ));
+        for (name, value) in [("C", "Y"), ("D", "N")] {
+            let kind = &find(&schema, name).kind;
+            assert!(
+                matches!(kind, FieldKind::Condition { values } if values == &[value]),
+                "{separator:?}: {kind:?}"
+            );
+        }
+        let alias = find(&schema, "AL").resolved_renames.as_ref().expect("AL");
+        assert_eq!((alias.offset, alias.length), (1, 1), "{separator:?}");
+    }
+
+    // The comma does not stand in for the clause.
+    assert_eq!(
+        error_code("01 R.\n 05 A PIC X.\n 88 C, PIC X.\n"),
+        Some(ErrorCode::CBKP001_SYNTAX)
+    );
+}

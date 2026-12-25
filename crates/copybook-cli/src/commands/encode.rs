@@ -55,9 +55,7 @@ pub fn run(
             strict: options.strict,
             strict_comments: options.strict_comments,
             codepage: &codepage,
-            // Name FILLER items as `decode --emit-filler` does, so that their
-            // content is recognised rather than dropped.
-            emit_filler: true,
+            emit_filler: false,
             dialect: options.dialect,
         },
         options.select,
@@ -81,7 +79,8 @@ pub fn run(
         .with_float_format(options.float_format)
         .with_text_terminator(options.text_terminator);
 
-    // A fail-fast run that stopped early holds only a prefix of the data, so it
+    // Both `--strict` and `--fail-fast` stop at the first bad record. A run that
+    // stopped early holds only a prefix of the data, so it
     // must not replace an earlier complete output.
     let Some((summary, write_to_stdout)) = run_with_output(
         input,
@@ -95,7 +94,7 @@ pub fn run(
                 options.execution_policy,
             )?)
         },
-        |summary| !(options.fail_fast && summary.has_errors()),
+        |summary| !(error_policy.strict_mode && summary.has_errors()),
     )?
     else {
         return Ok(ExitCode::Ok);
@@ -129,7 +128,7 @@ pub fn run(
             first.error.code(),
         );
     }
-    if options.fail_fast && summary.has_errors() && !write_to_stdout {
+    if error_policy.strict_mode && summary.has_errors() && !write_to_stdout {
         failure_output.push_str("No output file was written.\n");
     }
     if !failure_output.is_empty() {
@@ -149,7 +148,7 @@ pub fn run(
             "Consider checking your input data format and copybook compatibility."
         )?;
         write_stderr_all(err_output.as_bytes())?;
-    } else if summary.records_with_errors > 0 && !options.fail_fast {
+    } else if summary.records_with_errors > 0 && !error_policy.strict_mode {
         let mut err_output = String::new();
         err_output.push('\n');
         writeln!(
@@ -160,14 +159,14 @@ pub fn run(
         write_stderr_all(err_output.as_bytes())?;
     }
 
-    // Check for fatal errors when fail-fast is enabled. Nothing was published.
+    // The first bad record is fatal when the run stops there. Nothing was published.
     //
     // `map_error_to_exit_code` derives the process exit code from the CBK* prefix it
     // finds in the error chain, and `parse_prefix_from_str` only inspects the message's
     // *first* whitespace-delimited token. A message that opens with prose therefore
     // carries no recoverable family and falls through to `ExitCode::Internal`, telling
     // the user their bad input was a bug in copybook-rs. Lead with the stable code.
-    if options.fail_fast && summary.has_errors() {
+    if error_policy.strict_mode && summary.has_errors() {
         if let Some(first) = summary.failures.first() {
             return Err(first.error.clone()).with_context(|| {
                 format!(

@@ -204,6 +204,7 @@ pub(crate) fn resolve_layout_with_feature_flags(
 
     // Detect and set tail ODO information (applying dialect to min_count)
     detect_tail_odo(schema, &context, dialect);
+    apply_dialect_to_odo_arrays(&mut schema.fields, dialect);
 
     // Resolve RENAMES (level-66) aliases
     resolve_renames_aliases(&mut schema.fields, feature_flags)
@@ -518,6 +519,19 @@ fn detect_tail_odo(schema: &mut Schema, context: &LayoutContext, dialect: Dialec
             max_count: tail_odo.max_count,
             array_path: array_field_name,
         });
+    }
+}
+
+/// Store the minimum in effect under `dialect` on every ODO array.
+///
+/// Each array carries its own minimum, so that it still applies when a
+/// projection drops the other arrays.
+fn apply_dialect_to_odo_arrays(fields: &mut [Field], dialect: Dialect) {
+    for field in fields {
+        if let Some(Occurs::ODO { min, .. }) = &mut field.occurs {
+            *min = effective_min_count(dialect, *min);
+        }
+        apply_dialect_to_odo_arrays(&mut field.children, dialect);
     }
 }
 

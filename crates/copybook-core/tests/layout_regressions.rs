@@ -256,13 +256,13 @@ fn odo_counter_precedence_uses_declaration_order() {
         r"
        01 R1.
           05 CNT PIC 9.
-          05 T1 PIC X OCCURS 1 TO 3 DEPENDING ON CNT.
+          05 A PIC X(3).
        01 R2.
           05 CNT PIC 9.
           05 T2 PIC X OCCURS 1 TO 3 DEPENDING ON CNT.
     ",
         8,
-        &[("R1.T1", 1, 1), ("R2.CNT", 4, 1), ("R2.T2", 5, 1)],
+        &[("R1.A", 1, 3), ("R2.CNT", 4, 1), ("R2.T2", 5, 1)],
     );
 }
 

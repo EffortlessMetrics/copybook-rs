@@ -470,19 +470,17 @@ fn temp_path_for(target: &Path) -> PathBuf {
 }
 /// Determine the exit code of a completed run.
 ///
-/// Warnings alone succeed. Otherwise the most severe family among the captured
-/// record failures decides, as it does for fatal errors. `failure_code` covers
+/// Warnings alone succeed. Otherwise the most severe family among all record
+/// failures decides, as it does for fatal errors. `failure_code` covers
 /// families without an exit code of their own.
 pub fn determine_exit_code(summary: &RunSummary, failure_code: ExitCode) -> ExitCode {
     if !summary.has_errors() {
         return ExitCode::Ok;
     }
     summary
-        .failures
+        .failed_families
         .iter()
-        .map(|failure| {
-            ExitCode::from_family_prefix(failure.error.family_prefix()).unwrap_or(failure_code)
-        })
+        .map(|family| ExitCode::from_family_prefix(family).unwrap_or(failure_code))
         .max_by_key(|code| code.precedence())
         .unwrap_or(failure_code)
 }

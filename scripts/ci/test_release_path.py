@@ -309,6 +309,15 @@ class PublishGateTests(ReleaseCase):
         self.tag(approved)
         self.assert_rejected("Approved-Commit is")
 
+    def test_tag_moved_off_the_approved_checkout(self) -> None:
+        """The approval matches the checkout, but the tag names another commit."""
+        approved = self.approval()
+        candidate = self.git("rev-parse", "HEAD")
+        self.commit("not reviewed")
+        self.tag(approved)
+        self.git("checkout", "-q", candidate)
+        self.assert_rejected("does not point at the checked-out commit")
+
     def test_commit_not_on_main(self) -> None:
         self.commit("side branch", push=False)
         self.tag(self.approval())
@@ -454,7 +463,13 @@ class WorkflowWiringTests(unittest.TestCase):
 
     def test_smoke_is_rehearsed_before_publication(self) -> None:
         names = [block.split("\n", 1)[0].removeprefix("name: ") for block in steps("publish")]
-        self.assertLess(names.index("Rehearse the registry smoke against the release build"), names.index(PUBLISH))
+        rehearsal = "Rehearse the registry smoke against the release build"
+        self.assertLess(names.index(rehearsal), names.index(PUBLISH))
+        block = step("publish", rehearsal)
+        # Registry mode cannot resolve a version that is not published yet.
+        self.assertRegex(block, r"(?m)^        RELEASE_SMOKE_DEPS: local$")
+        self.assertIn("COPYBOOK_CLI_BIN: ${{ github.workspace }}/target/release/copybook\n", block)
+        self.assertRegex(block, r'(?m)^      run: bash scripts/ci/release_smoke\.sh "\$\{RELEASE_TAG\}"$')
 
     def test_every_workspace_cargo_command_is_locked(self) -> None:
         commands = re.findall(r"(?m)^.*\bcargo (?:build|test|run|publish|package)\b.*$", WORKFLOW)
@@ -468,6 +483,19 @@ class WorkflowWiringTests(unittest.TestCase):
         self.assertIsNone(re.search(r"(?m)^      shell:", job))
         self.assertIn("ref: ${{ needs.publish.outputs.commit }}", job)
         self.assertCountEqual(re.findall(r"(?m)^ +triple: (\S+)$", job), TRIPLES)
+
+    def test_binaries_use_the_approved_compiler_and_leave_the_source_clean(self) -> None:
+        # No later step compares the compiler of the binaries with the approval.
+        install = step("release-binaries", "Install the approved toolchain")
+        self.assertIn("APPROVED_RUSTC: ${{ needs.publish.outputs.rustc }}\n", install)
+        self.assertRegex(install, r'(?m)^        rustup toolchain install "\$\{APPROVED_RUSTC\}" ')
+        self.assertRegex(
+            install, r'(?m)^        echo "RUSTUP_TOOLCHAIN=\$\{APPROVED_RUSTC\}" >> "\$\{GITHUB_ENV\}"$'
+        )
+        self.assertEqual(JOBS["release-binaries"].count("RUSTUP_TOOLCHAIN"), 1)
+        build = step("release-binaries", "Build release CLI binary")
+        self.assertNotIn("cargo +", build)
+        self.assertRegex(build, r"(?m)^        cargo build .*\n        git diff --exit-code$")
 
     def test_success_waits_for_the_binaries(self) -> None:
         job = JOBS["notify-success"]

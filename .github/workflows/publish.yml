@@ -611,6 +611,9 @@ jobs:
         set -euo pipefail
         cargo build --locked --release -p copybook-cli --target "${{ matrix.triple }}"
         git diff --exit-code
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.12'
     - name: Package and smoke-test the release build
       run: |
         python scripts/ci/release_assets.py package --dir dist --triple "${{ matrix.triple }}" \
@@ -641,6 +644,9 @@ jobs:
       with:
         name: downloaded-draft-assets
         path: verify
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.12'
     - name: Execute attached bytes outside the checkout
       shell: bash
       run: python scripts/ci/release_assets.py attached --dir verify --triple "${{ matrix.triple }}"

@@ -113,7 +113,10 @@ If any step fails, do not proceed.
 The `release_smoke.sh` line rehearses the blocking post-publish smoke. The tag
 fixes that script, so a stale probe found after publication cannot be corrected
 for that release. The `Publish Dry Run` workflow runs the same rehearsal on
-Linux, and `publish.yml` repeats it before the first upload.
+Linux, and `publish.yml` repeats it before the first upload. The rehearsal
+also measures Linux peak RSS while verifying 52,428,800 fixed records
+(2,621,440,000 bytes). The count must be complete with zero errors and peak
+RSS below 256 MiB. This evidence covers the selected Fixed fixture only.
 
 The binary archives ship `THIRD_PARTY_NOTICES.md`. Check that it still matches
 the lockfile:

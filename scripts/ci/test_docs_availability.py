@@ -75,8 +75,41 @@ class RedirectDiscriminatorTest(unittest.TestCase):
         kind, _ = classify_docs("copybook", "0.8.1", None)
         self.assertEqual(kind, "unknown")
 
+    def test_version_must_be_in_the_configured_docs_tree(self):
+        for url in ("https://other.invalid/copybook/0.8.1/copybook/",
+                    f"{BASE}/search?next=/copybook/0.8.1/copybook/",
+                    f"{BASE}/other/copybook/0.8.1/copybook/"):
+            with self.subTest(url=url):
+                kind, _ = classify_docs("copybook", "0.8.1", url)
+                self.assertNotEqual(kind, "built")
+
 
 class OverallTest(unittest.TestCase):
+    def test_unsuccessful_responses_cannot_supply_docs_via_location(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = lib_workspace(Path(tmp), ["demo", "tool"], bin_only=frozenset({"tool"}))
+            for package in ("demo", "tool"):
+                for status in (302, 429, 503):
+                    with self.subTest(package=package, status=status):
+                        crate = f"{BASE}/crate/{package}/0.8.1"
+                        docs = f"{BASE}/{package}/0.8.1"
+                        fetch = fetch_of({crate: (200, crate), docs: (status, f"{docs}/{package}/")})
+                        result = check_plan(plan(package), fetch, workspace, 5.0, 0, BASE)
+                        self.assertEqual(result["overall"], "incomplete")
+                        self.assertEqual(result["crates"][0]["status"], "unknown")
+                        self.assertIn(str(status), result["crates"][0]["reason"])
+
+    def test_404_with_location_is_still_pending_for_a_library(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = lib_workspace(Path(tmp), ["demo"])
+            fetch = fetch_of({
+                f"{BASE}/crate/demo/0.8.1": (200, f"{BASE}/crate/demo/0.8.1"),
+                f"{BASE}/demo/0.8.1": (404, f"{BASE}/demo/0.8.1/demo/"),
+            })
+            result = check_plan(plan("demo"), fetch, workspace, 5.0, 0, BASE)
+            self.assertEqual(result["overall"], "incomplete")
+            self.assertEqual(result["crates"][0]["status"], "pending")
+
     def test_all_built_is_ready(self):
         with tempfile.TemporaryDirectory() as tmp:
             workspace = lib_workspace(Path(tmp), ["demo"])

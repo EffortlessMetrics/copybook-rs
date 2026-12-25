@@ -515,6 +515,13 @@ class WorkflowWiringTests(unittest.TestCase):
         self.assertIn("fromJSON(needs.publish.outputs.matrix)", job)
         self.assertIn("release_assets.py matrix", JOBS["publish"])
         self.assertIn("needs: readiness", JOBS["publish"])
+        self.assertIn("ref: ${{ needs.readiness.outputs.commit }}", JOBS["publish"])
+        for name in ("smoke-test", "smoke-test-experimental", "registry-docs", "github-release",
+                     "release-binaries", "attached-binaries", "notify-success"):
+            self.assertIn("ref: ${{ needs.publish.outputs.commit }}", JOBS[name], name)
+        for name in ("release-binaries", "attached-binaries"):
+            self.assertIn("actions/setup-python@", JOBS[name])
+            self.assertIn("python-version: '3.12'", JOBS[name])
         self.assertIn("release_readiness.py", JOBS["readiness"])
 
     def test_binaries_use_the_approved_compiler_and_leave_the_source_clean(self) -> None:

@@ -210,6 +210,8 @@ pub fn validate_odo_tail_position(
 /// # Errors
 /// Returns `CBKE501_JSON_TYPE_MISMATCH` with cluster path context when no view or
 /// more than one view is supplied.
+#[inline]
+#[must_use = "Handle the Result or propagate the error"]
 pub fn require_single_redefines_view(
     cluster_path: &str,
     views: &[&str],

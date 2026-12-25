@@ -1,0 +1,5 @@
+kind: fixed
+body: >-
+  Restore the codec documentation build on Rust 1.101 by using unambiguous
+  links to the diagnosis finding and manifest stability constant.
+time: 2026-12-25T20:08:00Z

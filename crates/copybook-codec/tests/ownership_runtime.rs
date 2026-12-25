@@ -11,9 +11,9 @@ use copybook_codec::determinism::{
 };
 use copybook_codec::options::resolve::{OptionSource, Resolved};
 use copybook_codec::ownership::{
-    MatchRole, OdoCount, OwnershipError, OwnershipMatch, OwnershipReport, OwnershipState,
-    RecordPresence, query_byte_owner, query_byte_owner_in_record, query_field_range,
-    query_field_range_in_record,
+    MatchRole, OccurrencePresence, OdoCount, OwnershipError, OwnershipMatch, OwnershipReport,
+    OwnershipState, RecordPresence, query_byte_owner, query_byte_owner_in_record,
+    query_field_range, query_field_range_in_record,
 };
 use copybook_codec::resolved_manifest::{GenerateInputs, ManifestTool, ResolvedManifest};
 use copybook_codec::runtime::{ScratchBuffers, SequenceRing, SequencedRecord, WorkerPool};
@@ -21,6 +21,7 @@ use copybook_codec::{
     Codepage, DecodeOptions, DeterminismMode, EncodeOptions, ExecutionPolicy, RecordFormat,
 };
 use copybook_core::dialect::Dialect;
+use copybook_core::layout::resolve_layout;
 use copybook_core::source_bundle::SourceBundle;
 use copybook_core::{ErrorCode, parse_copybook};
 use std::sync::mpsc;
@@ -28,8 +29,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 fn manifest_for(copybook: &str) -> ResolvedManifest {
+    manifest_under(copybook, Dialect::Normative)
+}
+
+fn manifest_under(copybook: &str, dialect: Dialect) -> ResolvedManifest {
     let bundle = SourceBundle::single("REC", copybook.as_bytes()).expect("bundle builds");
-    let schema = parse_copybook(copybook).expect("copybook parses");
+    let mut schema = parse_copybook(copybook).expect("copybook parses");
+    resolve_layout(&mut schema, dialect).expect("layout resolves");
     ResolvedManifest::generate(GenerateInputs {
         bundle: &bundle,
         profile: None,
@@ -42,7 +48,7 @@ fn manifest_for(copybook: &str) -> ResolvedManifest {
             source: OptionSource::Default,
         },
         dialect: Resolved {
-            value: Dialect::Normative,
+            value: dialect,
             source: OptionSource::Default,
         },
         framing: Resolved {
@@ -247,6 +253,83 @@ fn record_queries_find_the_odo_table_inside_a_later_filler_group() {
     assert_eq!((odo.min_count, odo.max_count), (1, 3));
 }
 
+/// N 0..1, then T X(3) one to three times at 1..10 and another T X(3) two to
+/// three times at 10..19, both at the path REC.FILLER.T.
+const TWIN_ODO_TABLES: &str = r"
+       01 REC.
+          05 N PIC 9(1).
+          05 FILLER.
+             10 T PIC X(3) OCCURS 1 TO 3 TIMES DEPENDING ON N.
+          05 FILLER.
+             10 T PIC X(3) OCCURS 2 TO 3 TIMES DEPENDING ON N.
+";
+
+/// Path, minimum, maximum, and tail flag of every ODO row.
+fn odo_rows(manifest: &ResolvedManifest) -> Vec<(&str, u32, u32, bool)> {
+    manifest
+        .odo_details
+        .iter()
+        .map(|row| (row.path.as_str(), row.min_count, row.max_count, row.is_tail))
+        .collect()
+}
+
+#[test]
+fn odo_tables_sharing_a_path_keep_their_own_bounds() {
+    let manifest = manifest_for(TWIN_ODO_TABLES);
+    assert_eq!(
+        odo_rows(&manifest),
+        [("REC.FILLER.T", 1, 3, false), ("REC.FILLER.T", 2, 3, true)]
+    );
+    // Bytes 5 and 14 are both in the second occurrence of their table, which
+    // only the second table's minimum of two guarantees.
+    for (byte, start, end, min, presence) in [
+        (5, 1, 10, 1, OccurrencePresence::Possible),
+        (14, 10, 19, 2, OccurrencePresence::Guaranteed),
+    ] {
+        let report = query_byte_owner(&manifest, byte);
+        let owner = primary(&report);
+        assert_eq!(
+            (owner.path.as_str(), owner.offset, owner.end),
+            ("REC.FILLER.T", start, end),
+            "byte {byte}"
+        );
+        let odo = owner.odo.as_ref().expect("bounds joined");
+        assert_eq!((odo.min_count, odo.max_count), (min, 3), "byte {byte}");
+        assert_eq!(owner.occurrences[0].index, 1, "byte {byte}");
+        assert_eq!(owner.occurrences[0].presence, presence, "byte {byte}");
+    }
+}
+
+#[test]
+fn record_queries_refuse_odo_tables_sharing_a_path() {
+    let manifest = manifest_for(TWIN_ODO_TABLES);
+    let record = RecordPresence {
+        odo_counts: vec![OdoCount {
+            table_path: "REC.FILLER.T".to_owned(),
+            actual: 2,
+        }],
+        record_len: 13,
+    };
+    let decoded = serde_json::json!({"N": "2", "FILLER": {"T": ["AAA", "BBB"]}});
+    let refusals = [
+        query_byte_owner_in_record(&manifest, 0, &record).expect_err("byte query refused"),
+        query_field_range_in_record(&manifest, "N", &record).expect_err("field query refused"),
+        RecordPresence::from_decoded(&manifest, &decoded, 13).expect_err("presence refused"),
+    ];
+    for refusal in refusals {
+        assert_eq!(
+            refusal,
+            OwnershipError::AmbiguousField {
+                query: "REC.FILLER.T".to_owned(),
+                candidates: vec![
+                    "REC.FILLER.T [1..10]".to_owned(),
+                    "REC.FILLER.T [10..19]".to_owned(),
+                ],
+            }
+        );
+    }
+}
+
 #[test]
 fn each_filler_view_redefines_its_own_storage() {
     // A 0..4 with A1/A2 over it; B 4..12 with B1/B2 over it.
@@ -355,18 +438,54 @@ fn tail_odo_table_is_listed_once_and_marked() {
              10 T PIC X(2) OCCURS 1 TO 3 TIMES DEPENDING ON N.
 ",
     );
-    let rows: Vec<(&str, u32, u32, bool)> = manifest
-        .odo_details
-        .iter()
-        .map(|row| (row.path.as_str(), row.min_count, row.max_count, row.is_tail))
-        .collect();
-    assert_eq!(rows, [("REC.G.T", 1, 3, true)]);
+    assert_eq!(odo_rows(&manifest), [("REC.G.T", 1, 3, true)]);
     let support: Vec<&str> = manifest
         .support
         .iter()
         .map(|entry| entry.feature.as_str())
         .collect();
     assert_eq!(support, ["occurs-depending"]);
+}
+
+#[test]
+fn tail_odo_minimum_follows_the_dialect() {
+    use OccurrencePresence::{Guaranteed, Possible};
+    // T starts at byte 1; its first occurrence is guaranteed only when the
+    // minimum in effect is at least one.
+    for (dialect, declared, effective, presence) in [
+        (Dialect::Normative, 2, 2, Guaranteed),
+        (Dialect::ZeroTolerant, 2, 0, Possible),
+        (Dialect::OneTolerant, 2, 2, Guaranteed),
+        (Dialect::Normative, 0, 0, Possible),
+        (Dialect::OneTolerant, 0, 1, Guaranteed),
+    ] {
+        let case = format!("{dialect:?}, declared {declared}");
+        let manifest = manifest_under(
+            &format!(
+                r"
+       01 REC.
+          05 N PIC 9(1).
+          05 T PIC X(2) OCCURS {declared} TO 3 TIMES DEPENDING ON N.
+"
+            ),
+            dialect,
+        );
+        assert_eq!(
+            odo_rows(&manifest),
+            [("REC.T", effective, 3, true)],
+            "{case}"
+        );
+        let report = query_byte_owner(&manifest, 1);
+        let owner = primary(&report);
+        assert_eq!(owner.occurrences[0].presence, presence, "{case}");
+        let repetition = owner.repetition.as_ref().expect("repeats");
+        assert_eq!(repetition.min_count, effective, "{case}");
+    }
+    // The dialect governs the tail table only.
+    assert_eq!(
+        odo_rows(&manifest_under(TWIN_ODO_TABLES, Dialect::ZeroTolerant)),
+        [("REC.FILLER.T", 1, 3, false), ("REC.FILLER.T", 0, 3, true)]
+    );
 }
 
 #[test]

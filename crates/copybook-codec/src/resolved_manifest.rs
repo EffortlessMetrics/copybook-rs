@@ -287,7 +287,9 @@ pub struct ManifestOccurs {
     pub kind: String,
     /// Fixed repetition count, or the ODO maximum.
     pub count: u32,
-    /// Minimum repetitions (equals `count` for fixed tables).
+    /// Minimum repetitions (equals `count` for fixed tables). The tail ODO
+    /// table records the minimum in effect under the manifest's dialect;
+    /// every other ODO table records the declared one.
     pub min_count: u32,
     /// ODO counter field path (`None` for fixed tables).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -316,7 +318,8 @@ pub struct ManifestOdoDetail {
     pub path: String,
     /// Path of the counter field.
     pub counter_path: String,
-    /// Minimum occurrence count.
+    /// Minimum occurrence count: for the tail table the one in effect under
+    /// the manifest's dialect, otherwise the declared one.
     pub min_count: u32,
     /// Maximum occurrence count.
     pub max_count: u32,
@@ -467,18 +470,24 @@ impl ResolvedManifest {
         let mut flat = FlatLayout::default();
         flatten_fields(&inputs.schema.fields, 0, &mut flat)?;
         // Layout resolution elects the table at the highest offset as the
-        // tail and records its bare name; mark that table's own row, so each
-        // table appears exactly once. Rows follow the ODO fields in order.
+        // tail, records its bare name, and applies the dialect to its minimum.
+        // Mark that table's own row, so each table appears exactly once, and
+        // carry the effective minimum on both the row and the field. Rows
+        // follow the ODO fields in order.
         if let Some(tail) = &inputs.schema.tail_odo
-            && let Some((_, row)) = flat
+            && let Some((field, row)) = flat
                 .fields
-                .iter()
+                .iter_mut()
                 .filter(|field| is_odo(field))
                 .zip(&mut flat.odos)
                 .filter(|(field, _)| short_name(&field.path) == short_name(&tail.array_path))
                 .max_by_key(|(field, _)| field.offset)
         {
             row.is_tail = true;
+            row.min_count = tail.min_count;
+            if let Some(occurs) = &mut field.occurs {
+                occurs.min_count = tail.min_count;
+            }
         }
         let support = support_entries(&flat.feature_ids);
         let record_len = flat.fields.iter().map(storage_end).max().unwrap_or(0);

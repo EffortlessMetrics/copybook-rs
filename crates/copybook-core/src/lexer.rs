@@ -364,6 +364,7 @@ impl<'a> Lexer<'a> {
         O: Into<LexerOptions>,
     {
         let options = options.into();
+        let input = strip_file_markers(input);
         let format = detect_format(input);
         let lines = preprocess_lines(input, format, options);
 
@@ -493,6 +494,30 @@ impl<'a> Lexer<'a> {
     }
 }
 
+/// Remove a leading byte order mark and a trailing Ctrl-Z end-of-file marker
+///
+/// Editors and file transfers add them; they are not source text.
+fn strip_file_markers(input: &str) -> &str {
+    let input = input.strip_prefix('\u{FEFF}').unwrap_or(input);
+    let source_len = input
+        .trim_end_matches(|c: char| c == '\u{1A}' || c.is_whitespace())
+        .len();
+    match input[source_len..].find('\u{1A}') {
+        Some(marker) => &input[..source_len + marker],
+        None => input,
+    }
+}
+
+/// Whether the line is a `>>SOURCE FORMAT` directive, which carries no storage
+///
+/// The format is still detected from the other lines.
+fn is_source_directive(line: &str) -> bool {
+    line.trim_start_matches(|c: char| c.is_ascii_digit() || c.is_whitespace())
+        .strip_prefix(">>")
+        .and_then(|directive| directive.split_whitespace().next())
+        .is_some_and(|word| word.eq_ignore_ascii_case("SOURCE"))
+}
+
 /// Whether the line has `*` (comment) or `/` (page eject) in indicator column 7
 fn is_indicator_comment(line: &str) -> bool {
     matches!(line.as_bytes().get(6), Some(b'*' | b'/'))
@@ -566,7 +591,8 @@ fn detect_format(input: &str) -> CobolFormat {
     let mut level_before_code_area = false;
 
     for line in &lines {
-        if line.trim().is_empty() || line.trim_start().starts_with('*') {
+        if line.trim().is_empty() || line.trim_start().starts_with('*') || is_source_directive(line)
+        {
             continue;
         }
 
@@ -647,7 +673,7 @@ fn process_fixed_form_line(line: &str, line_num: usize) -> ProcessedLine<'_> {
         };
     }
 
-    if line.starts_with('*') || is_indicator_comment(line) {
+    if line.starts_with('*') || is_indicator_comment(line) || is_source_directive(line) {
         return ProcessedLine {
             content: line,
             _original_line: line_num,
@@ -713,7 +739,7 @@ fn open_quote(text: &str) -> Option<char> {
 fn process_free_form_line(line: &str, line_num: usize, options: LexerOptions) -> ProcessedLine<'_> {
     let trimmed = line.trim_start();
 
-    if trimmed.starts_with('*') {
+    if trimmed.starts_with('*') || is_source_directive(line) {
         return ProcessedLine {
             content: line,
             _original_line: line_num,

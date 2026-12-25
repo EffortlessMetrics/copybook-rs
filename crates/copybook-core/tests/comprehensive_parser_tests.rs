@@ -121,11 +121,8 @@ fn test_edited_pic_error_normative() {
 
 #[test]
 fn test_sign_clause_as_edited_pic_normative() {
-    // NORMATIVE: SIGN LEADING/TRAILING are rejected as edited PIC syntax variants.
-    let sign_clauses = vec![
-        ("01 FIELD1 PIC S999 SIGN LEADING.", "SIGN LEADING"),
-        ("01 FIELD2 PIC S999 SIGN TRAILING.", "SIGN TRAILING"),
-    ];
+    // NORMATIVE: SIGN LEADING without SEPARATE is rejected; TRAILING is the default.
+    let sign_clauses = vec![("01 FIELD1 PIC S999 SIGN LEADING.", "SIGN LEADING")];
 
     for (sign_clause, description) in sign_clauses {
         let result = parse_copybook(sign_clause);
@@ -141,6 +138,7 @@ fn test_sign_clause_as_edited_pic_normative() {
     }
 
     let supported_clauses = vec![
+        "01 FIELD2 PIC S999 SIGN TRAILING.",
         "01 FIELD3 PIC S999 SIGN LEADING SEPARATE.",
         "01 FIELD4 PIC S999 SIGN IS LEADING SEPARATE.",
         "01 FIELD5 PIC S999 SIGN TRAILING SEPARATE.",

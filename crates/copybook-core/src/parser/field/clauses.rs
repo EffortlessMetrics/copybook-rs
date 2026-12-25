@@ -106,20 +106,18 @@ impl Parser {
         match word.to_ascii_uppercase().as_str() {
             "JUST" | "JUSTIFIED" => {
                 self.advance();
-                self.skip_line_breaks();
                 self.consume_word("RIGHT");
                 Ok(())
             }
             "ASCENDING" | "DESCENDING" if field.occurs.is_some() => {
                 self.advance();
-                self.skip_line_breaks();
                 self.consume_word("KEY");
+                self.skip_line_breaks();
                 self.consume(&Token::Is);
                 self.skip_name_list(word)
             }
             "INDEXED" if field.occurs.is_some() => {
                 self.advance();
-                self.skip_line_breaks();
                 self.consume_word("BY");
                 self.skip_name_list(word)
             }
@@ -137,8 +135,10 @@ impl Parser {
         }
     }
 
-    /// Consume an optional noise word that lexes as a plain identifier.
+    /// Consume an optional word that lexes as a plain identifier. It may stand
+    /// on the next line.
     pub(in crate::parser) fn consume_word(&mut self, expected: &str) -> bool {
+        self.skip_line_breaks();
         let matches = matches!(
             self.current_token().map(|token_pos| &token_pos.token),
             Some(Token::Identifier(word)) if word.eq_ignore_ascii_case(expected)
@@ -222,6 +222,10 @@ impl Parser {
 
     fn parse_synchronized_field_clause(&mut self, field: &mut Field) -> Result<()> {
         self.advance();
+        // LEFT and RIGHT do not move the field: alignment follows its usage.
+        if !self.consume_word("LEFT") {
+            self.consume_word("RIGHT");
+        }
         field.synchronized = true;
         Ok(())
     }

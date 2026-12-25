@@ -118,6 +118,18 @@ impl Parser {
             return Ok(None);
         }
 
+        // `TITLE 'text'` is a listing control like EJECT.
+        if matches!(&token, Token::Identifier(word) if word.eq_ignore_ascii_case("TITLE"))
+            && matches!(
+                self.peek_next().map(|next| &next.token),
+                Some(Token::StringLiteral(text)) if !text.contains('\n')
+            )
+        {
+            self.advance();
+            self.advance();
+            return Ok(None);
+        }
+
         let is_include = match &token {
             Token::Identifier(word) => ["COPY", "EXEC", "INCLUDE"]
                 .iter()

@@ -45,6 +45,29 @@ fn is_figurative_constant(word: &str) -> bool {
     .any(|constant| constant.eq_ignore_ascii_case(word))
 }
 
+/// True for a token that can start or continue a numeric literal: digits, signs
+/// and the commas that the lexer keeps inside an edited picture. Numbers too
+/// large for the lexer arrive as identifiers.
+fn is_number_part(token: &Token) -> bool {
+    match token {
+        Token::Number(_) | Token::Level(_) | Token::Level66 | Token::Level77 | Token::Level88 => {
+            true
+        }
+        Token::EditedPic(text) | Token::PicClause(text) | Token::Identifier(text) => text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b',')),
+        _ => false,
+    }
+}
+
+/// True for the exponent of a floating-point literal, such as `E3` or the `E`
+/// of `E+3`.
+fn is_exponent(token: &Token) -> bool {
+    matches!(token, Token::Identifier(text) if text
+        .strip_prefix(['E', 'e'])
+        .is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_digit() || b == b'-')))
+}
+
 /// True for a `B`-led identifier that continues a numeric PIC.
 ///
 /// The lexer emits a blank-insertion run such as `B999`, `B9B9`, or
@@ -989,7 +1012,9 @@ impl Parser {
     /// Parse USAGE clause
     fn parse_usage_clause(&mut self, field: &mut Field) -> Result<()> {
         // Optional IS keyword
+        self.skip_line_breaks();
         self.consume(&Token::Is);
+        self.skip_line_breaks();
 
         match self.current_token() {
             Some(TokenPos {
@@ -1047,6 +1072,7 @@ impl Parser {
 
     /// Parse REDEFINES clause
     fn parse_redefines_clause(&mut self, field: &mut Field) -> Result<()> {
+        self.skip_line_breaks();
         let target = match self.current_token().and_then(try_extract_data_name) {
             Some(n) => {
                 self.advance();
@@ -1066,6 +1092,7 @@ impl Parser {
 
     /// Parse OCCURS clause
     fn parse_occurs_clause(&mut self, field: &mut Field) -> Result<()> {
+        self.skip_line_breaks();
         let min = match self.current_token() {
             Some(TokenPos {
                 token: Token::Number(n),
@@ -1097,6 +1124,7 @@ impl Parser {
         let has_range = self.check(&Token::To);
         let max = if has_range {
             self.advance(); // consume TO
+            self.skip_line_breaks();
             match self.current_token() {
                 Some(TokenPos {
                     token: Token::Number(n),
@@ -1132,6 +1160,7 @@ impl Parser {
 
         self.skip_line_breaks();
         if self.consume(&Token::Depending) {
+            self.skip_line_breaks();
             if !self.consume(&Token::On) {
                 return Err(Error::new(
                     ErrorCode::CBKP001_SYNTAX,
@@ -1139,6 +1168,7 @@ impl Parser {
                 ));
             }
 
+            self.skip_line_breaks();
             let counter_field = match self.current_token().and_then(try_extract_data_name) {
                 Some(n) => {
                     self.advance();
@@ -1187,6 +1217,7 @@ impl Parser {
 
     /// Parse BLANK WHEN ZERO clause
     fn parse_blank_when_zero_clause(&mut self, field: &mut Field) -> Result<()> {
+        self.skip_line_breaks();
         if !self.consume(&Token::When) {
             return Err(Error::new(
                 ErrorCode::CBKP001_SYNTAX,
@@ -1194,6 +1225,7 @@ impl Parser {
             ));
         }
 
+        self.skip_line_breaks();
         if !self.consume(&Token::Zero) {
             return Err(Error::new(
                 ErrorCode::CBKP001_SYNTAX,
@@ -1209,6 +1241,7 @@ impl Parser {
     /// `SIGN [IS] SEPARATE [LEADING|TRAILING]`).
     fn parse_sign_clause(&mut self, field: &mut Field) -> Result<()> {
         // Optional IS keyword
+        self.skip_line_breaks();
         self.consume(&Token::Is);
 
         // Parse SIGN clause components in either order:
@@ -1220,6 +1253,7 @@ impl Parser {
         let mut saw_separate = false;
 
         for _ in 0..2 {
+            self.skip_line_breaks();
             if self.consume(&Token::Separate) {
                 if saw_separate {
                     return Err(Error::new(
@@ -1259,45 +1293,36 @@ impl Parser {
             break;
         }
 
-        if !saw_separate {
-            // SIGN without SEPARATE is not supported in this implementation
-            // (it would use overpunching which is already handled by signed zoned decimals)
-            return Err(Error::new(
+        if matches!(
+            &field.kind,
+            FieldKind::ZonedDecimal {
+                sign_separate: Some(_),
+                ..
+            }
+        ) {
+            return Err(self.error_here(
                 ErrorCode::CBKP001_SYNTAX,
-                "SIGN clause without SEPARATE is not supported (use S in PIC clause for overpunching)",
+                format!("Duplicate SIGN clause for '{}'", field.name),
             ));
         }
 
-        // Do not allow unknown tokens to silently attach to the SIGN clause.
-        // The next token should be a field clause boundary or the field terminator.
-        if let Some(next) = self.current_token() {
-            let next_is_boundary = matches!(
-                &next.token,
-                Token::Period
-                    | Token::Newline
-                    | Token::InlineComment(_)
-                    | Token::Pic
-                    | Token::Usage
-                    | Token::Redefines
-                    | Token::Renames
-                    | Token::Occurs
-                    | Token::Synchronized
-                    | Token::Value
-                    | Token::Blank
-                    | Token::Sign
-                    | Token::Comp
-                    | Token::Comp3
-                    | Token::Comp1
-                    | Token::Comp2
-                    | Token::Binary
-            );
-
-            if !next_is_boundary {
-                return Err(Error::new(
-                    ErrorCode::CBKP001_SYNTAX,
-                    "Invalid SIGN clause syntax. Expected SEPARATE with optional LEADING/TRAILING",
-                ));
+        if !saw_separate {
+            // TRAILING without SEPARATE is the default sign position, so it
+            // changes nothing. A group is an entry whose PIC is still to come,
+            // or one whose items all have that default.
+            if saw_placement
+                && placement == SignPlacement::Trailing
+                && matches!(
+                    &field.kind,
+                    FieldKind::ZonedDecimal { signed: true, .. } | FieldKind::Group
+                )
+            {
+                return Ok(());
             }
+            return Err(self.error_here(
+                ErrorCode::CBKP001_SYNTAX,
+                "SIGN clause without SEPARATE is supported only as TRAILING on a signed DISPLAY field",
+            ));
         }
 
         // Validate that field is a numeric display field
@@ -1344,45 +1369,55 @@ impl Parser {
     /// Parse Level-88 VALUE clause: literals and `THRU` ranges, separated by
     /// spaces, commas or line breaks
     fn parse_level88_value_clause(&mut self, field: &mut Field) -> Result<()> {
-        let mut values = Vec::new();
+        let mut values: Vec<String> = Vec::new();
 
         self.skip_line_breaks();
         if !self.consume(&Token::Is) {
             self.consume_word("ARE");
         }
 
+        let mut range_keyword = None;
+        let mut last_is_range = false;
         loop {
             self.skip_line_breaks();
             // Without the period, the next entry's level number is no value.
-            if self.starts_data_entry() {
+            if range_keyword.is_none() && self.starts_data_entry() {
                 break;
             }
-            let Some(mut value) = self.parse_literal() else {
+            let literals = self.parse_literals()?;
+            if literals.is_empty() {
                 break;
-            };
+            }
+            for literal in literals {
+                last_is_range = false;
+                match (range_keyword.take(), values.last_mut()) {
+                    (Some(keyword), Some(start)) => {
+                        *start = format!("{start} {keyword} {literal}");
+                        last_is_range = true;
+                    }
+                    _ => values.push(literal),
+                }
+            }
 
             self.skip_line_breaks();
-            let range_keyword = if self.consume(&Token::Through) {
-                Some("THROUGH")
-            } else if self.consume(&Token::Thru) {
-                Some("THRU")
-            } else {
-                None
-            };
-            if let Some(range_keyword) = range_keyword {
-                self.skip_line_breaks();
-                let end = self.parse_literal().ok_or_else(|| {
-                    self.error_here(
-                        ErrorCode::CBKP001_SYNTAX,
-                        format!("Expected a literal after {range_keyword}"),
-                    )
-                })?;
-                value = format!("{value} {range_keyword} {end}");
+            if !last_is_range {
+                if self.consume(&Token::Through) {
+                    range_keyword = Some("THROUGH");
+                } else if self.consume(&Token::Thru) {
+                    range_keyword = Some("THRU");
+                }
             }
-            values.push(value);
+            if range_keyword.is_none() {
+                // Optionally consume a comma before the next value
+                self.consume(&Token::Comma);
+            }
+        }
 
-            // Optionally consume a comma before the next value
-            self.consume(&Token::Comma);
+        if let Some(range_keyword) = range_keyword {
+            return Err(self.error_here(
+                ErrorCode::CBKP001_SYNTAX,
+                format!("Expected a literal after {range_keyword}"),
+            ));
         }
 
         if values.is_empty() {
@@ -1392,9 +1427,39 @@ impl Parser {
             ));
         }
 
+        self.skip_false_phrase()?;
+
         // Set field kind to Condition
         field.kind = FieldKind::Condition { values };
 
+        Ok(())
+    }
+
+    /// Skip an optional `[WHEN SET TO] FALSE [IS] literal` phrase. It names the
+    /// value that `SET ... TO FALSE` stores, which is not a condition value.
+    fn skip_false_phrase(&mut self) -> Result<()> {
+        self.skip_line_breaks();
+        let mut started = self.consume(&Token::When);
+        if self.consume_word("SET") {
+            started = true;
+            self.skip_line_breaks();
+            self.consume(&Token::To);
+        }
+        if self.consume_word("FALSE") {
+            self.skip_line_breaks();
+            self.consume(&Token::Is);
+            self.skip_line_breaks();
+            if self.parse_literals()?.is_empty() {
+                return Err(
+                    self.error_here(ErrorCode::CBKP001_SYNTAX, "Expected a literal after FALSE")
+                );
+            }
+        } else if started {
+            return Err(self.error_here(
+                ErrorCode::CBKP001_SYNTAX,
+                "Expected WHEN SET TO FALSE after the level-88 values",
+            ));
+        }
         Ok(())
     }
 
@@ -1418,12 +1483,14 @@ impl Parser {
 
         // Parse optional "OF IDENT" sequences
         loop {
+            self.skip_line_breaks();
             match self.current_token() {
                 Some(TokenPos {
                     token: Token::Identifier(name),
                     ..
                 }) if name.eq_ignore_ascii_case("OF") => {
                     self.advance(); // consume OF
+                    self.skip_line_breaks();
                     match self.current_token().and_then(try_extract_data_name) {
                         Some(n) => {
                             parts.push("OF".to_string());
@@ -1467,10 +1534,12 @@ impl Parser {
         }
 
         // Parse from-field qualified name
+        self.skip_line_breaks();
         let from_field = self.parse_qualified_name()?;
 
         let thru_field = if self.check(&Token::Through) || self.check(&Token::Thru) {
             self.advance();
+            self.skip_line_breaks();
             self.parse_qualified_name()?
         } else {
             // R5 support uses single-field RENAMES without explicit THROUGH/THRU.
@@ -1496,7 +1565,7 @@ impl Parser {
         self.consume(&Token::Is);
         self.skip_line_breaks();
 
-        if self.parse_literal().is_none() {
+        if self.parse_literals()?.is_empty() {
             return Err(
                 self.error_here(ErrorCode::CBKP001_SYNTAX, "Expected a literal after VALUE")
             );
@@ -1504,34 +1573,52 @@ impl Parser {
         Ok(())
     }
 
-    /// Parse one literal or figurative constant, or return `None` without
+    /// Parse a literal or figurative constant, or return an empty list without
     /// consuming anything when the current token does not start one
     ///
     /// The lexer splits literals such as `-1.25`, `X'00'` and `'it''s'` into
-    /// several tokens, but a literal never contains a space outside quotes, so
-    /// it is exactly one run of adjacent tokens.
-    fn parse_literal(&mut self) -> Option<String> {
+    /// several adjacent tokens. Only tokens that belong to the same literal are
+    /// joined, so `'A'COMP-3` leaves the usage to be parsed as a clause.
+    ///
+    /// A comma between digits (`1,2,3`) separates values, and the lexer may
+    /// hide it inside an edited picture (`9,99`), so numbers can yield several
+    /// literals at once.
+    fn parse_literals(&mut self) -> Result<Vec<String>> {
         if !self.starts_literal() {
-            return None;
+            return Ok(Vec::new());
         }
 
         let mut text = String::new();
         let mut previous: Option<TokenPos> = None;
+        let mut is_number = false;
         while let Some(token) = self.current_token().cloned() {
-            let ends_literal = match token.token {
-                Token::Newline | Token::InlineComment(_) | Token::Eof => true,
-                Token::Period | Token::Comma => !self.is_decimal_point(),
-                _ => false,
-            };
-            if ends_literal
-                || previous
-                    .as_ref()
-                    .is_some_and(|previous| previous.span.end != token.span.start)
-            {
-                break;
+            if let Some(previous) = &previous {
+                let continues = match (&previous.token, &token.token) {
+                    (Token::StringLiteral(_), Token::StringLiteral(_)) => true,
+                    // A typed literal such as `X'00'`
+                    (Token::Identifier(prefix) | Token::PicClause(prefix), next) if !is_number => {
+                        !is_figurative_constant(prefix) && matches!(next, Token::StringLiteral(_))
+                    }
+                    (_, Token::Period | Token::Comma) => is_number && self.is_decimal_point(),
+                    (_, next) => is_number && (is_number_part(next) || is_exponent(next)),
+                };
+                if !continues || previous.span.end != token.span.start {
+                    break;
+                }
+            } else {
+                is_number = is_number_part(&token.token) || token.token == Token::Period;
             }
 
             match (previous.map(|previous| previous.token), &token.token) {
+                // A valid literal never spans lines: column-7 continuations are
+                // already joined. The closing quote of this one is missing, and
+                // the text up to the next quote may hold whole entries.
+                (_, Token::StringLiteral(value)) if value.contains('\n') => {
+                    return Err(self.error_here(
+                        ErrorCode::CBKP001_SYNTAX,
+                        "Missing closing quote in a VALUE literal",
+                    ));
+                }
                 (None, Token::StringLiteral(value)) => text.push_str(value),
                 // A doubled quote stands for one quote character.
                 (Some(Token::StringLiteral(_)), Token::StringLiteral(value)) => {
@@ -1539,27 +1626,46 @@ impl Parser {
                     text.push_str(value);
                 }
                 (_, Token::Zero) => text.push_str("ZEROS"),
+                // Leading zeros are significant after the decimal point.
+                (Some(Token::Period), Token::Number(number)) => {
+                    let width = token.span.len();
+                    text.push_str(&format!("{number:0width$}"));
+                }
                 (_, other) => text.push_str(&other.to_string()),
             }
             previous = Some(token);
             self.advance();
         }
 
-        if text.eq_ignore_ascii_case("ALL") {
+        if is_number {
+            return Ok(text
+                .split(',')
+                .filter(|literal| !literal.is_empty())
+                .map(str::to_string)
+                .collect());
+        }
+
+        if text.eq_ignore_ascii_case("ALL")
+            && matches!(
+                previous.map(|token| token.token),
+                Some(Token::Identifier(_))
+            )
+        {
             self.skip_line_breaks();
             // A second `ALL` is not a literal; not descending keeps this flat.
             let repeats_all = matches!(
                 self.current_token().map(|t| &t.token),
                 Some(Token::Identifier(word)) if word.eq_ignore_ascii_case("ALL")
             );
-            if !repeats_all && let Some(repeated) = self.parse_literal() {
-                return Some(format!("ALL {repeated}"));
+            if !repeats_all {
+                let mut repeated = self.parse_literals()?;
+                if let Some(first) = repeated.first_mut() {
+                    *first = format!("ALL {first}");
+                    return Ok(repeated);
+                }
             }
-            return Some(text);
         }
-        // `99,` lexes as one edited picture; that comma is a separator.
-        text.truncate(text.trim_end_matches(',').len());
-        Some(text)
+        Ok(vec![text])
     }
 
     /// Whether the current token is a level number followed by a data name
@@ -1594,14 +1700,17 @@ impl Parser {
             | Token::Level88
             | Token::Zero => true,
             Token::Period => self.is_decimal_point(),
-            Token::Identifier(text) | Token::PicClause(text) | Token::EditedPic(text) => {
-                text.starts_with(|c: char| c.is_ascii_digit() || c == '+' || c == '-')
+            token @ (Token::Identifier(text) | Token::PicClause(text) | Token::EditedPic(text)) => {
+                is_number_part(token)
                     || is_figurative_constant(text)
-                    // A typed literal such as `X'00'`
-                    || self.peek_next().is_some_and(|next| {
-                        matches!(next.token, Token::StringLiteral(_))
-                            && next.span.start == current.span.end
-                    })
+                    // A typed literal such as `X'00'`; its prefix has one or
+                    // two letters.
+                    || (text.len() <= 2
+                        && text.bytes().all(|b| b.is_ascii_alphabetic())
+                        && self.peek_next().is_some_and(|next| {
+                            matches!(next.token, Token::StringLiteral(_))
+                                && next.span.start == current.span.end
+                        }))
             }
             _ => false,
         }

@@ -169,12 +169,9 @@ fn test_edited_pic_error_detection() -> TestResult {
 
 #[test]
 fn test_sign_clause_as_edited_pic() -> TestResult {
-    // NORMATIVE: SIGN LEADING/TRAILING are parse-rejected syntax variants.
+    // NORMATIVE: SIGN LEADING without SEPARATE is rejected; TRAILING is the default.
     // SIGN SEPARATE forms are accepted when sign-separate support is enabled.
-    let sign_clauses = vec![
-        "01 FIELD1 PIC S999 SIGN LEADING.",
-        "01 FIELD2 PIC S999 SIGN TRAILING.",
-    ];
+    let sign_clauses = vec!["01 FIELD1 PIC S999 SIGN LEADING."];
 
     for sign_clause in sign_clauses {
         let Err(error) = parse_copybook(sign_clause) else {
@@ -184,6 +181,7 @@ fn test_sign_clause_as_edited_pic() -> TestResult {
     }
 
     let supported_clauses = vec![
+        "01 FIELD2 PIC S999 SIGN TRAILING.",
         "01 FIELD3 PIC S999 SIGN LEADING SEPARATE.",
         "01 FIELD4 PIC S999 SIGN TRAILING SEPARATE.",
     ];

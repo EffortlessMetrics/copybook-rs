@@ -144,6 +144,15 @@ fn sign_separate_does_not_need_the_word_sign() {
         ("SIGN IS LEADING SEPARATE CHARACTER", SignPlacement::Leading),
         ("SEPARATE", SignPlacement::Trailing),
         ("\n   TRAILING SEPARATE", SignPlacement::Trailing),
+        ("LEADING SEPARATE\n   CHARACTER", SignPlacement::Leading),
+        (
+            "SIGN IS TRAILING SEPARATE\n   CHARACTER",
+            SignPlacement::Trailing,
+        ),
+        (
+            "SIGN\n IS\n LEADING\n SEPARATE\n CHARACTER\n DISPLAY",
+            SignPlacement::Leading,
+        ),
     ] {
         let schema = parse(&format!("05 A PIC S9(5) {clause}.\n05 B PIC X(2)."));
         let field = first_child(&schema);
@@ -160,13 +169,88 @@ fn sign_separate_does_not_need_the_word_sign() {
 
 #[test]
 fn leading_overpunch_without_separate_is_rejected() {
-    for clause in ["LEADING", "TRAILING", "SIGN LEADING"] {
+    // The sign would be read from the wrong byte.
+    for entry in [
+        "PIC S9(5) LEADING",
+        "PIC S9(5) SIGN LEADING",
+        "SIGN LEADING PIC S9(5)",
+        "PIC S9(5) SIGN",
+        "PIC 9(5) TRAILING",
+        "PIC X(5) TRAILING",
+        "PIC S9(5) LEADING SEPARATE\n TRAILING",
+        "PIC S9(5) TRAILING SEPARATE LEADING",
+    ] {
         assert_eq!(
-            error_code(&format!("01 A PIC S9(5) {clause}.")),
+            error_code(&format!("01 A {entry}.")),
             Some(ErrorCode::CBKP001_SYNTAX),
-            "{clause}"
+            "{entry}"
         );
     }
+}
+
+#[test]
+fn trailing_without_separate_is_the_default_sign_position() {
+    for entry in [
+        "PIC S9(4) TRAILING",
+        "PIC S9(4) SIGN IS TRAILING",
+        "PIC S9(4) SIGN IS\n TRAILING",
+        "SIGN TRAILING PIC S9(4)",
+        "PIC S9(4) TRAILING VALUE 5",
+    ] {
+        let entries = format!("05 A {entry}.\n05 B PIC X.");
+        assert_layout(&entries, &[("A", 0, 4), ("B", 4, 1)]);
+        let schema = parse(&entries);
+        assert!(
+            matches!(
+                first_child(&schema).kind,
+                FieldKind::ZonedDecimal {
+                    signed: true,
+                    sign_separate: None,
+                    ..
+                }
+            ),
+            "{entry}"
+        );
+    }
+}
+
+#[test]
+fn synchronized_accepts_left_and_right() {
+    // The word is documentation: a halfword binary still aligns to 2 bytes.
+    for clause in [
+        "SYNC",
+        "SYNC LEFT",
+        "SYNC RIGHT",
+        "SYNCHRONIZED LEFT",
+        "SYNCHRONIZED\n RIGHT",
+    ] {
+        let entries = format!("05 A PIC X.\n05 B PIC S9(4) COMP {clause}.\n05 C PIC X.");
+        assert_layout(&entries, &[("A", 0, 1), ("B", 2, 2), ("C", 4, 1)]);
+        assert!(parse(&entries).fields[0].children[1].synchronized);
+    }
+}
+
+#[test]
+fn clauses_may_wrap_between_any_two_words() {
+    let schema = parse(
+        "05 A PIC S9(5) USAGE\n IS\n COMP-3.
+         05 B\n REDEFINES\n A PIC X(3).
+         05 C PIC 9(4) BLANK\n WHEN\n ZERO.
+         05 N PIC 9.
+         05 T PIC X OCCURS\n 1 TO\n 5 TIMES DEPENDING\n ON\n N ASCENDING\n KEY\n IS T INDEXED\n BY\n IX.
+         66 Z RENAMES\n C\n THRU\n N.",
+    );
+    let fields = &schema.fields[0].children;
+    assert_eq!((fields[0].offset, fields[0].len), (0, 3));
+    assert_eq!(fields[1].redefines_of.as_deref(), Some("A"));
+    assert!(fields[2].blank_when_zero);
+    assert_eq!(occurs_bounds(&schema, 4), (1, 5, Some("N")));
+    assert!(
+        matches!(&fields[5].kind, FieldKind::Renames { from_field, thru_field }
+            if from_field == "C" && thru_field == "N"),
+        "{:?}",
+        fields[5].kind
+    );
 }
 
 #[test]
@@ -279,6 +363,52 @@ fn a_long_run_of_all_does_not_exhaust_the_stack() {
 }
 
 #[test]
+fn a_missing_closing_quote_is_rejected() {
+    for (entries, line) in [
+        (
+            "05 A PIC X VALUE 'A.\n05 B PIC X(9) VALUE 'B'.\n05 C PIC X(3) VALUE 'C.\n05 D PIC X.",
+            2,
+        ),
+        (
+            "05 A PIC X.\n05 B PIC X VALUE 'A.\n05 C PIC X VALUE B'.\n05 D PIC X.",
+            3,
+        ),
+        (
+            "05 A PIC X.\n 88 A-ON VALUE \"Y.\n05 C PIC X VALUE \"N\".",
+            3,
+        ),
+        ("05 A PIC X VALUE X'0A.\n05 B PIC X VALUE 'N'.", 2),
+        ("05 A PIC X VALUE 'A''.\n05 B PIC X VALUE 'N'.", 2),
+    ] {
+        let source = format!("01 R.\n{entries}\n");
+        let error = parse_copybook(&source).expect_err(&source);
+        assert_eq!(error.code, ErrorCode::CBKP001_SYNTAX, "{source}");
+        assert_eq!(
+            error.context.and_then(|context| context.line_number),
+            Some(line),
+            "{source}"
+        );
+    }
+    // No later quote to pair with.
+    assert!(error_code("01 R.\n 05 A PIC X VALUE 'A.\n 05 B PIC X.\n").is_some());
+}
+
+#[test]
+fn a_clause_touching_a_literal_is_not_swallowed() {
+    assert_layout(
+        "05 A PIC S9(5) VALUE 5,COMP-3.
+         05 B PIC S9(5) VALUE 9,COMP-3.
+         05 C PIC S9(5) VALUE 1,25 COMP-3.
+         05 D PIC X VALUE 'A'OCCURS 3.",
+        &[("A", 0, 3), ("B", 3, 3), ("C", 6, 3), ("D", 9, 1)],
+    );
+    assert_eq!(
+        occurs_bounds(&parse("05 D PIC X VALUE 'A'OCCURS 3."), 0),
+        (3, 3, None)
+    );
+}
+
+#[test]
 fn value_without_a_literal_is_rejected() {
     for clause in ["VALUE", "VALUE COMP-3", "VALUE IS"] {
         assert_eq!(
@@ -305,6 +435,25 @@ fn level_88_values_are_never_truncated() {
         ("VALUES ARE 4, 5, 99, 6", &["4", "5", "99", "6"]),
         ("VALUE IS ZERO", &["ZEROS"]),
         ("VALUE SPACES -1 1.5", &["SPACES", "-1", "1.5"]),
+        ("VALUE 50,60,70", &["50", "60", "70"]),
+        ("VALUE 1,2,3", &["1", "2", "3"]),
+        ("VALUE 9,8", &["9", "8"]),
+        ("VALUE 9,99,9", &["9", "99", "9"]),
+        ("VALUE 5,-3,+2,1.5,.5", &["5", "-3", "+2", "1.5", ".5"]),
+        ("VALUE 5 ,9 ,10", &["5", "9", "10"]),
+        ("VALUE 'A','B',9,'C,D'", &["A", "B", "9", "C,D"]),
+        ("VALUE 1 THRU 5,7 THRU 9", &["1 THRU 5", "7 THRU 9"]),
+        (
+            "VALUE 1 THRU 5,9 THRU 99,3",
+            &["1 THRU 5", "9 THRU 99", "3"],
+        ),
+        (
+            "VALUE 1.075 0.050 -1.025,2.005",
+            &["1.075", "0.050", "-1.025", "2.005"],
+        ),
+        ("VALUE 'Y' WHEN SET TO FALSE IS 'N'", &["Y"]),
+        ("VALUES 'Y', 'Z'\n WHEN SET TO\n FALSE 'N'", &["Y", "Z"]),
+        ("VALUE 1 THRU 5 FALSE 0", &["1 THRU 5"]),
         (
             "VALUE 9999999999 X'0A' 'IT''S'",
             &["9999999999", "X\"0A\"", "IT'S"],
@@ -324,6 +473,11 @@ fn level_88_values_are_never_truncated() {
         "VALUE 'A' THRU",
         "VALUE",
         "VALUE 'A' PIC X",
+        "VALUE 1 THRU 5 THRU 9",
+        "VALUE 'Y' WHEN SET TO FALSE",
+        "VALUE 'Y' WHEN SET TO 'N'",
+        "VALUE 'Y' WHEN",
+        "VALUE FALSE 'N'",
     ] {
         let source = format!("01 R.\n 05 A PIC X.\n 88 C {clause}.\n");
         assert!(error_code(&source).is_some(), "{source}");
@@ -472,6 +626,8 @@ fn statements_without_a_valid_level_are_rejected() {
         "NAME PIC X(3).",
         "PIC X(3).",
         "'text'.",
+        "TITLE PIC X(3).",
+        ">>IF X IS DEFINED",
     ] {
         let source = format!("01 R.\n 05 A PIC X(2).\n {statement}\n 05 B PIC X.\n");
         assert_eq!(
@@ -495,4 +651,41 @@ fn listing_controls_periods_and_sequence_numbers_are_layout_neutral() {
          ",
         &[("A", 0, 2), ("B", 2, 3), ("C", 5, 4)],
     );
+}
+
+#[test]
+fn title_and_source_format_directives_are_layout_neutral() {
+    for source in [
+        "       TITLE 'CUST'.\n       01  R.\n           05  A PIC X(4).\n",
+        "01 R.\n title \"CUST\"\n 05 A PIC X(4).\n",
+        ">>SOURCE FORMAT IS FREE\n01 R.\n 05 A PIC X(4).\n",
+        ">>SOURCE FORMAT FREE\n       01 R.\n           05 A PIC X(4).\n",
+        "      >>source format is fixed\n       01 R.\n           05 A PIC X(4).\n",
+        "000100 >>SOURCE FORMAT FIXED\n000200 01 R.\n000300     05 A PIC X(4).\n",
+    ] {
+        let schema = parse_copybook(source).expect(source);
+        assert_eq!(schema.fields.len(), 1, "{source}");
+        assert_eq!(schema.lrecl_fixed, Some(4), "{source}");
+    }
+}
+
+#[test]
+fn byte_order_mark_and_end_of_file_marker_are_ignored() {
+    for source in [
+        "01 R.\n  05 A PIC X(4).\n",
+        "       01  R.\n           05  A PIC X(4).\n",
+    ] {
+        let expected = parse_copybook(source).expect(source);
+        for marked in [
+            format!("\u{FEFF}{source}"),
+            format!("{source}\u{1A}"),
+            format!("{source}\u{1A}\u{1A}\r\n"),
+            format!("{}\u{1A}", source.trim_end()),
+        ] {
+            let schema = parse_copybook(&marked).expect(&marked);
+            assert_eq!(schema.fingerprint, expected.fingerprint, "{marked:?}");
+        }
+    }
+    // Only the end of the file is an end-of-file marker.
+    assert!(parse_copybook("01 R.\n\u{1A}\n 05 A PIC X(4).\n").is_err());
 }

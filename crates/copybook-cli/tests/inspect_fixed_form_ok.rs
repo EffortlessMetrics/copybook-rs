@@ -13,9 +13,9 @@ fn fixed_form_sequence_and_continuation_are_handled() -> TestResult<()> {
     // Columns: 1-6 seq, 7 indicator, 8-72 code, 73-80 id/comment
     // Includes column-7 continuation and trailing id area numbers.
     let cpy = "\
-123456 01 RECORD-NAME.                                              12345678
-123456-     05 VERY-LONG-FIELD-NAME-THAT-NEEDS-                     12345678
-123456-        CONTINUATION            PIC X(10).                    12345678
+123456 01 RECORD-NAME.                                                  12345678
+123456-     05 VERY-LONG-FIELD-NAME-THAT-NEEDS-                         12345678
+123456-        CONTINUATION            PIC X(10).                       12345678
 ";
 
     let tmp = assert_fs::TempDir::new()?;

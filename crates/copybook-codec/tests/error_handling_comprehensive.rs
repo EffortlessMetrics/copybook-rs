@@ -15,10 +15,10 @@ use copybook_core::{Error, ErrorCode, parse_copybook};
 use std::io::Cursor;
 
 #[test]
-fn test_error_invalid_record_length() {
+fn test_error_invalid_record_length() -> anyhow::Result<()> {
     // Test error for invalid record length
     let copybook = "01 TEST-FIELD PIC 9(5).";
-    let schema = parse_copybook(copybook).unwrap();
+    let schema = parse_copybook(copybook)?;
 
     let options = DecodeOptions {
         format: RecordFormat::Fixed,
@@ -43,12 +43,13 @@ fn test_error_invalid_record_length() {
 
     let result = copybook_codec::decode_file_to_jsonl(&schema, input, &mut output, &options);
 
-    assert!(result.is_err());
-    let err = result.unwrap_err();
-    assert!(matches!(
-        err.code(),
-        ErrorCode::CBKF221_RDW_UNDERFLOW | ErrorCode::CBKD301_RECORD_TOO_SHORT
-    ));
+    let err = result
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("accepted a partial fixed record"))?;
+    anyhow::ensure!(err.code == ErrorCode::CBKR101_FIXED_RECORD_ERROR, "{err}");
+    anyhow::ensure!(err.context.and_then(|ctx| ctx.record_index) == Some(1));
+    anyhow::ensure!(output.is_empty());
+    Ok(())
 }
 
 #[test]
@@ -281,7 +282,8 @@ fn test_error_invalid_odo_clause() {
     let copybook = r#"
         01  RECORD.
             05  COUNT  PIC 9(3).
-            05  FIELD  PIC 9(5) OCCURS 0 TO 100 TIMES DEPENDING ON INVALID.
+            05  FIELD  PIC 9(5) OCCURS 0 TO 100 TIMES
+               DEPENDING ON INVALID.
     "#;
     let result = parse_copybook(copybook);
 
@@ -306,8 +308,11 @@ fn test_error_encoding_negative_to_unsigned() {
 
     let result = encode_packed_decimal("-123", 3, 0, false);
 
-    // Unsigned encoding currently normalizes negative textual input.
-    assert!(result.is_ok());
+    // An unsigned field cannot store the sign, so dropping it would corrupt data.
+    assert_eq!(
+        result.unwrap_err().code,
+        copybook_core::ErrorCode::CBKE501_JSON_TYPE_MISMATCH
+    );
 }
 
 #[test]

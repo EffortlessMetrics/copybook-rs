@@ -389,18 +389,12 @@ fn decode_odo_counter_zero_zero_tolerant() {
     let mut data = vec![b'0'];
     data.extend_from_slice(b"AAAABBBBCCCCDDDDEEEE");
 
-    // ZeroTolerant sets schema.tail_odo.min_count=0, but the field's
-    // Occurs::ODO { min } remains 1 (as declared). The decoder validates
-    // against the field's min, so counter=0 is below-min and gets clamped
-    // to 1 in lenient mode.
+    // The dialect ignores the declared minimum of 1, so the bytes after the
+    // counter are unused occurrences rather than a first element.
     let decode_opts = ascii_opts().with_strict_mode(false);
     let json = decode_record(&schema, &data, &decode_opts).unwrap();
-    let arr = json["ITEMS"].as_array().unwrap();
-    assert_eq!(
-        arr.len(),
-        1,
-        "Counter 0 clamped to field min=1 in lenient mode"
-    );
+    assert_eq!(json["CNT"], "0");
+    assert_eq!(json["ITEMS"], serde_json::json!([]));
 }
 
 // ===========================================================================

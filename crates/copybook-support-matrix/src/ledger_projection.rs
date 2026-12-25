@@ -106,8 +106,10 @@ pub const LEDGER_PROJECTION: &[LedgerProjection] = &[
             "crates/copybook-codec/tests/comp_binary_deep.rs::test_comp_16bit_signed_zero",
             "crates/copybook-codec/tests/comp_binary_deep.rs::test_encode_decode_roundtrip_16bit_signed",
             "crates/copybook-codec/tests/comp_binary_deep.rs::test_encode_decode_roundtrip_32bit_unsigned",
+            "crates/copybook-codec/tests/scaled_binary.rs::scaled_binary_matches_big_endian_storage",
+            "crates/copybook-codec/tests/scaled_binary.rs::scaled_binary_rejects_inexact_values",
         ],
-        limitations: "No support-matrix feature covers COMP binary fields, so feature_identity is none by rule. Big-endian byte order per mainframe convention; layout and representation only. This row never validates unseen record payloads.",
+        limitations: "No support-matrix feature covers COMP binary fields, so feature_identity is none by rule. Big-endian byte order per mainframe convention for integers and implied-decimal values. This row covers layout and representation only. It never validates unseen record payloads.",
     },
     LedgerProjection {
         id: "struct.field.display_numeric",
@@ -151,7 +153,7 @@ pub const LEDGER_PROJECTION: &[LedgerProjection] = &[
             "crates/copybook-codec/tests/binary_roundtrip_fidelity_tests.rs::test_comp3_packed_decimal_roundtrip_accuracy",
             "crates/copybook-codec/tests/binary_roundtrip_fidelity_tests.rs::test_comp3_packed_decimal_roundtrip_accuracy",
         ],
-        limitations: "No support-matrix feature covers COMP-3 packed fields, so feature_identity is none by rule. Covers signed, scaled, and unsigned packed layout and representation with mainframe sign-nibble conventions. This row never validates unseen record payloads.",
+        limitations: "No support-matrix feature covers COMP-3 packed fields, so feature_identity is none by rule. Covers signed, scaled, and unsigned packed values up to 18 digits including fractional digits, with mainframe sign-nibble conventions. This row never validates unseen record payloads.",
     },
     LedgerProjection {
         id: "struct.field.signed_zoned",
@@ -181,12 +183,14 @@ pub const LEDGER_PROJECTION: &[LedgerProjection] = &[
         codepages: &["all"],
         status: AssessmentStatus::Supported,
         stability: "stable",
-        layers: &[AffectedLayer::Decode],
+        layers: &[AffectedLayer::Parse, AffectedLayer::Decode],
         evidence: &[
             "crates/copybook-core/tests/golden_fixtures_ac2_level88_after_odo.rs::test_ac2_basic_level88_after_odo_pass",
             "crates/copybook-core/tests/golden_fixtures_ac5_redefines_level88_interactions.rs::test_ac5_basic_level88_with_redefines_pass",
+            "crates/copybook-codec/tests/occurs_codec.rs::decode_occurs_with_level88",
+            "crates/copybook-codec/tests/redefines_codec.rs::test_decode_redefines_with_level88",
         ],
-        limitations: "Parent-field value relationship asserted inside the golden anchors.",
+        limitations: "The parser preserves level-88 conditions with ODO and REDEFINES. Decode tests verify parent values in fixed arrays and redefined fields.",
     },
     LedgerProjection {
         id: "struct.level88.invalid_reference",
@@ -278,7 +282,7 @@ pub const LEDGER_PROJECTION: &[LedgerProjection] = &[
             "crates/copybook-core/tests/nested_odo_negative_tests.rs::test_o5_nested_odo_basic_rejection",
             "crates/copybook-codec/tests/odo_comprehensive.rs::test_nested_odo_rejection",
         ],
-        limitations: "O5/O6 nesting is rejected by design; the supported O1-O4 subset needs its own row before any partial claim.",
+        limitations: "Tail ODO (O1-O3) is supported. An ODO inside another OCCURS or ODO (O5) is rejected.",
     },
     LedgerProjection {
         id: "struct.odo.not_tail",

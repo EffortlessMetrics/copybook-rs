@@ -15,7 +15,10 @@
 
 #![allow(clippy::missing_inline_in_public_items)]
 
-use crate::resolved_manifest::{ManifestField, ManifestOccurs, ResolvedManifest};
+use crate::resolved_manifest::{
+    ManifestField, ManifestOccurs, ManifestRenames, ResolvedManifest, is_odo, parent_indices,
+    short_name,
+};
 use serde::{Deserialize, Serialize};
 
 /// Cap on retained ownership matches: the manifest bounds `fields`, so a
@@ -31,6 +34,148 @@ const FILLER_PREFIX: &str = "_filler_";
 /// coordinates require a selected record and belong to a record-specific
 /// query, which must never be confused with this one.
 const COORDINATE_SYSTEM: &str = "payload-relative";
+
+/// Manifest fields with their structural parents.
+///
+/// Every join runs on field indices, never on paths: sibling `FILLER` groups
+/// share one path, so a path join mixes their children up.
+struct Layout<'a> {
+    manifest: &'a ResolvedManifest,
+    parents: Vec<Option<usize>>,
+}
+
+impl<'a> Layout<'a> {
+    fn new(manifest: &'a ResolvedManifest) -> Self {
+        Self {
+            manifest,
+            parents: parent_indices(&manifest.fields),
+        }
+    }
+
+    fn field(&self, index: usize) -> &'a ManifestField {
+        &self.manifest.fields[index]
+    }
+
+    /// Direct children of a field, or the roots for `None`, in layout order.
+    fn children(&self, parent: Option<usize>) -> impl Iterator<Item = usize> + '_ {
+        self.parents
+            .iter()
+            .enumerate()
+            .filter(move |(_, candidate)| **candidate == parent)
+            .map(|(index, _)| index)
+    }
+
+    /// Strict ancestors of a field, innermost first.
+    fn ancestors(&self, index: usize) -> impl Iterator<Item = &'a ManifestField> + '_ {
+        std::iter::successors(self.parents[index], |parent| self.parents[*parent])
+            .map(|ancestor| self.field(ancestor))
+    }
+
+    /// Condition paths declared directly under `parent`, except `skip`.
+    fn conditions(&self, parent: Option<usize>, skip: Option<usize>) -> Vec<String> {
+        self.children(parent)
+            .filter(|index| Some(*index) != skip)
+            .map(|index| self.field(index))
+            .filter(|field| field.kind == "condition")
+            .map(|field| field.path.clone())
+            .collect()
+    }
+
+    /// Detail row for a field. Detail vectors carry only a path, one row per
+    /// field that `has_row`, in field order: the row's rank among equal paths
+    /// is the field's.
+    fn detail<T>(
+        &self,
+        index: usize,
+        rows: &'a [T],
+        row_path: impl Fn(&T) -> &str,
+        has_row: impl Fn(&ManifestField) -> bool,
+    ) -> Option<&'a T> {
+        let field = self.field(index);
+        if !has_row(field) {
+            return None;
+        }
+        let rank = self.manifest.fields[..index]
+            .iter()
+            .filter(|other| other.path == field.path && has_row(other))
+            .count();
+        rows.iter()
+            .filter(|row| row_path(row) == field.path)
+            .nth(rank)
+    }
+
+    /// ODO tables a flat per-table count can describe.
+    ///
+    /// Fails closed on a table under a repeating ancestor (the decoder nests
+    /// one array per ancestor occurrence) and on tables sharing one path.
+    fn odo_tables(&self) -> Result<Vec<&'a ManifestField>, OwnershipError> {
+        let mut tables: Vec<usize> = Vec::new();
+        for (index, field) in self.manifest.fields.iter().enumerate() {
+            if !is_odo(field) {
+                continue;
+            }
+            if self.ancestors(index).any(|entry| entry.occurs.is_some()) {
+                return Err(OwnershipError::NestedOdoTable {
+                    table: field.path.clone(),
+                });
+            }
+            if let Some(twin) = tables
+                .iter()
+                .copied()
+                .find(|table| self.field(*table).path == field.path)
+            {
+                return Err(self.ambiguous(&field.path, &[twin, index]));
+            }
+            tables.push(index);
+        }
+        Ok(tables.into_iter().map(|index| self.field(index)).collect())
+    }
+
+    /// Resolve a requested path to the one entry it names: exact full paths
+    /// first, then short names, both case-insensitive.
+    fn resolve(&self, query: &str) -> Result<usize, OwnershipError> {
+        let matching = |name: fn(&str) -> &str| -> Vec<usize> {
+            (0..self.manifest.fields.len())
+                .filter(|index| name(&self.field(*index).path).eq_ignore_ascii_case(query))
+                .collect()
+        };
+        let mut found = matching(|path| path);
+        if found.is_empty() {
+            found = matching(short_name);
+        }
+        match found.as_slice() {
+            [] => Err(OwnershipError::UnknownField {
+                query: query.to_owned(),
+            }),
+            [index] => Ok(*index),
+            several => Err(self.ambiguous(query, several)),
+        }
+    }
+
+    /// Ambiguity refusal naming every candidate. Candidates that share a path
+    /// also carry their byte range, the only thing telling them apart.
+    fn ambiguous(&self, query: &str, found: &[usize]) -> OwnershipError {
+        let candidates = found
+            .iter()
+            .map(|index| {
+                let field = self.field(*index);
+                let shared = found
+                    .iter()
+                    .any(|other| other != index && self.field(*other).path == field.path);
+                if shared {
+                    let (start, end) = effective_span(field, None);
+                    format!("{} [{start}..{end}]", field.path)
+                } else {
+                    field.path.clone()
+                }
+            })
+            .collect();
+        OwnershipError::AmbiguousField {
+            query: query.to_owned(),
+            candidates,
+        }
+    }
+}
 
 /// Query side of one ownership comparison.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,7 +254,8 @@ impl RecordPresence {
     ///
     /// Returns [`OwnershipError::NestedOdoTable`] when an ODO table sits
     /// under a repeating ancestor (one flat count cannot name per-occurrence
-    /// arrays), or [`OwnershipError::MissingOdoCount`] when the decoded
+    /// arrays), [`OwnershipError::AmbiguousField`] when several ODO tables
+    /// share one path, or [`OwnershipError::MissingOdoCount`] when the decoded
     /// value holds no array for a table.
     #[must_use = "Handle the Result or propagate the error"]
     #[inline]
@@ -119,17 +265,7 @@ impl RecordPresence {
         record_len: u32,
     ) -> Result<Self, OwnershipError> {
         let mut odo_counts = Vec::new();
-        for table in manifest.fields.iter().filter(|field| {
-            field
-                .occurs
-                .as_ref()
-                .is_some_and(|occurs| occurs.kind == "odo")
-        }) {
-            if has_repeating_ancestor(manifest, &table.path) {
-                return Err(OwnershipError::NestedOdoTable {
-                    table: table.path.clone(),
-                });
-            }
+        for table in Layout::new(manifest).odo_tables()? {
             let array = match walk_decoded(decoded, &table.path) {
                 DecodedWalk::Found(value) => value.as_array(),
                 DecodedWalk::Missing => None,
@@ -255,24 +391,6 @@ fn walk_decoded_exact<'a>(root: &'a serde_json::Value, path: &str) -> Option<Dec
         }
     }
     Some(DecodedWalk::Found(current))
-}
-
-/// True when any strict ancestor of `path` repeats (fixed or ODO, any
-/// bound): the decoder nests one array per ancestor occurrence, so no
-/// single count can describe the table for a record.
-fn has_repeating_ancestor(manifest: &ResolvedManifest, path: &str) -> bool {
-    let mut ancestor = parent_path(path);
-    while let Some(candidate) = ancestor {
-        if manifest
-            .fields
-            .iter()
-            .any(|field| field.path == candidate && field.occurs.is_some())
-        {
-            return true;
-        }
-        ancestor = parent_path(&candidate);
-    }
-    false
 }
 
 /// Role of one match inside the ownership answer.
@@ -429,12 +547,15 @@ pub enum OwnershipError {
         /// Requested path as given.
         query: String,
     },
-    /// A short name matches several entries; the caller must qualify it.
+    /// A path or short name matches several entries. A short name can be
+    /// qualified; entries under sibling `FILLER` groups share one path, which
+    /// no qualification can split.
     #[error("ambiguous field path '{query}': {candidates:?}")]
     AmbiguousField {
         /// Requested path as given.
         query: String,
-        /// Fully-qualified candidates in manifest order.
+        /// Fully-qualified candidates in manifest order, followed by their
+        /// `[start..end]` byte range when several share one path.
         candidates: Vec<String>,
     },
     /// A record-specific query names an ODO table the record context
@@ -464,7 +585,7 @@ pub enum OwnershipError {
 /// total over the manifest: every input maps to an explicit state.
 #[must_use]
 pub fn query_byte_owner(manifest: &ResolvedManifest, byte: u32) -> OwnershipReport {
-    query_byte_owner_inner(manifest, byte, None)
+    query_byte_owner_inner(&Layout::new(manifest), byte, None)
 }
 
 /// Answer which field owns payload-relative byte `byte` in a selected
@@ -475,7 +596,10 @@ pub fn query_byte_owner(manifest: &ResolvedManifest, byte: u32) -> OwnershipRepo
 /// # Errors
 ///
 /// Returns [`OwnershipError::MissingOdoCount`] when the record context
-/// carries no count for a manifest ODO table.
+/// carries no count for a manifest ODO table,
+/// [`OwnershipError::NestedOdoTable`] when a table sits under a repeating
+/// ancestor, or [`OwnershipError::AmbiguousField`] when several ODO tables
+/// share one path.
 #[must_use = "Handle the Result or propagate the error"]
 #[inline]
 pub fn query_byte_owner_in_record(
@@ -483,15 +607,17 @@ pub fn query_byte_owner_in_record(
     byte: u32,
     record: &RecordPresence,
 ) -> Result<OwnershipReport, OwnershipError> {
-    require_odo_counts(manifest, record)?;
-    Ok(query_byte_owner_inner(manifest, byte, Some(record)))
+    let layout = Layout::new(manifest);
+    require_odo_counts(&layout, record)?;
+    Ok(query_byte_owner_inner(&layout, byte, Some(record)))
 }
 
 fn query_byte_owner_inner(
-    manifest: &ResolvedManifest,
+    layout: &Layout<'_>,
     byte: u32,
     record: Option<&RecordPresence>,
 ) -> OwnershipReport {
+    let manifest = layout.manifest;
     let extent = record.map_or(manifest.record_len, |presence| presence.record_len);
     let state = if byte >= extent {
         OwnershipState::OutOfRange
@@ -499,7 +625,7 @@ fn query_byte_owner_inner(
         OwnershipState::Owned
     };
     let mut matches = if state == OwnershipState::Owned {
-        collect_byte_matches(manifest, byte, record)
+        collect_byte_matches(layout, byte, record)
     } else {
         Vec::new()
     };
@@ -530,21 +656,8 @@ fn query_byte_owner_inner(
 /// table: answering without a count would silently fall back to static
 /// bounds, and a nested table's per-occurrence arrays need selection no
 /// flat count can name.
-fn require_odo_counts(
-    manifest: &ResolvedManifest,
-    record: &RecordPresence,
-) -> Result<(), OwnershipError> {
-    for table in manifest.fields.iter().filter(|field| {
-        field
-            .occurs
-            .as_ref()
-            .is_some_and(|occurs| occurs.kind == "odo")
-    }) {
-        if has_repeating_ancestor(manifest, &table.path) {
-            return Err(OwnershipError::NestedOdoTable {
-                table: table.path.clone(),
-            });
-        }
+fn require_odo_counts(layout: &Layout<'_>, record: &RecordPresence) -> Result<(), OwnershipError> {
+    for table in layout.odo_tables()? {
         if record.actual_for(&table.path).is_none() {
             return Err(OwnershipError::MissingOdoCount {
                 table: table.path.clone(),
@@ -557,67 +670,20 @@ fn require_odo_counts(
 /// Answer which byte range backs field path `path`.
 ///
 /// Matching is case-insensitive, following projection: a full dotted path
-/// matches exactly; a short name matches only when it names exactly one
-/// field, alias, or condition, and fails closed otherwise.
+/// matches exactly; a short name matches by its final segment. Either must
+/// name exactly one field, alias, or condition, and fails closed otherwise.
 ///
 /// # Errors
 ///
 /// Returns [`OwnershipError::UnknownField`] when nothing matches, or
-/// [`OwnershipError::AmbiguousField`] when a short name matches several
-/// entries.
+/// [`OwnershipError::AmbiguousField`] when the path matches several entries.
 #[inline]
 #[must_use = "Handle the Result or propagate the error"]
 pub fn query_field_range(
     manifest: &ResolvedManifest,
     path: &str,
 ) -> Result<OwnershipReport, OwnershipError> {
-    let query = OwnershipQuery::FieldPath {
-        path: path.to_owned(),
-    };
-    if let Some(field) = exact_field(manifest, path) {
-        let field_match = field_match(manifest, field, None);
-        return Ok(report(
-            manifest,
-            query,
-            OwnershipState::Owned,
-            vec![field_match],
-            None,
-        ));
-    }
-    if let Some(alias_match) = exact_alias(manifest, path) {
-        return Ok(report(
-            manifest,
-            query,
-            OwnershipState::Owned,
-            vec![alias_match],
-            None,
-        ));
-    }
-    if let Some(condition_match) = exact_condition(manifest, path) {
-        return Ok(report(
-            manifest,
-            query,
-            OwnershipState::Owned,
-            vec![condition_match],
-            None,
-        ));
-    }
-    let mut candidates = short_name_candidates(manifest, path);
-    candidates.sort();
-    candidates.dedup();
-    match candidates.len() {
-        0 => Err(OwnershipError::UnknownField {
-            query: path.to_owned(),
-        }),
-        1 => {
-            let found = candidates[0].clone();
-            query_field_range(manifest, &found)
-        }
-        _ => Err(OwnershipError::AmbiguousField {
-            query: path.to_owned(),
-            candidates,
-        }),
-    }
+    query_field_range_inner(&Layout::new(manifest), path, None)
 }
 
 /// Answer which byte range backs field path `path` in a selected record:
@@ -639,92 +705,60 @@ pub fn query_field_range_in_record(
     path: &str,
     record: &RecordPresence,
 ) -> Result<OwnershipReport, OwnershipError> {
-    require_odo_counts(manifest, record)?;
-    let query = OwnershipQuery::FieldPath {
-        path: path.to_owned(),
+    let layout = Layout::new(manifest);
+    require_odo_counts(&layout, record)?;
+    query_field_range_inner(&layout, path, Some(record))
+}
+
+fn query_field_range_inner(
+    layout: &Layout<'_>,
+    path: &str,
+    record: Option<&RecordPresence>,
+) -> Result<OwnershipReport, OwnershipError> {
+    let index = layout.resolve(path)?;
+    let field = layout.field(index);
+    // Level-88 conditions and level-66 RENAMES entries own no storage, so
+    // they answer with their relationships instead of a zero-width range.
+    let answer = match field.kind.as_str() {
+        "renames" => {
+            let alias = layout
+                .detail(
+                    index,
+                    &layout.manifest.renames,
+                    |alias| &alias.path,
+                    |other| other.kind == "renames",
+                )
+                .ok_or_else(|| OwnershipError::UnknownField {
+                    query: path.to_owned(),
+                })?;
+            Some(alias_match(alias, MatchRole::Primary))
+        }
+        "condition" => Some(condition_match(layout, index)),
+        _ if record.is_some_and(|presence| odo_absent_in_record(layout, index, presence)) => None,
+        _ => Some(field_match(layout, index, record)),
     };
-    if let Some(field) = exact_field(manifest, path) {
-        if odo_absent_in_record(manifest, field, record) {
-            return Ok(report(
-                manifest,
-                query,
-                OwnershipState::Absent,
-                Vec::new(),
-                Some(record),
-            ));
-        }
-        let field_match = field_match(manifest, field, Some(record));
-        return Ok(report(
-            manifest,
-            query,
-            OwnershipState::Owned,
-            vec![field_match],
-            Some(record),
-        ));
-    }
-    if let Some(alias_match) = exact_alias(manifest, path) {
-        return Ok(report(
-            manifest,
-            query,
-            OwnershipState::Owned,
-            vec![alias_match],
-            Some(record),
-        ));
-    }
-    if let Some(condition_match) = exact_condition(manifest, path) {
-        return Ok(report(
-            manifest,
-            query,
-            OwnershipState::Owned,
-            vec![condition_match],
-            Some(record),
-        ));
-    }
-    let mut candidates = short_name_candidates(manifest, path);
-    candidates.sort();
-    candidates.dedup();
-    match candidates.len() {
-        0 => Err(OwnershipError::UnknownField {
-            query: path.to_owned(),
-        }),
-        1 => {
-            let found = candidates[0].clone();
-            query_field_range_in_record(manifest, &found, record)
-        }
-        _ => Err(OwnershipError::AmbiguousField {
-            query: path.to_owned(),
-            candidates,
-        }),
-    }
+    let state = if answer.is_some() {
+        OwnershipState::Owned
+    } else {
+        OwnershipState::Absent
+    };
+    Ok(report(
+        layout.manifest,
+        OwnershipQuery::FieldPath {
+            path: path.to_owned(),
+        },
+        state,
+        answer.into_iter().collect(),
+        record,
+    ))
 }
 
 /// True when a schema entry has no extent in this record: it is an ODO
 /// table with zero actual occurrences, or descends from one.
-fn odo_absent_in_record(
-    manifest: &ResolvedManifest,
-    field: &ManifestField,
-    record: &RecordPresence,
-) -> bool {
-    let mut current: Option<&ManifestField> = Some(field);
-    while let Some(entry) = current {
-        if entry
-            .occurs
-            .as_ref()
-            .is_some_and(|occurs| occurs.kind == "odo")
-            && record
-                .actual_for(&entry.path)
-                .is_some_and(|actual| actual == 0)
-        {
-            return true;
-        }
-        current = parent_path(&entry.path).and_then(|parent| {
-            manifest
-                .fields
-                .iter()
-                .find(|candidate| candidate.path == parent)
-        });
-    }
-    false
+fn odo_absent_in_record(layout: &Layout<'_>, index: usize, record: &RecordPresence) -> bool {
+    std::iter::once(layout.field(index))
+        .chain(layout.ancestors(index))
+        .any(|entry| is_odo(entry) && record.actual_for(&entry.path) == Some(0))
 }
 
 /// Effective covered span of one manifest field: single-occurrence length
@@ -770,48 +804,20 @@ fn is_non_storage(kind: &str) -> bool {
 /// occurrence, so a byte in occurrence 2 names the true within-occurrence
 /// child rather than only the table. RENAMES aliases match as flat spans.
 fn collect_byte_matches(
-    manifest: &ResolvedManifest,
+    layout: &Layout<'_>,
     byte: u32,
     record: Option<&RecordPresence>,
 ) -> Vec<OwnershipMatch> {
     let mut matches = Vec::new();
-    for field in &manifest.fields {
-        if parent_path(&field.path)
-            .is_some_and(|parent| manifest.fields.iter().any(|other| other.path == parent))
-        {
-            continue;
-        }
-        descend(
-            manifest,
-            field,
-            field.offset,
-            byte,
-            &[],
-            record,
-            &mut matches,
-        );
+    for root in layout.children(None) {
+        let base = layout.field(root).offset;
+        descend(layout, root, base, byte, &[], record, &mut matches);
     }
-    for renames in &manifest.renames {
+    for renames in &layout.manifest.renames {
         let end = renames.offset.saturating_add(renames.length);
-        if byte < renames.offset || byte >= end {
-            continue;
+        if (renames.offset..end).contains(&byte) {
+            matches.push(alias_match(renames, MatchRole::Alias));
         }
-        matches.push(OwnershipMatch {
-            path: renames.path.clone(),
-            role: MatchRole::Alias,
-            offset: renames.offset,
-            len: renames.length,
-            end,
-            kind: "renames".to_owned(),
-            filler: false,
-            occurrences: Vec::new(),
-            repetition: None,
-            redefines: None,
-            numeric: None,
-            odo: None,
-            conditions: Vec::new(),
-            members: renames.members.clone(),
-        });
     }
     matches
 }
@@ -822,14 +828,15 @@ fn collect_byte_matches(
 /// first-occurrence entry, shifted for projected descendants).
 /// `inherited` carries occurrence indices from repeating ancestors.
 fn descend(
-    manifest: &ResolvedManifest,
-    field: &ManifestField,
+    layout: &Layout<'_>,
+    index: usize,
     base: u32,
     byte: u32,
     inherited: &[OccurrenceIndex],
     record: Option<&RecordPresence>,
     matches: &mut Vec<OwnershipMatch>,
 ) {
+    let field = layout.field(index);
     if is_non_storage(&field.kind) || field.len == 0 {
         return;
     }
@@ -842,21 +849,21 @@ fn descend(
     if repetitions > 1 {
         let stride = field.len.max(1);
         let minimum = field.occurs.as_ref().map_or(1, occurs_min_owned);
-        let index = byte.saturating_sub(base) / stride;
-        if index >= repetitions {
+        let occurrence = byte.saturating_sub(base) / stride;
+        if occurrence >= repetitions {
             return;
         }
         let mut entered = inherited.to_vec();
         entered.push(OccurrenceIndex {
             path: field.path.clone(),
-            index,
+            index: occurrence,
             presence: match record {
                 // A record context resolves every surviving occurrence:
                 // only actual occurrences are projected, so each one is
                 // guaranteed for this record.
                 Some(_) => OccurrencePresence::Guaranteed,
                 None => {
-                    if index < minimum {
+                    if occurrence < minimum {
                         OccurrencePresence::Guaranteed
                     } else {
                         OccurrencePresence::Possible
@@ -864,73 +871,45 @@ fn descend(
                 }
             },
         });
-        let occurrence_base = base.saturating_add(index.saturating_mul(stride));
-        matches.push(field_match_at(manifest, field, base, end, entered.clone()));
-        for child in direct_children(manifest, &field.path) {
-            let child_base =
-                occurrence_base.saturating_add(child.offset.saturating_sub(field.offset));
-            descend(manifest, child, child_base, byte, &entered, record, matches);
+        let occurrence_base = base.saturating_add(occurrence.saturating_mul(stride));
+        matches.push(field_match_at(layout, index, base, end, entered.clone()));
+        for child in layout.children(Some(index)) {
+            let within = layout.field(child).offset.saturating_sub(field.offset);
+            let child_base = occurrence_base.saturating_add(within);
+            descend(layout, child, child_base, byte, &entered, record, matches);
         }
         return;
     }
-    matches.push(field_match_at(
-        manifest,
-        field,
-        base,
-        end,
-        inherited.to_vec(),
-    ));
+    matches.push(field_match_at(layout, index, base, end, inherited.to_vec()));
     // Nonrepeating entries still shift under a projected ancestor: children
     // stay relative to the working base, exactly as in the repeating branch.
-    for child in direct_children(manifest, &field.path) {
-        let child_base = base.saturating_add(child.offset.saturating_sub(field.offset));
-        descend(
-            manifest, child, child_base, byte, inherited, record, matches,
-        );
+    for child in layout.children(Some(index)) {
+        let within = layout.field(child).offset.saturating_sub(field.offset);
+        let child_base = base.saturating_add(within);
+        descend(layout, child, child_base, byte, inherited, record, matches);
     }
-}
-
-/// Manifest entries whose parent is exactly `path`, in manifest order.
-fn direct_children<'a>(manifest: &'a ResolvedManifest, path: &str) -> Vec<&'a ManifestField> {
-    manifest
-        .fields
-        .iter()
-        .filter(|field| parent_path(&field.path).as_deref() == Some(path))
-        .collect()
 }
 
 /// The REDEFINES owner this entry views, if any: its own clause, else the
 /// nearest redefining ancestor's. Children of a redefining group are views
 /// of that storage, so they must never pass the storage filter in primary
 /// selection even though they carry no clause themselves.
-fn redefines_view(manifest: &ResolvedManifest, field: &ManifestField) -> Option<String> {
-    if field.redefines.is_some() {
-        return field.redefines.clone();
-    }
-    let mut ancestor = parent_path(&field.path);
-    while let Some(path) = ancestor {
-        if let Some(entry) = manifest
-            .fields
-            .iter()
-            .find(|candidate| candidate.path == path)
-            && entry.redefines.is_some()
-        {
-            return entry.redefines.clone();
-        }
-        ancestor = parent_path(&path);
-    }
-    None
+fn redefines_view(layout: &Layout<'_>, index: usize) -> Option<String> {
+    std::iter::once(layout.field(index))
+        .chain(layout.ancestors(index))
+        .find_map(|entry| entry.redefines.clone())
 }
 
 /// Build one match for a manifest field at its working base byte,
 /// resolving roles, occurrences, and joined details.
 fn field_match_at(
-    manifest: &ResolvedManifest,
-    field: &ManifestField,
+    layout: &Layout<'_>,
+    index: usize,
     base: u32,
     end: u32,
     occurrences: Vec<OccurrenceIndex>,
 ) -> OwnershipMatch {
+    let field = layout.field(index);
     OwnershipMatch {
         path: field.path.clone(),
         role: MatchRole::Primary,
@@ -946,10 +925,10 @@ fn field_match_at(
             min_count: occurs_min(occurs),
             counter_path: occurs.counter_path.clone(),
         }),
-        redefines: redefines_view(manifest, field),
-        numeric: numeric_for(manifest, &field.path),
-        odo: odo_for(manifest, &field.path),
-        conditions: conditions_under(manifest, &field.path),
+        redefines: redefines_view(layout, index),
+        numeric: numeric_for(layout, index),
+        odo: odo_for(layout, index),
+        conditions: layout.conditions(Some(index), None),
         members: Vec::new(),
     }
 }
@@ -957,12 +936,12 @@ fn field_match_at(
 /// Build one match for a field-path query: the entry's own range with no
 /// occurrence context (static bound, or the record-resolved span).
 fn field_match(
-    manifest: &ResolvedManifest,
-    field: &ManifestField,
+    layout: &Layout<'_>,
+    index: usize,
     record: Option<&RecordPresence>,
 ) -> OwnershipMatch {
-    let (start, end) = effective_span(field, record);
-    field_match_at(manifest, field, start, end, Vec::new())
+    let (start, end) = effective_span(layout.field(index), record);
+    field_match_at(layout, index, start, end, Vec::new())
 }
 
 /// Repetition minimum for stride arithmetic: fixed tables repeat their
@@ -1104,63 +1083,32 @@ fn report(
     }
 }
 
-/// Exact full-path storage-field lookup, case-insensitive per projection.
-/// Level-88 conditions and level-66 RENAMES entries live in `fields` but
-/// own no storage; they fall through to their dedicated matchers so a path
-/// query reports their relationships instead of a zero-width range.
-fn exact_field<'a>(manifest: &'a ResolvedManifest, path: &str) -> Option<&'a ManifestField> {
-    manifest
-        .fields
-        .iter()
-        .find(|field| field.path.eq_ignore_ascii_case(path) && !is_non_storage(&field.kind))
+/// Build the match for a RENAMES alias with its static range and members.
+fn alias_match(alias: &ManifestRenames, role: MatchRole) -> OwnershipMatch {
+    OwnershipMatch {
+        path: alias.path.clone(),
+        role,
+        offset: alias.offset,
+        len: alias.length,
+        end: alias.offset.saturating_add(alias.length),
+        kind: "renames".to_owned(),
+        filler: false,
+        occurrences: Vec::new(),
+        repetition: None,
+        redefines: None,
+        numeric: None,
+        odo: None,
+        conditions: Vec::new(),
+        members: alias.members.clone(),
+    }
 }
 
-/// Exact RENAMES alias lookup with its static range and members.
-fn exact_alias(manifest: &ResolvedManifest, path: &str) -> Option<OwnershipMatch> {
-    manifest
-        .renames
-        .iter()
-        .find(|alias| alias.path.eq_ignore_ascii_case(path))
-        .map(|alias| {
-            let end = alias.offset.saturating_add(alias.length);
-            OwnershipMatch {
-                path: alias.path.clone(),
-                role: MatchRole::Primary,
-                offset: alias.offset,
-                len: alias.length,
-                end,
-                kind: "renames".to_owned(),
-                filler: false,
-                occurrences: Vec::new(),
-                repetition: None,
-                redefines: None,
-                numeric: None,
-                odo: None,
-                conditions: Vec::new(),
-                members: alias.members.clone(),
-            }
-        })
-}
-
-/// Exact Level-88 condition lookup: conditions own no storage, so the
-/// answer names the parent and sibling conditions truthfully.
-fn exact_condition(manifest: &ResolvedManifest, path: &str) -> Option<OwnershipMatch> {
-    let condition = manifest
-        .fields
-        .iter()
-        .find(|field| field.kind == "condition" && field.path.eq_ignore_ascii_case(path))?;
-    let parent = parent_path(&condition.path).unwrap_or_default();
-    let siblings = manifest
-        .fields
-        .iter()
-        .filter(|field| {
-            field.kind == "condition"
-                && parent_path(&field.path).as_deref() == parent_path(&condition.path).as_deref()
-                && !field.path.eq_ignore_ascii_case(&condition.path)
-        })
-        .map(|field| field.path.clone())
-        .collect();
-    Some(OwnershipMatch {
+/// Build the match for a Level-88 condition: conditions own no storage, so
+/// the answer names the parent and sibling conditions truthfully.
+fn condition_match(layout: &Layout<'_>, index: usize) -> OwnershipMatch {
+    let condition = layout.field(index);
+    let parent = layout.parents[index];
+    OwnershipMatch {
         path: condition.path.clone(),
         role: MatchRole::Primary,
         offset: condition.offset,
@@ -1173,64 +1121,35 @@ fn exact_condition(manifest: &ResolvedManifest, path: &str) -> Option<OwnershipM
         redefines: None,
         numeric: None,
         odo: None,
-        conditions: siblings,
-        members: vec![parent],
-    })
-}
-
-/// Short-name candidates across fields, aliases, and conditions.
-fn short_name_candidates(manifest: &ResolvedManifest, path: &str) -> Vec<String> {
-    let mut candidates = Vec::new();
-    for field in &manifest.fields {
-        if short_name(&field.path).eq_ignore_ascii_case(path) {
-            candidates.push(field.path.clone());
-        }
+        conditions: layout.conditions(parent, Some(index)),
+        members: vec![parent.map_or_else(String::new, |parent| layout.field(parent).path.clone())],
     }
-    for alias in &manifest.renames {
-        if short_name(&alias.path).eq_ignore_ascii_case(path)
-            && !candidates.iter().any(|found| found == &alias.path)
-        {
-            candidates.push(alias.path.clone());
-        }
-    }
-    candidates
-}
-
-/// Final dotted segment of a path.
-fn short_name(path: &str) -> &str {
-    path.rsplit('.').next().unwrap_or(path)
-}
-
-/// Parent dotted prefix, if any.
-fn parent_path(path: &str) -> Option<String> {
-    path.rfind('.').map(|dot| path[..dot].to_owned())
 }
 
 /// True for parser-renamed `FILLER` padding entries.
 fn is_filler(path: &str) -> bool {
-    path.split('.')
-        .next_back()
-        .is_some_and(|leaf| leaf.starts_with(FILLER_PREFIX) || leaf.eq_ignore_ascii_case("FILLER"))
+    let leaf = short_name(path);
+    leaf.starts_with(FILLER_PREFIX) || leaf.eq_ignore_ascii_case("FILLER")
 }
 
-/// Level-88 condition paths declared directly under `path`.
-fn conditions_under(manifest: &ResolvedManifest, path: &str) -> Vec<String> {
-    manifest
-        .fields
-        .iter()
-        .filter(|field| {
-            field.kind == "condition" && parent_path(&field.path).as_deref() == Some(path)
-        })
-        .map(|field| field.path.clone())
-        .collect()
-}
-
-/// Numeric representation joined by exact path.
-fn numeric_for(manifest: &ResolvedManifest, path: &str) -> Option<OwnershipNumeric> {
-    manifest
-        .numeric_details
-        .iter()
-        .find(|detail| detail.path == path)
+/// Numeric representation of one field, when the manifest records one.
+fn numeric_for(layout: &Layout<'_>, index: usize) -> Option<OwnershipNumeric> {
+    layout
+        .detail(
+            index,
+            &layout.manifest.numeric_details,
+            |detail| &detail.path,
+            |field| {
+                matches!(
+                    field.kind.as_str(),
+                    "packed_decimal"
+                        | "zoned_decimal"
+                        | "binary_int"
+                        | "float_single"
+                        | "float_double"
+                )
+            },
+        )
         .map(|detail| OwnershipNumeric {
             digits: detail.digits,
             scale: detail.scale,
@@ -1239,12 +1158,15 @@ fn numeric_for(manifest: &ResolvedManifest, path: &str) -> Option<OwnershipNumer
         })
 }
 
-/// ODO bounds joined by exact path.
-fn odo_for(manifest: &ResolvedManifest, path: &str) -> Option<OdoInfo> {
-    manifest
-        .odo_details
-        .iter()
-        .find(|detail| detail.path == path)
+/// ODO bounds of one field, when the manifest records them.
+fn odo_for(layout: &Layout<'_>, index: usize) -> Option<OdoInfo> {
+    layout
+        .detail(
+            index,
+            &layout.manifest.odo_details,
+            |detail| &detail.path,
+            is_odo,
+        )
         .map(|detail| OdoInfo {
             min_count: detail.min_count,
             max_count: detail.max_count,

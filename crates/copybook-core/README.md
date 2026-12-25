@@ -53,4 +53,4 @@ See [docs.rs/copybook-core](https://docs.rs/copybook-core).
 
 ## License
 
-Licensed under **AGPL-3.0-or-later**. See [LICENSE](../LICENSE).
+Licensed under **AGPL-3.0-or-later**. See [LICENSE](https://github.com/EffortlessMetrics/copybook-rs/blob/main/LICENSE).

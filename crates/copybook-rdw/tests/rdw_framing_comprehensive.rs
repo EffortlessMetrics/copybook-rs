@@ -96,10 +96,11 @@ fn header_payload_way_too_large_is_error() {
 }
 
 #[test]
-fn reader_incomplete_header_3_bytes_lenient_is_eof() {
+fn reader_incomplete_header_3_bytes_lenient_is_underflow() {
     let data = vec![0x00, 0x0A, 0x00]; // only 3 bytes, need 4
     let mut reader = RDWRecordReader::new(Cursor::new(data), false);
-    assert!(reader.read_record().unwrap().is_none());
+    let err = reader.read_record().unwrap_err();
+    assert_eq!(err.code, ErrorCode::CBKF221_RDW_UNDERFLOW);
 }
 
 #[test]

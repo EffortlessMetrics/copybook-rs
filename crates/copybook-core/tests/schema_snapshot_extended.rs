@@ -16,8 +16,12 @@ fn schema_json(copybook: &str) -> serde_json::Value {
     serde_json::to_value(&schema).unwrap()
 }
 
+/// Return the fields below the single 01-level record.
 fn fields(json: &serde_json::Value) -> &Vec<serde_json::Value> {
-    json["fields"].as_array().unwrap()
+    let roots = json["fields"].as_array().unwrap();
+    assert_eq!(roots.len(), 1, "expected one 01-level record");
+    assert_eq!(roots[0]["level"], 1);
+    roots[0]["children"].as_array().unwrap()
 }
 
 /// Render a schema's field layout as a human-readable string (mirrors snapshot_inspect.rs).
@@ -38,6 +42,16 @@ fn render_layout(fields: &[Field], indent: usize) -> String {
                 scale,
                 signed,
             } => format!("Packed(digits={digits}, scale={scale}, signed={signed})"),
+            FieldKind::BinaryDecimal {
+                bits,
+                digits,
+                scale,
+                signed,
+            } => {
+                format!(
+                    "BinaryDecimal(bits={bits}, digits={digits}, scale={scale}, signed={signed})"
+                )
+            }
             FieldKind::BinaryInt { bits, signed } => {
                 format!("Binary(bits={bits}, signed={signed})")
             }
@@ -109,8 +123,9 @@ const BANKING_COPYBOOK: &str = "\
 #[test]
 fn snapshot_banking_schema_field_count() {
     let schema = parse_copybook(BANKING_COPYBOOK).unwrap();
-    // Root fields: ACCT-NUMBER, ACCT-TYPE, CUSTOMER-NAME, BALANCE, LAST-TXN-DATE, BRANCH-CODE, STATUS-FLAG
-    assert_eq!(schema.fields.len(), 7);
+    assert_eq!(schema.fields.len(), 1);
+    // Record fields: ACCT-NUMBER, ACCT-TYPE, CUSTOMER-NAME, BALANCE, LAST-TXN-DATE, BRANCH-CODE, STATUS-FLAG
+    assert_eq!(schema.fields[0].children.len(), 7);
     // Total fields including children (conditions + nested)
     assert!(schema.all_fields().len() >= 15);
 }
@@ -486,7 +501,7 @@ fn snapshot_renames_basic() {
         Err(_) => return, // RENAMES may fail in some configurations
     };
     let json = serde_json::to_value(&schema).unwrap();
-    let flds = json["fields"].as_array().unwrap();
+    let flds = fields(&json);
 
     // Find the RENAMES field
     let renames_field = flds.iter().find(|f| f["name"] == "EMP-IDENTITY");
@@ -513,7 +528,7 @@ fn snapshot_renames_resolved_metadata() {
         Err(_) => return,
     };
     let json = serde_json::to_value(&schema).unwrap();
-    let flds = json["fields"].as_array().unwrap();
+    let flds = fields(&json);
 
     let alias = flds.iter().find(|f| f["name"] == "ALIAS-AB");
     if let Some(a) = alias {
@@ -523,8 +538,8 @@ fn snapshot_renames_resolved_metadata() {
             assert_eq!(resolved["offset"], 0);
             assert_eq!(resolved["length"], 15); // 5 + 10
             let members = resolved["members"].as_array().unwrap();
-            assert!(members.iter().any(|m| m == "FIELD-A"));
-            assert!(members.iter().any(|m| m == "FIELD-B"));
+            assert!(members.iter().any(|m| m == "DATA-REC.FIELD-A"));
+            assert!(members.iter().any(|m| m == "DATA-REC.FIELD-B"));
         }
     }
 }
@@ -657,8 +672,8 @@ fn snapshot_field_count_flat() {
           05 C PIC X(5).",
     )
     .unwrap();
-    assert_eq!(schema.fields.len(), 3);
-    assert_eq!(schema.all_fields().len(), 3);
+    assert_eq!(schema.fields[0].children.len(), 3);
+    assert_eq!(schema.all_fields().len(), 4); // REC + A + B + C
 }
 
 #[test]
@@ -672,8 +687,8 @@ fn snapshot_field_count_nested() {
           05 C PIC X(5).",
     )
     .unwrap();
-    assert_eq!(schema.fields.len(), 2); // GRP + C
-    assert_eq!(schema.all_fields().len(), 4); // GRP + A + B + C
+    assert_eq!(schema.fields[0].children.len(), 2); // GRP + C
+    assert_eq!(schema.all_fields().len(), 5); // REC + GRP + A + B + C
 }
 
 #[test]
@@ -686,8 +701,8 @@ fn snapshot_field_count_with_conditions() {
              88 NO  VALUE 'N'.",
     )
     .unwrap();
-    assert_eq!(schema.fields.len(), 1); // STATUS
-    assert_eq!(schema.all_fields().len(), 3); // STATUS + YES + NO
+    assert_eq!(schema.fields[0].children.len(), 1); // STATUS
+    assert_eq!(schema.all_fields().len(), 4); // REC + STATUS + YES + NO
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -953,7 +968,7 @@ fn snapshot_edited_pic_multiple_patterns() {
         Err(_) => return, // edited PIC may not be available
     };
     let json = serde_json::to_value(&schema).unwrap();
-    let flds = json["fields"].as_array().unwrap();
+    let flds = fields(&json);
 
     // ZZZ9
     let en0 = &flds[0]["kind"]["EditedNumeric"];
@@ -1013,11 +1028,11 @@ fn snapshot_field_paths_hierarchical() {
     );
     let flds = fields(&json);
 
-    assert_eq!(flds[0]["path"], "OUTER");
+    assert_eq!(flds[0]["path"], "REC.OUTER");
     let middle = &flds[0]["children"].as_array().unwrap()[0];
-    assert_eq!(middle["path"], "OUTER.MIDDLE");
+    assert_eq!(middle["path"], "REC.OUTER.MIDDLE");
     let inner = &middle["children"].as_array().unwrap()[0];
-    assert_eq!(inner["path"], "OUTER.MIDDLE.INNER");
+    assert_eq!(inner["path"], "REC.OUTER.MIDDLE.INNER");
 }
 
 #[test]
@@ -1031,6 +1046,6 @@ fn snapshot_field_paths_in_occurs_group() {
     );
     let items = &fields(&json)[0];
     let children = items["children"].as_array().unwrap();
-    assert_eq!(children[0]["path"], "ITEMS.CODE");
-    assert_eq!(children[1]["path"], "ITEMS.QTY");
+    assert_eq!(children[0]["path"], "REC.ITEMS.CODE");
+    assert_eq!(children[1]["path"], "REC.ITEMS.QTY");
 }

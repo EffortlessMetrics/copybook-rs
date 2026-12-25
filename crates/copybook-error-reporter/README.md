@@ -16,12 +16,10 @@ use copybook_error_reporter::{ErrorReporter, ErrorMode};
 
 // Create a lenient reporter that continues on errors
 let mut reporter = ErrorReporter::new(ErrorMode::Lenient, None);
-
-// Report errors during processing; reporter accumulates them
-// reporter.report_error(some_error);
+reporter.start_record(1);
 
 let summary = reporter.summary();
-println!("Processed with {} errors", summary.total_errors);
+println!("Processed with {} errors", summary.error_count());
 ```
 
 ## Public API

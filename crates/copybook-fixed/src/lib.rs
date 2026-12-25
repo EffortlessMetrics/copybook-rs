@@ -72,75 +72,71 @@ impl<R: Read> FixedRecordReader<R> {
     #[inline]
     #[must_use = "Handle the Result or propagate the error"]
     pub fn read_record(&mut self) -> Result<Option<Vec<u8>>> {
-        // Read one byte first so true EOF can be treated as `Ok(None)`.
-        let mut first_byte = [0u8; 1];
-        match self.input.read_exact(&mut first_byte) {
-            Ok(()) => {
-                let lrecl_len = self.lrecl_usize()?;
-                let mut buffer = vec![0u8; lrecl_len];
-                buffer[0] = first_byte[0];
+        let mut buffer = Vec::new();
+        Ok(self.read_record_into(&mut buffer)?.then_some(buffer))
+    }
 
-                if lrecl_len > 1 {
-                    match self.input.read_exact(&mut buffer[1..]) {
-                        Ok(()) => {
-                            self.record_count += 1;
-                            debug!(
-                                "Read fixed record {} of {} bytes",
-                                self.record_count, self.lrecl
-                            );
-                            Ok(Some(buffer))
-                        }
-                        Err(e) if e.kind() == ErrorKind::UnexpectedEof => Err(Error::new(
-                            ErrorCode::CBKR101_FIXED_RECORD_ERROR,
-                            format!(
-                                "Incomplete record at end of file: expected {} bytes",
-                                self.lrecl
-                            ),
-                        )
-                        .with_context(ErrorContext {
-                            record_index: Some(self.record_count + 1),
-                            field_path: None,
-                            byte_offset: None,
-                            line_number: None,
-                            details: Some("File ends with partial record".to_string()),
-                        })),
-                        Err(e) => Err(Error::new(
-                            ErrorCode::CBKR101_FIXED_RECORD_ERROR,
-                            format!("I/O error reading record: {e}"),
-                        )
-                        .with_context(ErrorContext {
-                            record_index: Some(self.record_count + 1),
-                            field_path: None,
-                            byte_offset: None,
-                            line_number: None,
-                            details: None,
-                        })),
-                    }
-                } else {
-                    self.record_count += 1;
-                    debug!(
-                        "Read fixed record {} of {} bytes",
-                        self.record_count, self.lrecl
-                    );
-                    Ok(Some(buffer))
-                }
-            }
-            Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
+    /// Read one complete record, reusing the caller's allocation.
+    ///
+    /// Returns `true` for a full record or `false` at clean EOF. The buffer
+    /// is empty on EOF or failure, so a caller cannot reuse stale bytes.
+    ///
+    /// # Errors
+    /// Returns a fixed-record error for a partial record or an I/O failure.
+    #[inline]
+    #[must_use = "Handle the Result or propagate the error"]
+    pub fn read_record_into(&mut self, buffer: &mut Vec<u8>) -> Result<bool> {
+        // Probe before allocating: an empty stream can have a very large LRECL.
+        let mut first = [0_u8; 1];
+        if let Err(error) = self.input.read_exact(&mut first) {
+            buffer.clear();
+            if error.kind() == ErrorKind::UnexpectedEof {
                 debug!("Reached EOF after {} records", self.record_count);
-                Ok(None)
+                return Ok(false);
             }
-            Err(e) => Err(Error::new(
-                ErrorCode::CBKR101_FIXED_RECORD_ERROR,
-                format!("I/O error reading record: {e}"),
-            )
-            .with_context(ErrorContext {
-                record_index: Some(self.record_count + 1),
-                field_path: None,
-                byte_offset: None,
-                line_number: None,
-                details: None,
-            })),
+            return Err(self.read_error(&error));
         }
+        let len = self.lrecl_usize().inspect_err(|_| buffer.clear())?;
+        buffer.resize(len, 0);
+        let Some((start, remaining)) = buffer.split_first_mut() else {
+            return Err(Error::new(
+                ErrorCode::CBKI001_INVALID_STATE,
+                "LRECL must be positive",
+            ));
+        };
+        let [byte] = first;
+        *start = byte;
+        if !remaining.is_empty()
+            && let Err(error) = self.input.read_exact(remaining)
+        {
+            buffer.clear();
+            return Err(self.read_error(&error));
+        }
+        self.record_count += 1;
+        debug!(
+            "Read fixed record {} of {} bytes",
+            self.record_count, self.lrecl
+        );
+        Ok(true)
+    }
+
+    fn read_error(&self, error: &std::io::Error) -> Error {
+        let partial = error.kind() == ErrorKind::UnexpectedEof;
+        let message = if partial {
+            format!(
+                "Incomplete record at end of file: expected {} bytes",
+                self.lrecl
+            )
+        } else {
+            format!("I/O error reading record: {error}")
+        };
+        Error::new(ErrorCode::CBKR101_FIXED_RECORD_ERROR, message).with_context(ErrorContext {
+            record_index: Some(self.record_count + 1),
+            details: partial.then(|| "File ends with partial record".to_string()),
+            field_path: None,
+            byte_offset: None,
+            line_number: None,
+        })
     }
 
     /// Get the current record count.
@@ -332,6 +328,42 @@ mod tests {
     use proptest::collection::vec;
     use proptest::prelude::*;
     use std::io::Cursor;
+
+    #[test]
+    fn reused_buffer_is_cleared_on_eof_or_partial_record()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut buffer = Vec::with_capacity(8);
+        let address = buffer.as_ptr();
+        let mut reader = FixedRecordReader::with_lrecl(b"ABCD1234".as_slice(), 4)?;
+        for expected in [b"ABCD", b"1234"] {
+            if !reader.read_record_into(&mut buffer)?
+                || buffer.as_slice() != expected
+                || buffer.as_ptr() != address
+            {
+                return Err("record data or allocation changed unexpectedly".into());
+            }
+        }
+        if reader.read_record_into(&mut buffer)? || !buffer.is_empty() || reader.record_count() != 2
+        {
+            return Err("clean EOF left a record in the buffer".into());
+        }
+        let mut reader = FixedRecordReader::with_lrecl(b"ABCD1".as_slice(), 4)?;
+        if !reader.read_record_into(&mut buffer)? {
+            return Err("missing first record".into());
+        }
+        let error = reader
+            .read_record_into(&mut buffer)
+            .err()
+            .ok_or("partial record accepted")?;
+        if error.code != ErrorCode::CBKR101_FIXED_RECORD_ERROR
+            || error.context.as_ref().and_then(|c| c.record_index) != Some(2)
+            || !buffer.is_empty()
+            || reader.record_count() != 1
+        {
+            return Err("partial record leaked data or advanced the count".into());
+        }
+        Ok(())
+    }
 
     #[test]
     fn fixed_record_reader_basic() {

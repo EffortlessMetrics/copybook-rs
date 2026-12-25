@@ -185,11 +185,6 @@ const LIMITATION_SINGLE_RECORD_WORKERS: &str = "single-record comparison perform
 const LIMITATION_INTERNAL_ROUND_TRIP: &str =
     "round-trip is internal self-consistency, not an independent external oracle";
 
-/// VB block structure and per-record bounds are parsed and enforced by the
-/// operating decode path; the single-record comparison never sees blocks,
-/// so it does not re-validate them.
-const LIMITATION_VB_BLOCK_POLICY: &str = "vb block structure and per-record bounds are enforced by the operating decode path, not re-validated here";
-
 /// Shared arguments for the selected determinism comparison mode.
 ///
 /// Dispatch resolves the profile through these flags, so the comparison
@@ -346,9 +341,14 @@ fn run_decode(
         )
     })?;
 
-    let result =
-        check_decode_determinism_with_policy(&schema, &data, &decode_opts, inputs.execution_policy)
-            .context("Decode determinism check failed")?;
+    let result = check_decode_determinism_with_policy(
+        &schema,
+        &data,
+        &decode_opts,
+        inputs.execution_policy,
+        args.common.max_diffs,
+    )
+    .context("Decode determinism check failed")?;
 
     render_result(&result, &args.common, "decode", &data, inputs)
 }
@@ -380,6 +380,7 @@ fn run_encode(
         &value,
         &encode_opts,
         inputs.execution_policy,
+        args.common.max_diffs,
     )
     .context("Encode determinism check failed")?;
 
@@ -414,6 +415,7 @@ fn run_round_trip(
         &decode_opts,
         &encode_opts,
         inputs.execution_policy,
+        args.common.max_diffs,
     )
     .context("Round-trip determinism check failed")?;
 
@@ -466,16 +468,13 @@ pub fn report_profile(inputs: &DeterminismInputs) -> ReportProfile {
 /// of left for the reader to guess.
 #[inline]
 #[must_use]
-pub fn report_limitations(comparison: &str, format: RecordFormat) -> Vec<String> {
+pub fn report_limitations(comparison: &str) -> Vec<String> {
     let mut limitations = vec![
         LIMITATION_NO_MANIFEST.to_string(),
         LIMITATION_SINGLE_RECORD_WORKERS.to_string(),
     ];
     if comparison == "round-trip" {
         limitations.push(LIMITATION_INTERNAL_ROUND_TRIP.to_string());
-    }
-    if format == RecordFormat::Vb {
-        limitations.push(LIMITATION_VB_BLOCK_POLICY.to_string());
     }
     limitations
 }
@@ -496,7 +495,7 @@ pub fn render_json_report(
         comparison: comparison.to_string(),
         profile: report_profile(inputs),
         input_hash: blake3_hex(data),
-        limitations: report_limitations(comparison, inputs.format),
+        limitations: report_limitations(comparison),
         result: result.clone(),
     };
     serde_json::to_string_pretty(&report).context("Failed to serialize determinism report to JSON")
@@ -529,7 +528,7 @@ pub fn render_human_report(
         output.push('\n');
     }
     output.push_str("\nLimitations:\n");
-    for limitation in report_limitations(comparison, inputs.format) {
+    for limitation in report_limitations(comparison) {
         let _ = writeln!(&mut output, "  - {limitation}");
     }
     output
@@ -563,7 +562,13 @@ pub fn render_human_result(result: &DeterminismResult, max_diffs: usize) -> Stri
         let count = diffs.len();
         let shown = diffs.iter().take(max_diffs);
 
-        let _ = writeln!(&mut output, "\nByte differences: {count} total");
+        // The comparison stops at the limit, so a full list may be cut short.
+        let extent = if count == max_diffs {
+            "recorded (--max-diffs limit reached)"
+        } else {
+            "total"
+        };
+        let _ = writeln!(&mut output, "\nByte differences: {count} {extent}");
         if count > 0 {
             output.push_str("\n  Offset  Round1  Round2\n");
             output.push_str("  ------  ------  ------\n");
@@ -957,15 +962,21 @@ mod tests {
     }
 
     #[test]
-    fn human_report_vb_states_block_policy_limitation() {
-        let mut vb_inputs = test_inputs(None);
-        vb_inputs.format = RecordFormat::Vb;
-        let output = render_human_report("decode", b"x", &vb_inputs, &test_result(), 100);
-        assert!(output.contains("not re-validated here"));
-
-        let fixed_output =
-            render_human_report("decode", b"x", &test_inputs(None), &test_result(), 100);
-        assert!(!fixed_output.contains("not re-validated here"));
+    fn human_result_at_the_limit_does_not_claim_a_total() {
+        let result = DeterminismResult {
+            mode: CodecDeterminismMode::DecodeOnly,
+            round1_hash: "a".repeat(64),
+            round2_hash: "b".repeat(64),
+            is_deterministic: false,
+            byte_differences: Some(vec![ByteDiff {
+                offset: 0,
+                round1_byte: 0x41,
+                round2_byte: 0x42,
+            }]),
+        };
+        let output = render_human_result(&result, 1);
+        assert!(output.contains("Byte differences: 1 recorded (--max-diffs limit reached)"));
+        assert!(!output.contains("total"));
     }
 
     #[test]

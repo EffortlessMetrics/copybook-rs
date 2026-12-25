@@ -15,8 +15,8 @@ use copybook_codec::FloatFormat;
 use copybook_codec::UnmappablePolicy;
 use copybook_codec::charset::ebcdic_to_utf8;
 use copybook_codec::numeric::{
-    decode_binary_int, decode_float_double_with_format, decode_float_single_with_format,
-    decode_packed_decimal, decode_zoned_decimal,
+    decode_binary_decimal, decode_binary_int, decode_float_double_with_format,
+    decode_float_single_with_format, decode_packed_decimal, decode_zoned_decimal,
 };
 use copybook_core::schema::FieldKind;
 
@@ -62,8 +62,23 @@ pub(crate) fn create_accumulator(
             digits,
             scale,
             signed,
-        } => Ok(Box::new(PackedDecimalAccumulator::new(
-            *digits, *scale, *signed,
+        } => Ok(Box::new(DecimalAccumulator::new(
+            *digits,
+            *scale,
+            *signed,
+            DecimalStorage::Packed,
+        ))),
+
+        FieldKind::BinaryDecimal {
+            bits,
+            digits,
+            scale,
+            signed,
+        } => Ok(Box::new(DecimalAccumulator::new(
+            *digits,
+            *scale,
+            *signed,
+            DecimalStorage::Binary(*bits),
         ))),
 
         FieldKind::BinaryInt { bits, signed } => make_int_accumulator(*bits, *signed),
@@ -195,10 +210,16 @@ impl ColumnAccumulator for ZonedDecimalAccumulator {
 }
 
 // ---------------------------------------------------------------------------
-// PackedDecimalAccumulator
+// DecimalAccumulator
 // ---------------------------------------------------------------------------
 
-struct PackedDecimalAccumulator {
+enum DecimalStorage {
+    Packed,
+    Binary(u16),
+}
+
+struct DecimalAccumulator {
+    storage: DecimalStorage,
     builder: Decimal128Builder,
     digits: u16,
     scale: i16,
@@ -206,14 +227,15 @@ struct PackedDecimalAccumulator {
     count: usize,
 }
 
-impl PackedDecimalAccumulator {
-    fn new(digits: u16, scale: i16, signed: bool) -> Self {
+impl DecimalAccumulator {
+    fn new(digits: u16, scale: i16, signed: bool, storage: DecimalStorage) -> Self {
         let precision = u8::try_from(digits).unwrap_or(u8::MAX);
         let arrow_scale = i8::try_from(scale).unwrap_or(0);
         Self {
             builder: Decimal128Builder::new()
                 .with_precision_and_scale(precision, arrow_scale)
                 .unwrap_or_else(|_| Decimal128Builder::new()),
+            storage,
             digits,
             scale,
             signed,
@@ -222,16 +244,23 @@ impl PackedDecimalAccumulator {
     }
 }
 
-impl ColumnAccumulator for PackedDecimalAccumulator {
+impl ColumnAccumulator for DecimalAccumulator {
     fn append_value(&mut self, data: &[u8]) -> Result<()> {
-        let expected_bytes = usize::from((self.digits + 1).div_ceil(2));
-        let slice = if data.len() >= expected_bytes {
-            &data[..expected_bytes]
-        } else {
-            data
-        };
-        let sd = decode_packed_decimal(slice, self.digits, self.scale, self.signed)
-            .map_err(|e| ArrowError::Codec(e.to_string()))?;
+        let sd = match self.storage {
+            DecimalStorage::Packed => {
+                let expected = usize::from((self.digits + 1).div_ceil(2));
+                decode_packed_decimal(
+                    data.get(..expected).unwrap_or(data),
+                    self.digits,
+                    self.scale,
+                    self.signed,
+                )
+            }
+            DecimalStorage::Binary(bits) => {
+                decode_binary_decimal(data, bits, self.digits, self.scale, self.signed)
+            }
+        }
+        .map_err(|e| ArrowError::Codec(e.to_string()))?;
         let i128_val = small_decimal_to_i128(&sd);
         self.builder.append_value(i128_val);
         self.count += 1;

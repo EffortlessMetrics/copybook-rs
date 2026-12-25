@@ -97,6 +97,9 @@ and at minimum:
 just qualify
 just e2e-release
 bash scripts/ci/package-plan.sh --install-cli
+cargo build --locked --release -p copybook-cli
+COPYBOOK_CLI_BIN="$(pwd)/target/release/copybook" RELEASE_SMOKE_DEPS=local \
+  bash scripts/ci/release_smoke.sh "v${VERSION}"
 cargo run -p xtask -- docs sync-tests
 cargo run -p xtask -- docs verify-all
 cargo run -p xtask -- docs verify-support-matrix
@@ -106,6 +109,23 @@ cargo run -p xtask -- publish plan --format json
 ```
 
 If any step fails, do not proceed.
+
+The `release_smoke.sh` line rehearses the blocking post-publish smoke. The tag
+fixes that script, so a stale probe found after publication cannot be corrected
+for that release. The `Publish Dry Run` workflow runs the same rehearsal on
+Linux, and `publish.yml` repeats it before the first upload. The rehearsal
+also measures Linux peak RSS while verifying 52,428,800 fixed records
+(2,621,440,000 bytes). The count must be complete with zero errors and peak
+RSS below 256 MiB. This evidence covers the selected Fixed fixture only.
+
+The binary archives ship `THIRD_PARTY_NOTICES.md`. Check that it still matches
+the lockfile:
+
+```bash
+cargo about generate --all-features --manifest-path crates/copybook-cli/Cargo.toml \
+  about.hbs -o THIRD_PARTY_NOTICES.md
+git diff --exit-code THIRD_PARTY_NOTICES.md
+```
 
 Local `just ci` output is pre-push proof only. The release proof is the CI
 output on the exact release commit: record the run IDs or URLs for the
@@ -125,9 +145,19 @@ security releases.
 ```bash
 RELEASE_TAG="vX.Y.Z" # no leading whitespace
 mkdir -p "release-state/${RELEASE_TAG}"
-cargo run -p xtask -- publish plan --format json > "release-state/${RELEASE_TAG}/publish-plan.json"
+cargo run --locked -p xtask -- publish plan --format json > "release-state/${RELEASE_TAG}/publish-plan.json"
 wc -l "release-state/${RELEASE_TAG}/publish-plan.json"
+python3 scripts/ci/release_preflight.py record \
+  --plan "release-state/${RELEASE_TAG}/publish-plan.json" \
+  --rustc "$(rustc --version)" > "release-state/${RELEASE_TAG}/tag-message.txt"
 ```
+
+`tag-message.txt` is the candidate approval. It states the commit, version,
+publish-plan digest, `Cargo.lock` digest and compiler release. Produce it once,
+on the reviewed commit, when the technical GO is given, and keep it in the
+release ticket. `record` refuses a commit that is not on `origin/main` or a
+tree with changed tracked files. If any of these inputs changes, review the new
+candidate and record it again.
 
 Store the following next to the plan:
 
@@ -140,12 +170,18 @@ These artifacts are the recovery point source for resumable publishes.
 
 ## 4) Tag and publish controls
 
-1. Create and push the tag only after evidence capture is complete.
+1. Create the tag from the recorded approval, only after evidence capture is
+   complete, and check it before pushing:
 
 ```bash
-git tag -a "${RELEASE_TAG}" -m "copybook-rs ${RELEASE_TAG}"
+git tag -a "${RELEASE_TAG}" -F "release-state/${RELEASE_TAG}/tag-message.txt"
+python3 scripts/ci/release_preflight.py verify --tag "${RELEASE_TAG}" \
+  --plan "release-state/${RELEASE_TAG}/publish-plan.json" --rustc "$(rustc --version)"
 git push origin "${RELEASE_TAG}"
 ```
+
+Do not regenerate the message at this point: a message written for whatever
+commit is checked out approves nothing.
 
 The push starts `publish.yml` through its `push: tags: 'v*'` trigger. Publishing
 is tag-only; if a run fails, retry that same tag-push workflow run through
@@ -160,6 +196,38 @@ The active `release-tags` repository ruleset is the authorization boundary. It
 covers `refs/tags/v*`, blocks matching-tag creation/deletion/non-fast-forward
 updates by default, and grants the intended Maintain/Admin repository roles the
 release bypass. Verify that ruleset remains active before cutting a release.
+
+### What the workflow verifies before the first upload
+
+`publish.yml` runs the same `verify` twice: before the build, and again as the
+last step before the registry token is exposed. A failure in either stops the
+job with zero `cargo publish` calls. It rejects:
+
+- a lightweight tag, or a missing, duplicated or malformed approval field;
+- a commit other than the approved one, or one that is not on `main`;
+- a different version in the tag, the workspace or any planned package;
+- a different publish plan, lockfile or compiler release;
+- tracked files changed by the build or the tests.
+
+The workflow installs the approved compiler release, so a newer patch release
+does not invalidate a candidate. The binary jobs build the approved commit with
+the same compiler and with `--locked`.
+
+The read-only readiness job verifies the selected main workflows before the
+production job starts. It has only Actions and contents read access. Keep
+the identities in the release ticket, including the manual Publish Dry Run
+for the exact main commit. Use the same Rust 1.98.1 release as the dry run. Dispatch that run with
+`gh workflow run publish-dry-run.yml --ref main`. It packages the plan and
+smokes the native archives on all four target runners. If a path-filtered
+Publish Plan Check did not run on that commit, dispatch it on main too.
+Recheck `git rev-parse HEAD` against the selected main SHA and run
+`python3 scripts/ci/release_readiness.py --sha "$(git rev-parse HEAD)" --repo EffortlessMetrics/copybook-rs`
+before recording the approval.
+
+The lockfile digest covers workspace builds and
+the binaries. Each `cargo publish --locked` also resolves its own package
+against the registry, where earlier crates of the plan now exist; the root
+lockfile does not prove what a downstream consumer will resolve.
 
 ---
 
@@ -180,7 +248,10 @@ VERSION="X.Y.Z"
 curl -sf "https://crates.io/api/v1/crates/${CRATE_NAME}/${VERSION}" | jq -r '.version.num'
 ```
 
-1. Resume publishing from the first unchecked crate in `publish-plan.json`.
+1. Rerun the failed jobs of the same tag-push run. The workflow repeats the
+   approval checks, then skips a crate only if the checksum in the crates.io
+   index equals the checksum of the package built from the approved commit. A
+   mismatch means the version came from other source: stop and open an incident.
 
 ### On partial visibility
 
@@ -225,7 +296,9 @@ Validate public visibility from `publish-plan.json` (all crates listed there, in
 from the plan by the `registry-docs` publish job
 (`scripts/ci/docs_availability.py`): crate page versus built-docs URL per
 package@version, with binary-only crates recorded as not-applicable and
-pending builds as pending — never pass, never proven failure.
+pending builds as pending — never pass, never proven failure. docs.rs answers
+404 until it has ingested a new version, so the job waits up to ten minutes in
+total before it reports a crate page as missing.
 
 ## 6b) Acceptance evidence, durable archive, and retrieval
 
@@ -239,8 +312,8 @@ both as release assets: the release is the durable archive, independent of
 Actions retention.
 
 Completion states are distinct — published, accepted, docs available,
-archived, closed — and each is recorded, none inferred. The release notes
-embed the acceptance and docs states (see the `github-release` job).
+archived, closed — and each is recorded, none inferred. The draft notes
+record acceptance and documentation. Pending documentation blocks promotion.
 
 Retrieve the record after the local run directory is gone and after
 Actions retention expires:
@@ -261,28 +334,48 @@ retagging, or a yank.
 
 ## 6c) Prebuilt CLI binaries
 
-The `release-binaries` publish job builds `copybook-cli` in release mode
-for four triples — `x86_64-unknown-linux-gnu` (ubuntu),
-`aarch64-apple-darwin` (macOS Apple Silicon), `x86_64-apple-darwin`
-(macOS Intel), `x86_64-pc-windows-msvc` (Windows) — and
-attaches `copybook-<version>-<triple>.tar.gz` plus `.sha256` to the GitHub
-release after `github-release` creates it. Each leg packages with
-`scripts/ci/package_binaries.sh`, verifies the checksum, extracts, and
-smokes its own binary (`--version`, `explain`, `doctor` and `decode` over
-the bundled demo fixtures) before `gh release upload --clobber`.
+The target list in [release_assets.py](../scripts/ci/release_assets.py)
+drives the rehearsal and the tag build. The Linux x86_64 and macOS Intel
+and Apple Silicon archives use tar.gz. Windows x86_64 uses ZIP. Each
+archive contains the executable, README, LICENSE, COPYING and third-party
+notices. The release carries a checksum beside each archive and an aggregate
+`SHA256SUMS`.
 
-Verify an asset after download:
+On Linux, verify the archives in an empty directory before installation.
 
 ```bash
-TAG="vX.Y.Z"
-gh release download "${TAG}" --pattern 'copybook-*.tar.gz*'
-sha256sum -c copybook-*.tar.gz.sha256
+TAG=v0.9.0
+gh release download "$TAG" --repo EffortlessMetrics/copybook-rs \
+  --pattern 'copybook-*.tar.gz*' --pattern 'copybook-*.zip*' --pattern SHA256SUMS
+sha256sum -c SHA256SUMS
+for sidecar in *.sha256; do sha256sum -c "$sidecar"; done
+tar -xzf copybook-0.9.0-x86_64-unknown-linux-gnu.tar.gz
+./copybook --version
 ```
 
-A failed binaries leg never blocks or reopens publication: rerun the
-failed matrix legs from the publish workflow run. Missing legs stay
-missing (and visible) until rerun; the release notes name the intended
-matrix regardless.
+On Windows, use the ZIP after comparing both checksum records.
+
+```powershell
+$zip = 'copybook-0.9.0-x86_64-pc-windows-msvc.zip'
+gh release download v0.9.0 --repo EffortlessMetrics/copybook-rs --pattern "$zip*" --pattern SHA256SUMS
+$line = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant() + '  ' + $zip
+if ((Get-Content -LiteralPath "$zip.sha256") -cne $line -or (Get-Content SHA256SUMS) -cnotcontains $line) { throw 'Checksum mismatch' }
+Expand-Archive -LiteralPath $zip -DestinationPath .\copybook-cli
+.\copybook-cli\copybook.exe --version
+```
+
+The tagged workflow retains the verified builds as transport artifacts,
+stages a draft and downloads the attached bytes on each native runner.
+The demo conversion must match the explicit expected values outside the
+checkout. Completion requires all four attached smoke receipts, a matching
+plan, registry-only acceptance and ready documentation. The workflow reads
+back the published evidence before promoting the draft. Retrieve
+`completion-v0.9.0.json` alongside the acceptance and docs receipts.
+
+Use **Re-run failed jobs** to resume pending docs or a missing native
+result. Reuse the retained builds. Upload skips an existing asset only after
+a byte comparison. A conflict stops the run for investigation. Leave the
+draft incomplete until all required receipts are available.
 
 ---
 

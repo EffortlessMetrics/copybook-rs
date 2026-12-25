@@ -44,7 +44,7 @@
 //!
 //! ### Enhanced COBOL Support
 //! - **Level-88 Condition Values**: Full support for condition name definitions with VALUE clauses
-//! - **Binary Width Syntax**: Support for explicit `BINARY(n)` width specifications
+//! - **Binary Width Syntax**: Support for explicit `BINARY(n)` widths of 2, 4 and 8 bytes
 //! - **Comprehensive Numeric Types**: Full parsing of zoned, packed, and binary field definitions
 //! - **Recursion Limits**: Parser protection against deeply nested or malformed copybooks
 //! - **Error Context**: Detailed error reporting with field paths and source locations

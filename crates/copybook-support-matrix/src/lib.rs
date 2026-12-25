@@ -160,7 +160,7 @@ pub fn all_features() -> &'static [FeatureSupport] {
         FeatureSupport {
             id: NestedOdo,
             name: "Nested OCCURS DEPENDING ON",
-            description: "ODO arrays inside ODO arrays (O1-O4 supported, O5/O6 rejected).",
+            description: "Tail ODO (O1-O3) is supported. Non-tail, nested and overlay cases (O4-O6) are rejected.",
             status: Partial,
             doc_ref: Some(
                 "docs/reference/COBOL_SUPPORT_MATRIX.md#nested-odo--occurs-behavior---support-status",

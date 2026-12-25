@@ -90,11 +90,11 @@ fn ebcdic_zone_helper_negative_returns_0xd() {
 }
 
 #[test]
-fn ebcdic_zone_helper_preferred_zero_returns_0xf() {
+fn ebcdic_zone_helper_preferred_zero_keeps_negative_sign() {
     let zone_pos = encode_ebcdic_overpunch_zone(0, false, ZeroSignPolicy::Preferred);
     let zone_neg = encode_ebcdic_overpunch_zone(0, true, ZeroSignPolicy::Preferred);
     assert_eq!(zone_pos, 0xF);
-    assert_eq!(zone_neg, 0xF);
+    assert_eq!(zone_neg, 0xD);
 }
 
 #[test]
@@ -310,16 +310,14 @@ fn zero_negative_ebcdic_all_codepages() {
 }
 
 #[test]
-fn zero_preferred_collapses_sign_ebcdic() {
+fn zero_preferred_keeps_negative_sign_ebcdic() {
     for cp in ALL_EBCDIC {
         let pos = encode_overpunch_byte(0, false, cp, ZeroSignPolicy::Preferred).unwrap();
         let neg = encode_overpunch_byte(0, true, cp, ZeroSignPolicy::Preferred).unwrap();
-        assert_eq!(pos, neg, "{cp:?}: preferred zero bytes must be identical");
         assert_eq!(pos, 0xF0, "{cp:?}: preferred zero should be 0xF0");
-        // Both decode as positive (sign lost)
-        let (d, n) = decode_overpunch_byte(pos, cp).unwrap();
-        assert_eq!(d, 0);
-        assert!(!n, "{cp:?}: preferred zero always decodes positive");
+        assert_eq!(neg, 0xD0, "{cp:?}: negative sign must be kept");
+        assert_eq!(decode_overpunch_byte(pos, cp).unwrap(), (0, false));
+        assert_eq!(decode_overpunch_byte(neg, cp).unwrap(), (0, true));
     }
 }
 

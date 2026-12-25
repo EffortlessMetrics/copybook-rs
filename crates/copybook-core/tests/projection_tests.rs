@@ -7,6 +7,31 @@
 use copybook_core::{ErrorCode, parse_copybook, project_schema};
 
 #[test]
+fn projection_requires_a_path_for_ambiguous_short_names() -> anyhow::Result<()> {
+    let schema = parse_copybook("01 R. 05 A. 10 ID PIC X. 05 B. 10 ID PIC X.")?;
+    let error = project_schema(&schema, &["id".into()])
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("ambiguous ID was accepted"))?;
+    anyhow::ensure!(error.code == ErrorCode::CBKS703_PROJECTION_FIELD_NOT_FOUND);
+    anyhow::ensure!(error.message.contains("R.A.ID") && error.message.contains("R.B.ID"));
+    let right = project_schema(&schema, &["R.B.ID".into()])?;
+    anyhow::ensure!(right.find_field("R.B.ID").is_some() && right.find_field("R.A").is_none());
+    Ok(())
+}
+
+#[test]
+fn projection_uses_the_counter_in_the_array_scope() -> anyhow::Result<()> {
+    let schema = parse_copybook(
+        "01 R.\n 05 A.\n  10 N PIC 9.\n 05 B.\n  10 N PIC 9.\n  10 ROWS OCCURS 1 TO 4 DEPENDING ON N.\n   15 ITEM PIC X.",
+    )?;
+    let projected = project_schema(&schema, &["ITEM".into()])?;
+    anyhow::ensure!(projected.find_field("R.B.N").is_some());
+    anyhow::ensure!(projected.find_field("R.A").is_none());
+    anyhow::ensure!(projected.find_field("R.B.ROWS.ITEM").is_some());
+    Ok(())
+}
+
+#[test]
 fn test_projection_simple_field_selection() {
     let copybook = r#"
         01  CUSTOMER-RECORD.
@@ -289,14 +314,14 @@ fn test_projection_complex_nested_structure() {
             05  HEADER.
                 10  TRANSACTION-ID  PIC 9(10).
                 10  TIMESTAMP       PIC 9(8).
+            05  SUMMARY.
+                10  TOTAL-AMOUNT    PIC 9(9)V99.
             05  BODY.
                 10  ITEM-COUNT      PIC 9(3).
                 10  ITEMS OCCURS 1 TO 100 TIMES
                         DEPENDING ON ITEM-COUNT.
                     15  ITEM-CODE   PIC X(10).
                     15  QUANTITY    PIC 9(5).
-            05  FOOTER.
-                10  TOTAL-AMOUNT    PIC 9(9)V99.
     "#;
 
     let schema = parse_copybook(copybook).expect("Parse failed");
@@ -305,7 +330,7 @@ fn test_projection_complex_nested_structure() {
     let projected = project_schema(&schema, &["ITEMS".to_string(), "TOTAL-AMOUNT".to_string()])
         .expect("Projection failed");
 
-    // Should have TRANSACTION-RECORD with BODY (containing ITEM-COUNT and ITEMS) and FOOTER
+    // Should have TRANSACTION-RECORD with BODY (containing ITEM-COUNT and ITEMS) and SUMMARY
     assert_eq!(projected.fields.len(), 1);
     assert_eq!(projected.fields[0].name, "TRANSACTION-RECORD");
 
@@ -315,9 +340,9 @@ fn test_projection_complex_nested_structure() {
         .map(|f| f.name.as_str())
         .collect();
 
-    // Should include BODY (for ITEMS) and FOOTER (for TOTAL-AMOUNT)
+    // Should include BODY (for ITEMS) and SUMMARY (for TOTAL-AMOUNT)
     assert!(top_level_children.contains(&"BODY"));
-    assert!(top_level_children.contains(&"FOOTER"));
+    assert!(top_level_children.contains(&"SUMMARY"));
 
     // HEADER should not be included
     assert!(!top_level_children.contains(&"HEADER"));
@@ -415,7 +440,7 @@ fn test_projection_tail_odo_preserved() {
 }
 
 #[test]
-fn test_projection_tail_odo_cleared_when_not_selected() {
+fn test_projection_tail_odo_kept_when_array_not_selected() {
     let copybook = r#"
         01  CUSTOMER-RECORD.
             05  CUSTOMER-ID         PIC 9(6).
@@ -431,8 +456,11 @@ fn test_projection_tail_odo_cleared_when_not_selected() {
     let projected =
         project_schema(&schema, &["CUSTOMER-ID".to_string()]).expect("Projection failed");
 
-    // tail_odo should be cleared since ODO array is not included
-    assert!(projected.tail_odo.is_none());
+    // lrecl_fixed stays the maximum length, so the marker that says so must
+    // stay with it, or shorter valid records look truncated.
+    assert_eq!(projected.lrecl_fixed, schema.lrecl_fixed);
+    let tail_odo = projected.tail_odo.expect("tail ODO kept");
+    assert_eq!(tail_odo.array_path, "ORDERS");
 }
 
 #[test]

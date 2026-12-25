@@ -165,7 +165,8 @@ pub struct DecodeOptions {
     pub emit_raw: RawMode,
     /// Error handling mode
     pub strict_mode: bool,
-    /// Maximum errors before stopping
+    /// Stop bulk processing at the Nth failed record. Zero stops at the
+    /// first failure. None leaves lenient runs unlimited.
     pub max_errors: Option<u64>,
     /// Policy for unmappable characters
     pub on_decode_unmappable: UnmappablePolicy,
@@ -203,11 +204,15 @@ pub struct EncodeOptions {
     pub bwz_encode: bool,
     /// Error handling mode
     pub strict_mode: bool,
-    /// Maximum errors before stopping
+    /// Stop bulk processing at the Nth failed record. Zero stops at the
+    /// first failure. None leaves lenient runs unlimited.
     pub max_errors: Option<u64>,
     /// Number of threads for parallel processing
     pub threads: usize,
     /// Whether to coerce non-string JSON numbers to strings before encoding
+    ///
+    /// PIC X fields accept only 64-bit integers; other numbers have already lost
+    /// their exact text, so they are rejected.
     pub coerce_numbers: bool,
     /// Policy for unmappable characters during encoding
     pub on_encode_unmappable: UnmappablePolicy,

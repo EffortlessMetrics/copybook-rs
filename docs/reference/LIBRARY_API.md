@@ -196,6 +196,14 @@ pub enum Occurs {
 
 ## Configuration Types
 
+For bulk decode and encode, `max_errors: Some(n)` stops on the nth failed
+record in input order. Zero stops at the first failure. Strict mode also
+stops on the first failure. With `None`, lenient processing continues.
+Bulk decode returns the stopping error with its record index. Bulk encode
+returns a `RunSummary` with failed and successful record counts. A writer
+can already contain earlier successful records in either case.
+`RecordIterator` leaves recovery to its caller.
+
 ### DecodeOptions
 
 ```rust
@@ -251,7 +259,7 @@ pub struct EncodeOptions {
 
 ```rust
 pub enum Codepage {
-    ASCII,    // ASCII (8-bit transparent)
+    ASCII,    // UTF-8 text bytes, ASCII numeric zones
     CP037,    // US/Canada EBCDIC
     CP273,    // Germany/Austria EBCDIC
     CP500,    // International EBCDIC
@@ -359,7 +367,7 @@ This ensures unsupported locales fail fast instead of silently corrupting data.
 
 | Codepage | Family | Default zoned digits* | Notes |
 | -------- | ------ | --------------------- | ----- |
-| `ascii`  | ASCII  | ASCII zones (`0x3?` / `0x7?`) | Transparent 8-bit path; no translation table required. |
+| `ascii`  | ASCII  | ASCII zones (`0x3?` / `0x7?`) | Preserves valid UTF-8 text. Malformed sequences obey the decode unmappable policy. |
 | `cp037`  | EBCDIC | EBCDIC zones (`0xF?` / `0xD?`) | U.S./Canada baseline; soak SLO target for throughput. |
 | `cp273`  | EBCDIC | EBCDIC zones (`0xF?` / `0xD?`) | German variant with umlaut support (AE/OE/UE). |
 | `cp500`  | EBCDIC | EBCDIC zones (`0xF?` / `0xD?`) | International set (Latin-1 superset of CP037). |
@@ -465,27 +473,34 @@ bytes explicitly; marker-absent legacy input retains the historical header-plus-
 interpretation:
 
 ```rust
-// Decode with raw preservation
-let decode_opts = DecodeOptions::new()
+use copybook_codec::lib_api::decode_record_with_raw_data;
+
+let schema = copybook_core::parse_copybook("01 NAME PIC X(3).")?;
+let frame = b"\x00\x03\xA5\x5AABC";
+let decode = DecodeOptions::new()
+    .with_codepage(Codepage::ASCII)
+    .with_format(RecordFormat::RDW)
     .with_emit_raw(RawMode::RecordRDW);
-let json_value = decode_record(&schema, &original_data, &decode_opts)?;
-
-// Encode using raw data (unchanged valid RDW data replays byte-for-byte)
-let encode_opts = EncodeOptions::new()
+let record = decode_record_with_raw_data(&schema, b"ABC", &decode, Some(frame), 1)?;
+let encode = EncodeOptions::new()
+    .with_codepage(Codepage::ASCII)
+    .with_format(RecordFormat::RDW)
     .with_use_raw(true);
-let encoded_data = encode_record(&schema, &json_value, &encode_opts)?;
-
-// Verify bit-exact roundtrip
-assert_eq!(original_data, encoded_data);
+let replay = encode_record(&schema, &record, &encode)?;
 ```
+
+Use the same schema, codepage and float format for replay. With a decoded
+envelope, edit `fields`. Its top-level compatibility copies are ignored.
+For payload-only captures and fixed, text or VB replay, raw bytes take
+precedence over edits. Disable `use_raw` to encode those edits.
 
 **RDW-Specific Considerations**:
 - **Reserved Bytes**: `RawMode::RecordRDW` preserves bytes 2-3 of RDW header (reserved, typically zero)
 - **Raw Capture Mode**: RDW `use_raw=true` wraps `raw_capture: "record"` bytes in a new header;
   `raw_capture: "record+rdw"` validates the supplied frame and preserves its reserved bytes.
-  The marker selects framing, not immutability: changed fields rebuild the framed payload and
-  length. Missing markers retain the legacy framed interpretation; provenance is never inferred
-  from byte length or contents.
+  The encoder compares `fields` with values decoded from the frame. A match preserves
+  unreported storage such as FILLER. Edits rebuild the entire payload under normal ODO
+  and REDEFINES checks. A missing marker retains the legacy framed interpretation.
 - **Length Recomputation**: When fields change under `use_raw=true`, the encoder recomputes the
   RDW payload length while preserving reserved bytes. Unchanged valid raw RDW data is replayed
   byte-for-byte. With `use_raw=false`, the encoder constructs a new RDW header from the payload.

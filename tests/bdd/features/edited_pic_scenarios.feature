@@ -155,9 +155,10 @@ Feature: Edited PIC Pattern Scenarios: test
       01 REC.
           05 CHECK-AMT PIC **,**9.99.
       """
-    And binary data: "** **1.23"
+    And binary data: "*****1.23"
     When the binary data is decoded
     Then decoding should succeed
+    And decoded field CHECK-AMT should be "1.23"
 
   # --- BLANK WHEN ZERO ---
 

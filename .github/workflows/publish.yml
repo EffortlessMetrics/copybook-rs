@@ -18,10 +18,34 @@ env:
   RELEASE_TAG: ${{ github.ref_name }}
 
 jobs:
+  readiness:
+    outputs:
+      commit: ${{ steps.checked.outputs.commit }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+    - name: Verify approved main workflow runs
+      id: checked
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        commit="$(git rev-parse HEAD)"
+        python3 scripts/ci/release_readiness.py --sha "$commit" --repo "$GITHUB_REPOSITORY"
+        echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
   publish:
+    needs: readiness
     runs-on: ubuntu-latest
     environment: production
     outputs:
+      matrix: ${{ steps.inventory.outputs.matrix }}
+      commit: ${{ steps.identity.outputs.commit }}
+      rustc: ${{ steps.identity.outputs.rustc }}
       plan_json: ${{ steps.publish-plan.outputs.plan_json }}
       plan_count: ${{ steps.publish-plan.outputs.plan_count }}
       plan_sha256: ${{ steps.publish-plan.outputs.plan_sha256 }}
@@ -29,36 +53,37 @@ jobs:
     - uses: actions/checkout@v7
       with:
         fetch-depth: 0
-        ref: ${{ env.RELEASE_TAG }}
+        ref: ${{ needs.readiness.outputs.commit }}
 
+    # The approval lives in the annotated tag message (#1180): see
+    # scripts/ci/release_preflight.py and docs/RELEASE_RUNBOOK.md section 4.
     - name: Validate release tag identity
+      id: identity
       run: |
         set -euo pipefail
+        # actions/checkout flattens an annotated tag, so fetch the tag object.
+        git fetch --force origin \
+          "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}" \
+          "+refs/heads/main:refs/remotes/origin/main"
+        python3 scripts/ci/release_preflight.py verify --tag "${RELEASE_TAG}" \
+          >> "${GITHUB_OUTPUT}"
 
-        TAG="${{ env.RELEASE_TAG }}"
-        if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-          echo "Malformed release tag: '${TAG}' (expected vMAJOR.MINOR.PATCH[-prerelease])"
-          exit 1
-        fi
+    - name: Inventory native targets
+      id: inventory
+      run: |
+        matrix="$(python3 scripts/ci/release_assets.py matrix)"
+        echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
-        TAG_VERSION="${TAG#v}"
-        WS_VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
-        if [[ "${TAG_VERSION}" != "${WS_VERSION}" ]]; then
-          echo "Tag '${TAG}' does not match [workspace.package].version '${WS_VERSION}'"
-          exit 1
-        fi
-
-        git fetch --tags --force origin >/dev/null 2>&1 || true
-        TAG_COMMIT=$(git rev-list -n 1 "${TAG}")
-        HEAD_COMMIT=$(git rev-parse HEAD)
-        if [[ "${TAG_COMMIT}" != "${HEAD_COMMIT}" ]]; then
-          echo "Checked-out commit ${HEAD_COMMIT} is not the tagged commit ${TAG_COMMIT}"
-          exit 1
-        fi
-
-        echo "Release tag identity verified: ${TAG} -> ${HEAD_COMMIT} (workspace ${WS_VERSION})"
-
-    - uses: dtolnay/rust-toolchain@stable
+    - name: Install the approved toolchain
+      env:
+        APPROVED_RUSTC: ${{ steps.identity.outputs.rustc }}
+      run: |
+        set -euo pipefail
+        rustup toolchain install "${APPROVED_RUSTC}" --profile minimal \
+          --component rustfmt --component clippy --no-self-update
+        echo "RUSTUP_TOOLCHAIN=${APPROVED_RUSTC}" >> "${GITHUB_ENV}"
+    - name: Witness the approved toolchain
+      run: bash scripts/ci/witness_toolchain.sh "${{ steps.identity.outputs.rustc }}"
     - uses: Swatinem/rust-cache@v2
       with:
         key: publish
@@ -68,13 +93,13 @@ jobs:
         echo "Publishing for tag: ${{ env.RELEASE_TAG }}"
 
         # Verify workspace builds cleanly
-        cargo build --workspace --release -j 2
+        cargo build --locked --workspace --release -j 2
 
         # Release E2E must exercise the release CLI, not PR CI's debug binary.
-        echo "CARGO_BIN_EXE_copybook=${GITHUB_WORKSPACE}/target/release/copybook" >> "$GITHUB_ENV"
+        export CARGO_BIN_EXE_copybook="${GITHUB_WORKSPACE}/target/release/copybook"
 
         # Run tests to ensure quality
-        cargo test --workspace --exclude copybook-bench --exclude copybook-bdd --release -j 2
+        cargo test --locked --workspace --exclude copybook-bench --exclude copybook-bdd --release -j 2
 
         # Validate publishable workspace metadata against crates.io constraints
         python - <<'PY'
@@ -85,7 +110,7 @@ jobs:
 
         metadata = json.loads(
             subprocess.check_output(
-                ["cargo", "metadata", "--format-version", "1", "--no-deps"],
+                ["cargo", "metadata", "--locked", "--format-version", "1", "--no-deps"],
                 text=True,
             )
         )
@@ -140,14 +165,22 @@ jobs:
         # Package hygiene for the plan is checked after the plan is built, so
         # every crate that will actually publish is inspected.
 
+    # The post-publish smoke runs this same script from the immutable tag, so a
+    # stale probe must fail here, before any upload.
+    - name: Rehearse the registry smoke against the release build
+      env:
+        COPYBOOK_CLI_BIN: ${{ github.workspace }}/target/release/copybook
+        RELEASE_SMOKE_DEPS: local
+      run: bash scripts/ci/release_smoke.sh "${RELEASE_TAG}"
+
     - name: Build publish plan
       id: publish-plan
       run: |
         set -euo pipefail
 
         PLAN_JSON="${{ runner.temp }}/publish-plan.json"
-        cargo run -p xtask -- publish plan --check
-        cargo run -p xtask -- publish plan --format json > "${PLAN_JSON}"
+        cargo run --locked -p xtask -- publish plan --check
+        cargo run --locked -p xtask -- publish plan --format json > "${PLAN_JSON}"
 
         PLAN_COUNT=$(python - "${PLAN_JSON}" <<'PY'
         import json
@@ -186,6 +219,16 @@ jobs:
         path: ${{ steps.publish-plan.outputs.plan_json }}
         if-no-files-found: error
         retention-days: 90
+
+    # Last gate before the registry credential: plan, lockfile, source and
+    # compiler must still be the approved ones after every build and test.
+    - name: Verify the approved candidate
+      env:
+        PLAN_JSON: ${{ steps.publish-plan.outputs.plan_json }}
+      run: |
+        set -euo pipefail
+        python3 scripts/ci/release_preflight.py verify --tag "${RELEASE_TAG}" \
+          --plan "${PLAN_JSON}" --rustc "$(rustc --version)"
 
     - name: Publish all crates in dependency order
       env:
@@ -227,7 +270,7 @@ jobs:
 
           while [ "${attempt}" -le "${max_attempts}" ]; do
             echo "Publishing ${crate}@${version} (attempt ${attempt}/${max_attempts})..."
-            if output=$(cargo publish -p "${crate}" 2>&1); then
+            if output=$(cargo publish --locked -p "${crate}" 2>&1); then
               echo "${output}"
               echo "  ${crate}@${version} published successfully"
               return 0
@@ -235,14 +278,15 @@ jobs:
 
             echo "${output}"
             if echo "${output}" | grep -q "already exists"; then
-              # Never trust the substring alone: reconcile the exact planned
-              # package/version against the resolution index before skipping.
-              if probe_package_version "${crate}" "${version}"; then
-                echo "  ${crate}@${version} already resolvable, skipping"
-                return 0
-              fi
-              echo "  FAILED: upload reported 'already exists' but ${crate}@${version} is not resolvable" >&2
-              return 1
+              # Never trust the substring alone: skip only when the index lists
+              # the exact version with the checksum of this source. Cargo
+              # packages the same commit to identical bytes.
+              wait_for_version "${crate}" "${version}" 12 10 || return 1
+              cargo package --locked --no-verify -p "${crate}" || return 1
+              verify_published_checksum "${crate}" "${version}" \
+                "target/package/${crate}-${version}.crate" || return 1
+              echo "  ${crate}@${version} already published from this source, skipping"
+              return 0
             fi
 
             if echo "${output}" | grep -q "status 429 Too Many Requests"; then
@@ -311,12 +355,13 @@ jobs:
     - uses: actions/checkout@v7
       with:
         fetch-depth: 0
-        ref: ${{ env.RELEASE_TAG }}
+        ref: ${{ needs.publish.outputs.commit }}
     - uses: dtolnay/rust-toolchain@stable
     - name: Run blocking stable-core registry smoke
       env:
         # Persisted outside the run directory: the runner deletes RUN_DIR on
         # exit, and the receipt is the durable acceptance record (#988).
+        PLAN_SHA256: ${{ needs.publish.outputs.plan_sha256 }}
         RECEIPT_OUT: ${{ github.workspace }}/acceptance-receipt-${{ env.RELEASE_TAG }}.json
       run: |
         VERSION="${RELEASE_TAG#v}"
@@ -328,7 +373,10 @@ jobs:
         import json
         import sys
 
+        import os
         receipt = json.load(open(sys.argv[1], encoding="utf-8"))
+        if receipt.get("publish_plan_sha256") != os.environ["PLAN_SHA256"]:
+            sys.exit("registry acceptance does not match the publish plan")
         if receipt.get("execution_kind") != "registry-only" or not receipt.get("completed"):
             sys.exit(f"registry acceptance invalid: {receipt.get('execution_kind')}, "
                      f"completed={receipt.get('completed')}")
@@ -342,21 +390,21 @@ jobs:
       with:
         name: acceptance-receipt-${{ env.RELEASE_TAG }}
         path: ${{ github.workspace }}/acceptance-receipt-${{ env.RELEASE_TAG }}.json
+        overwrite: true
         retention-days: 90
 
   registry-docs:
     # Bounded docs.rs availability from the publish plan (#988). Pending or
-    # unknown discovery records an incomplete receipt without failing the
-    # release; only a contradicted publish (crate page missing) blocks.
+    # unknown availability blocks completion. Retry this job after ingestion.
     # Never triggers republishing, retagging, or a yank.
     runs-on: ubuntu-latest
     needs: publish
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
     - uses: actions/checkout@v7
       with:
         fetch-depth: 0
-        ref: ${{ env.RELEASE_TAG }}
+        ref: ${{ needs.publish.outputs.commit }}
     - name: Download publish plan
       uses: actions/download-artifact@v8
       with:
@@ -370,11 +418,10 @@ jobs:
         rc=0
         python3 scripts/ci/docs_availability.py --plan "${PLAN_JSON}" \
           --out "${DOCS_JSON}" || rc="$?"
-        if [ "${rc}" -eq 1 ]; then
-          echo "docs availability FAILED: crate page missing after publish" >&2
-          exit 1
+        if [ "${rc}" -ne 0 ]; then
+          echo "Docs incomplete or contradicted. Inspect the receipt before retrying." >&2
+          exit "${rc}"
         fi
-        exit 0
 
     - name: Upload docs availability (transport)
       if: always()
@@ -382,6 +429,7 @@ jobs:
       with:
         name: docs-availability-${{ env.RELEASE_TAG }}
         path: ${{ github.workspace }}/docs-availability-${{ env.RELEASE_TAG }}.json
+        overwrite: true
         retention-days: 90
 
   smoke-test-experimental:
@@ -395,7 +443,7 @@ jobs:
     - uses: actions/checkout@v7
       with:
         fetch-depth: 0
-        ref: ${{ env.RELEASE_TAG }}
+        ref: ${{ needs.publish.outputs.commit }}
     - uses: dtolnay/rust-toolchain@stable
     - name: Run advisory experimental-adapter smoke
       run: |
@@ -408,12 +456,12 @@ jobs:
     # the blocking stable-core registry smoke have both succeeded. crates.io
     # publication is irreversible; the GitHub release is not, so it comes last.
     runs-on: ubuntu-latest
-    needs: [publish, smoke-test, registry-docs]
+    needs: [publish, smoke-test, registry-docs, release-binaries]
     steps:
     - uses: actions/checkout@v7
       with:
         fetch-depth: 0
-        ref: ${{ env.RELEASE_TAG }}
+        ref: ${{ needs.publish.outputs.commit }}
     - name: Download publish plan
       uses: actions/download-artifact@v8
       with:
@@ -429,6 +477,12 @@ jobs:
       with:
         name: docs-availability-${{ env.RELEASE_TAG }}
         path: ${{ runner.temp }}/evidence
+    - name: Download verified native builds
+      uses: actions/download-artifact@v8
+      with:
+        pattern: native-build-*
+        path: ${{ runner.temp }}/evidence
+        merge-multiple: true
     - name: Create GitHub Release
       env:
         GH_TOKEN: ${{ github.token }}
@@ -464,11 +518,13 @@ jobs:
         print(f"cargo install copybook-cli@{version}")
         print("```")
         print("")
-        print("**Prebuilt binaries** (`copybook-{version}-<triple>.tar.gz` + `.sha256`, attached below):")
+        print(f"**Unix binaries** (`copybook-{version}-<triple>.tar.gz` + `.sha256`, attached below):")
         print("")
         print("- Linux x86_64: `x86_64-unknown-linux-gnu`")
         print("- macOS Apple Silicon: `aarch64-apple-darwin`")
-        print("- Windows x86_64: `x86_64-pc-windows-msvc`")
+        print("- macOS Intel: `x86_64-apple-darwin`")
+        print(f"- Windows x86_64: `x86_64-pc-windows-msvc` in `copybook-{version}-x86_64-pc-windows-msvc.zip`")
+        print("- Check the individual .sha256 files and SHA256SUMS before running.")
         print("")
         print(f"**Published Crates ({len(crates)}):**")
         print("")
@@ -494,103 +550,135 @@ jobs:
         PY
 
         if gh release view "${tag}" >/dev/null 2>&1; then
+          test "$(gh release view "${tag}" --json isDraft --jq .isDraft)" = true
           gh release edit "${tag}" --title "copybook-rs ${version}" --notes-file release-notes.md
-          echo "Updated release ${tag}"
-        elif [[ "${version}" == *-* ]]; then
-          gh release create "${tag}" --title "copybook-rs ${version}" --notes-file release-notes.md --prerelease
-          echo "Created prerelease ${tag}"
         else
-          gh release create "${tag}" --title "copybook-rs ${version}" --notes-file release-notes.md
-          echo "Created release ${tag}"
+          flags=(--draft --verify-tag)
+          if [[ "$version" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "${tag}" "${flags[@]}" --title "copybook-rs ${version}" --notes-file release-notes.md
         fi
 
-        # Durable archive (#988): the acceptance receipt and docs
-        # availability leave Actions retention and live on the release.
-        gh release upload "${tag}" \
-          "${EVIDENCE_DIR}/acceptance-receipt-${RELEASE_TAG}.json" \
-          "${EVIDENCE_DIR}/docs-availability-${RELEASE_TAG}.json" \
-          --clobber
-        echo "Uploaded acceptance evidence assets to release ${tag}"
-        sha256sum "${EVIDENCE_DIR}/acceptance-receipt-${RELEASE_TAG}.json" \
-          "${EVIDENCE_DIR}/docs-availability-${RELEASE_TAG}.json"
+    - name: Stage and re-download every asset
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        cp "${{ runner.temp }}/publish-plan.json" "${{ runner.temp }}/evidence/"
+        python3 scripts/ci/release_assets.py stage --dir "${{ runner.temp }}/evidence"
+        # Only this job can see the draft. Transport the bytes read back from
+        # GitHub so native smoke never executes a binary with a write token.
+        gh release download "$RELEASE_TAG" --dir draft-assets --pattern 'copybook-*' --pattern SHA256SUMS
+    - uses: actions/upload-artifact@v7
+      with:
+        name: downloaded-draft-assets
+        path: draft-assets/
+        if-no-files-found: error
+        overwrite: true
 
   release-binaries:
-    # Prebuilt CLI binaries for the no-Rust-toolchain install path. Runs
-    # after the release exists so assets upload onto it; each leg smokes
-    # its own binary before upload. See docs/RELEASE_RUNBOOK.md.
+    permissions:
+      contents: read
     runs-on: ${{ matrix.runner }}
-    needs: [github-release]
+    needs: publish
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-latest
-            triple: x86_64-unknown-linux-gnu
-          - runner: macos-latest
-            triple: aarch64-apple-darwin
-          - runner: macos-15-intel
-            triple: x86_64-apple-darwin
-          - runner: windows-latest
-            triple: x86_64-pc-windows-msvc
+      matrix: ${{ fromJSON(needs.publish.outputs.matrix) }}
+    # Every step is a bash script; the Windows default is PowerShell.
+    defaults:
+      run:
+        shell: bash
     env:
       CARGO_TERM_COLOR: always
     steps:
     - uses: actions/checkout@v7
       with:
         fetch-depth: 0
-        ref: ${{ env.RELEASE_TAG }}
-    - uses: dtolnay/rust-toolchain@stable
-      with:
-        targets: ${{ matrix.triple }}
+        ref: ${{ needs.publish.outputs.commit }}
+    - name: Install the approved toolchain
+      env:
+        APPROVED_RUSTC: ${{ needs.publish.outputs.rustc }}
+      run: |
+        set -euo pipefail
+        rustup toolchain install "${APPROVED_RUSTC}" --profile minimal \
+          --target "${{ matrix.triple }}" --no-self-update
+        echo "RUSTUP_TOOLCHAIN=${APPROVED_RUSTC}" >> "${GITHUB_ENV}"
+    - name: Witness the approved toolchain
+      run: bash scripts/ci/witness_toolchain.sh "${{ needs.publish.outputs.rustc }}"
     - uses: Swatinem/rust-cache@v2
       with:
         key: release-binaries-${{ matrix.triple }}
     - name: Build release CLI binary
-      run: cargo build --release -p copybook-cli --target ${{ matrix.triple }}
-    - name: Package binary tarball
-      shell: bash
-      run: |
-        chmod +x scripts/ci/package_binaries.sh
-        scripts/ci/package_binaries.sh \
-          "${RELEASE_TAG}" "${{ matrix.triple }}" "target/${{ matrix.triple }}/release"
-    - name: Smoke-test packaged binary
-      shell: bash
       run: |
         set -euo pipefail
-        version="${RELEASE_TAG#v}"
-        archive="copybook-${version}-${{ matrix.triple }}.tar.gz"
-        if command -v sha256sum >/dev/null 2>&1; then
-          sha256sum -c "${archive}.sha256"
-        else
-          shasum -a 256 -c "${archive}.sha256"
-        fi
-        stage="$(mktemp -d)"
-        tar -xzf "${archive}" -C "${stage}"
-        bin="${stage}/copybook"
-        if [[ "${{ matrix.triple }}" == *-pc-windows-* ]]; then
-          bin="${stage}/copybook.exe"
-        fi
-        "${bin}" --version
-        "${bin}" explain CBKE501 --format json
-        "${bin}" doctor fixtures/copybooks/simple.cpy fixtures/data/simple.bin
-        "${bin}" decode fixtures/copybooks/simple.cpy fixtures/data/simple.bin \
-          --format fixed --codepage cp037 --output "${stage}/out.jsonl"
-        test -s "${stage}/out.jsonl"
-    - name: Upload binary assets to release
-      env:
-        GH_TOKEN: ${{ github.token }}
+        cargo build --locked --release -p copybook-cli --target "${{ matrix.triple }}"
+        git diff --exit-code
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.12'
+    - name: Package and smoke-test the release build
       run: |
-        set -euo pipefail
-        version="${RELEASE_TAG#v}"
-        archive="copybook-${version}-${{ matrix.triple }}.tar.gz"
-        gh release upload "${RELEASE_TAG}" "${archive}" "${archive}.sha256" --clobber
-        echo "Uploaded ${archive} (+ .sha256) to release ${RELEASE_TAG}"
+        python scripts/ci/release_assets.py package --dir dist --triple "${{ matrix.triple }}" \
+          --bindir "target/${{ matrix.triple }}/release"
+        python scripts/ci/release_assets.py smoke --dir dist --triple "${{ matrix.triple }}"
+    - uses: actions/upload-artifact@v7
+      with:
+        name: native-build-${{ matrix.triple }}
+        overwrite: true
+        path: dist/
+        if-no-files-found: error
+        retention-days: 90
+
+  attached-binaries:
+    needs: [publish, github-release]
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.publish.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        ref: ${{ needs.publish.outputs.commit }}
+        persist-credentials: false
+    - uses: actions/download-artifact@v8
+      with:
+        name: downloaded-draft-assets
+        path: verify
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.12'
+    - name: Execute attached bytes outside the checkout
+      shell: bash
+      run: python scripts/ci/release_assets.py attached --dir verify --triple "${{ matrix.triple }}"
+    - uses: actions/upload-artifact@v7
+      with:
+        name: native-receipt-${{ matrix.triple }}
+        overwrite: true
+        path: verify/smoke-*.json
+        if-no-files-found: error
 
   notify-success:
     runs-on: ubuntu-latest
-    needs: [publish, smoke-test, github-release]
+    needs: [publish, smoke-test, registry-docs, github-release, release-binaries, attached-binaries]
     if: success()
     steps:
+    - uses: actions/checkout@v7
+      with:
+        ref: ${{ needs.publish.outputs.commit }}
+        persist-credentials: false
+    - uses: actions/download-artifact@v8
+      with:
+        pattern: native-receipt-*
+        path: ${{ runner.temp }}/accepted
+        merge-multiple: true
+    - name: Require every binary asset on the release
+      env:
+        GH_TOKEN: ${{ github.token }}
+        SOURCE_COMMIT: ${{ needs.publish.outputs.commit }}
+        APPROVED_RUSTC: ${{ needs.publish.outputs.rustc }}
+        PLAN_SHA256: ${{ needs.publish.outputs.plan_sha256 }}
+      run: |
+        python3 scripts/ci/release_assets.py finish --dir "${{ runner.temp }}/accepted"
     - name: Success notification
       run: |
         VERSION="${RELEASE_TAG#v}"

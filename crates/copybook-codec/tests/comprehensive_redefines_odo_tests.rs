@@ -901,13 +901,14 @@ fn cobol_nested_raw_sidecars_follow_duplicate_emitted_keys() {
         .and_then(Value::as_object_mut)
         .unwrap()
         .insert("INNER__dup2".to_owned(), Value::String("CC".to_owned()));
-    modified
+    let modified_outer = modified
         .get_mut("fields")
         .and_then(Value::as_object_mut)
         .and_then(|fields| fields.get_mut("OUTER-GROUP"))
         .and_then(Value::as_object_mut)
-        .unwrap()
-        .remove("GROUP-REDEFINE");
+        .unwrap();
+    modified_outer.remove("ORIGINAL");
+    modified_outer.remove("GROUP-REDEFINE");
     let encoded =
         copybook_codec::encode_record(&schema, &modified, &create_test_encode_options(false))
             .unwrap();
@@ -953,11 +954,12 @@ fn cobol_reverse_raw_sidecars_follow_duplicate_emitted_keys() {
         .and_then(Value::as_object_mut)
         .unwrap()
         .insert("LATER__dup2".to_owned(), Value::String("CC".to_owned()));
-    modified
+    let modified_fields = modified
         .get_mut("fields")
         .and_then(Value::as_object_mut)
-        .unwrap()
-        .remove("GROUP-REDEFINE");
+        .unwrap();
+    modified_fields.remove("ORIGINAL");
+    modified_fields.remove("GROUP-REDEFINE");
     let encoded =
         copybook_codec::encode_record(&schema, &modified, &create_test_encode_options(false))
             .unwrap();
@@ -1031,6 +1033,7 @@ fn cobol_omitted_group_over_group_preserves_later_sibling_identity() {
         "INNER-REDEFINE__dup2".to_owned(),
         Value::String("DD".to_owned()),
     );
+    outer.remove("ORIGINAL");
     outer.remove("GROUP-REDEFINE");
     let encoded =
         copybook_codec::encode_record(&schema, &modified, &create_test_encode_options(false))
@@ -1077,7 +1080,7 @@ fn cobol_collision_raw_sidecars_follow_emitted_keys() {
 }
 
 #[test]
-fn cobol_emitted_filler_collision_sidecars_round_trip_by_emitted_key() {
+fn cobol_emitted_filler_sidecars_round_trip_by_offset_key() {
     let copybook = r#"
 01 FILLER-COLLISION.
    05 FILLER PIC X(2).
@@ -1099,18 +1102,23 @@ fn cobol_emitted_filler_collision_sidecars_round_trip_by_emitted_key() {
     let (plain, with_scratch) = decode_plain_and_scratch(&schema, b"AABB", &options);
     assert_eq!(plain, with_scratch);
     let fields = plain.get("fields").and_then(Value::as_object).unwrap();
-    assert_eq!(fields.get("_filler_0").and_then(Value::as_str), Some("AA"));
     assert_eq!(
-        fields.get("_filler_0__dup2").and_then(Value::as_str),
+        fields.get("_filler_00000000").and_then(Value::as_str),
+        Some("AA")
+    );
+    assert_eq!(
+        fields.get("_filler_00000002").and_then(Value::as_str),
         Some("BB")
     );
     assert_eq!(
-        fields.get("_filler_0_raw_b64").and_then(Value::as_str),
+        fields
+            .get("_filler_00000000_raw_b64")
+            .and_then(Value::as_str),
         Some("QUE=")
     );
     assert_eq!(
         fields
-            .get("_filler_0__dup2_raw_b64")
+            .get("_filler_00000002_raw_b64")
             .and_then(Value::as_str),
         Some("QkI=")
     );
@@ -1120,7 +1128,10 @@ fn cobol_emitted_filler_collision_sidecars_round_trip_by_emitted_key() {
         .get_mut("fields")
         .and_then(Value::as_object_mut)
         .unwrap()
-        .insert("_filler_0__dup2".to_owned(), Value::String("CC".to_owned()));
+        .insert(
+            "_filler_00000002".to_owned(),
+            Value::String("CC".to_owned()),
+        );
     let encoded =
         copybook_codec::encode_record(&schema, &modified, &create_test_encode_options(false))
             .unwrap();
@@ -1128,7 +1139,7 @@ fn cobol_emitted_filler_collision_sidecars_round_trip_by_emitted_key() {
 }
 
 #[test]
-fn cobol_nested_emitted_filler_collision_round_trips_by_emitted_key() {
+fn cobol_flattened_emitted_filler_round_trips_by_offset_key() {
     let copybook = r#"
 01 NESTED-FILLER-COLLISION.
    05 FILLER PIC X(2).
@@ -1152,14 +1163,17 @@ fn cobol_nested_emitted_filler_collision_round_trips_by_emitted_key() {
     let (plain, with_scratch) = decode_plain_and_scratch(&schema, b"AABB", &options);
     assert_eq!(plain, with_scratch);
     let fields = plain.get("fields").and_then(Value::as_object).unwrap();
-    assert_eq!(fields.get("_filler_0").and_then(Value::as_str), Some("AA"));
     assert_eq!(
-        fields.get("_filler_0__dup2").and_then(Value::as_str),
+        fields.get("_filler_00000000").and_then(Value::as_str),
+        Some("AA")
+    );
+    assert_eq!(
+        fields.get("_filler_00000002").and_then(Value::as_str),
         Some("BB")
     );
     assert_eq!(
         fields
-            .get("_filler_0__dup2_raw_b64")
+            .get("_filler_00000002_raw_b64")
             .and_then(Value::as_str),
         Some("QkI=")
     );
@@ -1169,12 +1183,16 @@ fn cobol_nested_emitted_filler_collision_round_trips_by_emitted_key() {
         .get_mut("fields")
         .and_then(Value::as_object_mut)
         .unwrap()
-        .insert("_filler_0__dup2".to_owned(), Value::String("CC".to_owned()));
+        .insert(
+            "_filler_00000002".to_owned(),
+            Value::String("CC".to_owned()),
+        );
     let modified_fields = modified
         .get_mut("fields")
         .and_then(Value::as_object_mut)
         .unwrap();
-    // Encode the flattened view rather than the named REDEFINES wrapper.
+    // Encode the flattened view rather than its owner or the named wrapper.
+    modified_fields.remove("ORIGINAL");
     modified_fields.remove("GROUP-REDEFINE");
     let encoded =
         copybook_codec::encode_record(&schema, &modified, &create_test_encode_options(false))
@@ -1574,6 +1592,7 @@ fn cobol_nested_and_reverse_packed_binary_raw_sidecars_follow_emitted_keys() {
         } else {
             fields
         };
+        fields.remove("ORIGINAL");
         fields.remove("GROUP-REDEFINE");
         fields.insert("AMOUNT__dup2".to_owned(), Value::String("789".to_owned()));
         fields.insert("COUNT__dup2".to_owned(), Value::String("44".to_owned()));
@@ -1687,6 +1706,7 @@ fn cobol_nested_and_reverse_sign_separate_raw_sidecars_follow_emitted_keys() {
         } else {
             fields
         };
+        fields.remove("ORIGINAL");
         fields.remove("GROUP-REDEFINE");
         fields.insert("SIGNED__dup2".to_owned(), Value::String("789".to_owned()));
         let modified_encoded =
@@ -1748,6 +1768,7 @@ fn cobol_x8_redefine_cluster_preserves_later_sibling_offset() {
         } else {
             fields
         };
+        fields.remove("ORIGINAL");
         fields.remove("GROUP-REDEFINE");
         fields.insert("SIGNED__dup2".to_owned(), Value::String("789".to_owned()));
         let modified_encoded =

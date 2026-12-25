@@ -31,6 +31,9 @@ pub(super) fn map_field_type_name(field: &Field) -> String {
         copybook::core::FieldKind::ZonedDecimal { digits, .. } => {
             format!("zoned-decimal[{digits}]")
         }
+        copybook::core::FieldKind::BinaryDecimal { bits, scale, .. } => {
+            format!("binary-decimal[{bits},{scale}]")
+        }
         copybook::core::FieldKind::BinaryInt { bits, .. } => format!("binary-int[{bits}]"),
         copybook::core::FieldKind::PackedDecimal { digits, .. } => {
             format!("packed-decimal[{digits}]")
@@ -57,7 +60,9 @@ pub(super) fn estimate_schema_bytes(schema: &Schema) -> (u64, u64, u64) {
         let (display, comp3) = match &field.kind {
             FieldKind::Alphanum { len } => (*len as u64, 0),
             FieldKind::PackedDecimal { digits, .. } => (0, u64::from(*digits) / 2 + 1),
-            FieldKind::BinaryInt { bits, .. } => (0, u64::from(*bits) / 8),
+            FieldKind::BinaryInt { bits, .. } | FieldKind::BinaryDecimal { bits, .. } => {
+                (0, u64::from(*bits) / 8)
+            }
             FieldKind::ZonedDecimal { digits, .. } => (0, (u64::from(*digits) + 1) / 2),
             FieldKind::EditedNumeric { width, .. } => (*width as u64, 0),
             FieldKind::FloatSingle => (0, 4),

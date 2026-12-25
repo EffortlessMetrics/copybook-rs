@@ -212,7 +212,7 @@ copybook decode <COPYBOOK> <DATA> [OPTIONS]
 **Error Handling:**
 - `--strict` - Enable strict mode validation (default: false for lenient mode)
 - `--fail-fast` - Stop on first error (default: false)
-- `--max-errors <N>` - Maximum errors before stopping
+- `--max-errors <N>` - Stop on the Nth failed record. Zero stops on the first. Without a limit, lenient decode continues.
 
 **Parsing Options:**
 - `--strict-comments` - Disable inline comments (*>) - enforce COBOL-85 compatibility
@@ -304,8 +304,11 @@ copybook encode <COPYBOOK> <JSONL> [OPTIONS]
 - `--codepage <CP>` - Character encoding: cp037, cp273, cp500, cp1047, cp1140, ascii (default: cp037)
 
 **Encoding Options:**
-- `--use-raw` - Use raw bytes from `raw_b64` (or legacy `__raw_b64`) when available; `raw_capture`
-  distinguishes payload-only `record` bytes from framed `record+rdw` bytes for RDW output
+- `--use-raw` - Replay `raw_b64` (or legacy `__raw_b64`). For RDW output with
+  `raw_capture: "record+rdw"`, matching `fields` replay the exact frame. Changed
+  fields rebuild the payload and length while retaining reserved bytes. Other
+  whole-record captures take precedence over field edits. Omit `--use-raw` to
+  encode from fields alone.
 - `--bwz-encode` - Encode zero values as spaces for BLANK WHEN ZERO fields
 - `--coerce-numbers` - Coerce non-string JSON numbers to strings before encoding
 - `--text-terminator <TERM>` - Line terminator under `--format text`: lf, crlf (default: lf)
@@ -320,7 +323,7 @@ copybook encode <COPYBOOK> <JSONL> [OPTIONS]
 - `--fail-fast` - Stop on the first record that fails to encode (default)
 - `--no-fail-fast` - Encode the remaining records and list the failures at the end
 - `--strict` - Enable strict mode validation (default: false for lenient mode)
-- `--max-errors <N>` - Maximum errors before stopping
+- `--max-errors <N>` - With `--no-fail-fast`, stop on the Nth failed record. Zero stops on the first.
 
 **Parsing Options:**
 - `--strict-comments` - Disable inline comments (*>) - enforce COBOL-85 compatibility
@@ -383,7 +386,7 @@ copybook verify <COPYBOOK> <DATA> [OPTIONS]
 - `--strict-comments` - Disable inline comments (*>) - enforce COBOL-85 compatibility (affects copybook parsing only, not data validation)
 - `--dialect <MODE>` - Dialect mode: n (normative), 0 (zero-tolerant), 1 (one-tolerant) (default: n)
 - `--report <FILE>` - Output verification report (JSON format)
-- `--max-errors <N>` - Maximum errors before stopping
+- `--max-errors <N>` - Keep at most N error examples in the report (default 10). Verification continues counting failures.
 - `--sample <N>` - Number of sample records to include in report (default: 5)
 - `--select <FIELD[,FIELD...]>` - Validate only specific fields (comma-separated or repeated); ODO counters and parent groups are included automatically
 
@@ -420,6 +423,17 @@ copybook support [OPTIONS]
 - `--record-format <FORMAT>` - Record format under evaluation for `--advise`: fixed, rdw, vb (default: fixed)
 - `--codepage <CP>` - Character encoding under evaluation for `--advise` (default: cp037)
 - `--dialect <N|0|1>` - Dialect lever under evaluation for `--advise` (default: normative)
+
+Advisory output groups fields by scenario before applying the 64-scenario
+limit. Each row can show up to eight evidence references, including field
+locations. The JSON field `truncation.evidence_dropped` counts omitted
+references. Repeated fields alone cannot weaken a verdict.
+
+The COMP-3 limit is 18 digits including fractional digits. A wider field
+returns `rejected` with `CBKD401_COMP3_INVALID_NIBBLE`. Under VB, constructs
+whose evidence covers only fixed or RDW records return `unknown`.
+For fixed and RDW records, `struct.field.binary_int` covers big-endian
+COMP/BINARY fields with or without an implied decimal point.
 
 **Examples:**
 ```bash
@@ -537,6 +551,11 @@ copybook compat <BASE> <HEAD> [OPTIONS]
 
 **Exit codes:** 0 = compatible under the `--fail-on` policy, 3 = incompatible, inconclusive (base itself does not analyze), or usage error.
 
+With `--fail-on any`, adding a limited, beta or unknown scenario counts as a
+regression. Removing a scenario alone does not. The JSON fields `base_lrecl`
+and `head_lrecl` show the compared record lengths in bytes, or `null` when
+the comparison cannot establish a length.
+
 **Examples:**
 ```bash
 # Gate a copybook change in CI (breaking refusals fail the build)
@@ -565,6 +584,7 @@ copybook doctor <COPYBOOK> [INPUT] [OPTIONS]
 - `--strict-comments` - Disable inline comments (*>) - enforce COBOL-85 compatibility
 - `--dialect <MODE>` - Dialect mode: n (normative), 0 (zero-tolerant), 1 (one-tolerant)
 - `--emit-profile <PROFILE>` - Draft an interpretation profile from a healthy diagnosis and write it to this path. Keys the probes established are marked `PINNED`; defaults and leading candidates are marked `REVIEW` for the operator to decide. Nothing is emitted when the diagnosis has failures.
+- `--overwrite-profile` - Permit replacing an existing profile. The command follows symlinks and replaces only the chosen target. Other hard links retain their original contents.
 
 **Exit codes:** 0 = healthy (warnings do not fail), 2/3/4/5 = worst failure mapped to its taxonomy family.
 
@@ -783,8 +803,14 @@ Profile keys and their flag equivalents:
 | `decode.unmappable` | `--on-decode-unmappable` | `error` |
 | `decode.json_numbers` (`decode` only) | `--json-number` | `lossless` |
 | `source.dialect` | `--dialect` | `n` (normative) |
-| `limits.maximum_errors` | `--max-errors` | unlimited (`decode`), `10` (`verify`) |
+| `limits.maximum_errors` | `--max-errors` | unlimited for lenient decode and `encode --no-fail-fast`, 10 report examples for verify |
 | `limits.maximum_record_length` | none | uncapped without a profile; every profile states its bound explicitly (`32760` is the `doctor --emit-profile` draft starting point, the RDW architectural maximum, not a claim about fixed layouts) |
+
+`limits.maximum_errors` and `--max-errors` count failed records in input order.
+Strict mode and fail-fast always stop on the first failure. A run stopped at
+the limit leaves the destination file untouched. Stdout can contain the
+successful records before that point. For `verify` this limit controls only
+how many examples the report stores.
 
 `framing.reserved_bytes = "strict"` fails non-zero RDW/BDW reserved bytes
 (`CBKR211_RDW_RESERVED_NONZERO` / `CBKF225_BDW_RESERVED_NONZERO`) without
@@ -937,7 +963,10 @@ Some subcommands document additional command-specific semantics: `verify` record
 | cp1140 | US/Canada Euro EBCDIC | North America with Euro |
 
 ### ASCII Mode
-- `ascii` - Transparent 8-bit ASCII (not Windows-1252)
+- `ascii` - Preserve UTF-8 text bytes and use ASCII overpunch. Invalid UTF-8
+  in a field fails with `CBKC301_INVALID_EBCDIC_BYTE` by default. Choose
+  `--on-decode-unmappable replace` to substitute U+FFFD or `skip` to omit
+  malformed sequences.
 - Uses ASCII overpunch sign table for zoned decimals
 - No character conversion applied
 
@@ -984,19 +1013,22 @@ Binary field sizes are determined by PIC digits: ≤4→16b, 5–9→32b, 10–1
   flatten children in the immediate enclosing map at the group's declaration position and retain
   a named view after the enclosing sibling scan. A level-01 redefining group is flattened without
   a named wrapper. Any fixed-`OCCURS` group view is emitted through the array path as a named array;
-  group-over-group views without `OCCURS` are omitted.
+  group-over-group views without `OCCURS` are omitted when the original group
+  is complete. A projection that drops or trims the original group exposes
+  the selected view.
 
 ### Numeric Representation
 
 **Lossless Mode (default):**
 - Packed/zoned decimals as strings with fixed scale
-- Binary integers as JSON numbers (up to 64-bit)
-- Preserves exact precision
+- Binary integers and scaled binary decimals as strings
+- Finite COMP-1 and COMP-2 values as JSON numbers, non-finite values as `null`
 
 **Native Mode:**
-- Use JSON numbers where possible
-- May lose precision for large decimals
-- Better performance for numeric processing
+- Integers with magnitude above 2^53 remain strings. Decimal values that
+  exceed this range or fail the decimal round-trip check also remain strings.
+- Native numbers can lose trailing zeros. Use lossless mode when re-encoding
+  a fixed-scale picture.
 
 ### Special Fields
 
@@ -1015,10 +1047,11 @@ Binary field sizes are determined by PIC digits: ≤4→16b, 5–9→32b, 10–1
 - `raw_b64` - Canonical base64-encoded raw record bytes (record/record+rdw modes); legacy `__raw_b64` is also emitted for backward compatibility
 - `raw_capture` - Whole-record raw provenance: `record` for payload bytes or `record+rdw` for an RDW header plus payload
 - `<FIELD>_raw_b64` - Base64 payload for individual fields (field mode); scalar `OCCURS` fields use an element-aligned array, group `OCCURS` child sidecars remain inside each element, and duplicate emitted names retain separate sidecar values
-- Enables byte-perfect round trips when re-encoding
+- To preserve RDW reserved bytes, capture `record+rdw` and replay with `--use-raw`
+  under the same schema, codepage and float format.
 
 **FILLER Fields (--emit-filler):**
-- `_filler_<offset>` - FILLER field at byte offset
+- `_filler_<offset>` - FILLER field at an eight-digit, zero-padded byte offset
 - Normally omitted from output
 - Useful for debugging layout issues
 
@@ -1054,8 +1087,9 @@ copybook decode schema.cpy mainframe-data.bin \
   --threads 8 \
   --output extracted.jsonl
 
-# Transform with jq or other tools
-jq '.customer_name = (.customer_name | ascii_upcase)' extracted.jsonl > transformed.jsonl
+# Edit the authoritative fields object and keep one JSON record per line.
+# Use the field name and group path emitted by your schema.
+jq -c '.fields["CUSTOMER-NAME"] |= ascii_upcase' extracted.jsonl > transformed.jsonl
 
 # Load back to mainframe format
 copybook encode schema.cpy transformed.jsonl \

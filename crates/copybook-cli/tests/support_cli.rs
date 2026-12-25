@@ -352,7 +352,7 @@ fn support_advise_missing_file_is_typed_error() {
 #[test]
 fn support_advise_renames_reports_supported_with_limits() {
     let copybook = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/copybooks/renames_r4_redefines.cpy");
+        .join("../../fixtures/copybooks/renames_r6_level88.cpy");
     let output = Command::new(env!("CARGO_BIN_EXE_copybook"))
         .args([
             "support",
@@ -375,6 +375,33 @@ fn support_advise_renames_reports_supported_with_limits() {
             .iter()
             .any(|s| s["scenario_id"] == "struct.renames.r1_r3"),
         "expected renames scenario, got: {value}"
+    );
+}
+
+#[test]
+fn support_advise_renames_over_nested_redefines_is_invalid() {
+    // docs/RENAMES_R4_R6.md rejects this R4 copybook with CBKS609 while the
+    // feature flag is off. The nested form used to slip past that check.
+    let copybook = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/copybooks/renames_r4_redefines.cpy");
+    let output = Command::new(env!("CARGO_BIN_EXE_copybook"))
+        .args([
+            "support",
+            "--advise",
+            &copybook.to_string_lossy(),
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("failed to execute command");
+
+    assert_eq!(output.status.code(), Some(3));
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .expect("support --advise --format json should emit valid JSON");
+    assert_eq!(value["verdict"], "invalid-input");
+    assert_eq!(
+        value["scenarios"][0]["error_identity"],
+        "CBKS609_RENAME_OVER_REDEFINES"
     );
 }
 
@@ -585,7 +612,7 @@ fn support_advise_numeric_fields_are_supported() {
 }
 
 #[test]
-fn support_advise_signed_zoned_fields_are_supported() {
+fn support_advise_signed_zoned_fields_are_supported() -> anyhow::Result<()> {
     // #980 third family: signed overpunch and V-scaled zoned fields in one
     // copybook resolve to the signed-zoned ledger row with evidence and an
     // explicit overpunch convention plus the copybook-only limit.
@@ -608,9 +635,15 @@ fn support_advise_signed_zoned_fields_are_supported() {
         .expect("support --advise --format json should emit valid JSON");
     assert_eq!(value["verdict"], "supported");
     let scenarios = value["scenarios"].as_array().cloned().unwrap_or_default();
-    assert_eq!(scenarios.len(), 2);
+    anyhow::ensure!(scenarios.len() == 1);
     for scenario in &scenarios {
         assert_eq!(scenario["scenario_id"], "struct.field.signed_zoned");
+        let refs = scenario["evidence_refs"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        anyhow::ensure!(refs.iter().any(|value| value == "construct:REC.BAL"));
+        anyhow::ensure!(refs.iter().any(|value| value == "construct:REC.AMT"));
         assert_eq!(scenario["status"], "supported");
         assert!(
             !scenario["evidence_refs"]
@@ -631,6 +664,7 @@ fn support_advise_signed_zoned_fields_are_supported() {
             "row must state its limit, got: {scenario}"
         );
     }
+    Ok(())
 }
 
 #[test]
@@ -661,6 +695,29 @@ fn support_advise_corpus_nontail_odo_reports_invalid_input() {
             .contains("CBKP021_ODO_NOT_TAIL"),
         "expected CBKP021 identity in next_action, got: {value}"
     );
+}
+
+#[test]
+fn support_advise_simple_fixture_is_supported() {
+    // `scripts/ci/release_smoke.sh` asserts this verdict, and the release tag
+    // fixes that script. If this verdict changes, update the script with it.
+    let copybook = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/copybooks/simple.cpy");
+    let output = Command::new(env!("CARGO_BIN_EXE_copybook"))
+        .args([
+            "support",
+            "--advise",
+            &copybook.to_string_lossy(),
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("failed to execute command");
+
+    assert_eq!(output.status.code(), Some(0));
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("advise JSON must parse");
+    assert_eq!(value["verdict"], "supported");
 }
 
 #[test]

@@ -15,14 +15,22 @@
 #
 # Usage:
 #   probe_package_version <package> <version>
-#     exit 0  exact version is listed for the package
+#     exit 0  exact version is listed and not yanked
 #     exit 1  reachable index, exact version not listed (absent, different
-#             version, or malformed entry) — readiness unconfirmed
+#             version, yanked version, or malformed entry) — readiness unconfirmed
 #     exit 2  lookup/tool failure (index unreachable, curl missing/failed
-#             for transport reasons) — must block the dependent publish
+#             for transport reasons) — readiness unknown. A crate's first
+#             publish also looks like this: the index answers 404 until the
+#             package exists.
+#     On exit 0, INDEX_ENTRY holds the matching index line.
 #   wait_for_version <package> <version> [max_attempts] [delay_seconds]
 #     polls probe_package_version; exit 0 on first ready, exit 1 when the
-#     bound expires (reports which package is blocked) or on tool failure.
+#     bound expires (reports which package is blocked). Lookup failures are
+#     retried within the same bound: one transient error must not strand a
+#     half-published plan.
+#   verify_published_checksum <package> <version> <crate-file>
+#     compares the index checksum with a locally packaged .crate. Call it
+#     after a successful probe or wait; exit 0 only on an exact match.
 set -euo pipefail
 
 CURL_BIN="${CURL_BIN:-curl}"
@@ -51,6 +59,7 @@ probe_package_version() {
   local version="$2"
   local path
   local body
+  INDEX_ENTRY=""
   if ! path="$(index_path_for "${package}")"; then
     printf 'probe: refusing empty package name\n' >&2
     return 2
@@ -63,17 +72,26 @@ probe_package_version() {
     printf 'probe: empty index entry for %s\n' "${package}" >&2
     return 1
   fi
-  # Sparse-index entries are newline-delimited JSON objects, one per version,
-  # each carrying a "vers" field. Match the exact version string only: a
-  # prefix or substring match (e.g. 0.8.1 vs 0.8.10) is not readiness.
-  # Dots are escaped so the version cannot act as a regex; surrounding
-  # whitespace is tolerated because only the version string is exact.
-  local version_pattern
-  version_pattern="$(printf '%s' "${version}" | sed 's/\./\\./g')"
-  if printf '%s\n' "${body}" | grep -qE "\"vers\"[[:space:]]*:[[:space:]]*\"${version_pattern}\""; then
+  # Cargo cannot resolve a yanked version for a new dependency. Bind the
+  # checksum to the same unique, available package/version row on resume.
+  if INDEX_ENTRY="$(printf '%s\n' "${body}" | python3 -c '
+import json
+import sys
+
+package, version = sys.argv[1:]
+try:
+    rows = [json.loads(line) for line in sys.stdin]
+except ValueError:
+    sys.exit(1)
+matches = [row for row in rows if isinstance(row, dict)
+           and row.get("name") == package and row.get("vers") == version]
+if len(matches) != 1 or matches[0].get("yanked") is not False:
+    sys.exit(1)
+print(json.dumps(matches[0]))
+' "${package}" "${version}")"; then
     return 0
   fi
-  printf 'probe: %s@%s not listed in index entry\n' "${package}" "${version}" >&2
+  printf 'probe: %s@%s missing, yanked or invalid in index\n' "${package}" "${version}" >&2
   return 1
 }
 
@@ -95,10 +113,6 @@ wait_for_version() {
       echo "  ${package}@${version} resolvable (attempt ${attempt}/${max_attempts})"
       return 0
     fi
-    if [ "${rc}" -eq 2 ]; then
-      echo "  FAILED: index lookup for ${package} failed; blocking dependent publish" >&2
-      return 1
-    fi
     if [ "${attempt}" -eq "${max_attempts}" ]; then
       break
     fi
@@ -108,4 +122,26 @@ wait_for_version() {
   done
   echo "  FAILED: ${package}@${version} not resolvable after ${max_attempts} attempts; blocking dependent publish" >&2
   return 1
+}
+
+verify_published_checksum() {
+  local package="$1"
+  local version="$2"
+  local crate_file="$3"
+  local published
+  local packaged
+  published="$(printf '%s\n' "${INDEX_ENTRY:-}" | sed -n 's/.*"cksum"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{64\}\)".*/\1/p')"
+  if [ -z "${published}" ]; then
+    echo "  FAILED: no index checksum for ${package}@${version}" >&2
+    return 1
+  fi
+  if ! packaged="$(sha256sum < "${crate_file}")"; then
+    echo "  FAILED: cannot hash ${crate_file}" >&2
+    return 1
+  fi
+  packaged="${packaged%% *}"
+  if [ "${published}" != "${packaged}" ]; then
+    echo "  FAILED: ${package}@${version} on the registry (${published}) was not built from this source (${packaged})" >&2
+    return 1
+  fi
 }

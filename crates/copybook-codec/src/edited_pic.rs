@@ -7,6 +7,10 @@
 //!
 //! The decode algorithm walks the input string and PIC pattern in lockstep, extracting numeric digits
 //! and validating formatting symbols. The encode algorithm formats numeric values according to the pattern.
+//!
+//! Until the first significant digit or the decimal point, insertion characters (`,` `/` `B`) inside a
+//! suppression string take its fill character, and a floating string (two or more `$`, `+` or `-`)
+//! shows a single symbol next to that digit.
 
 use copybook_core::{Error, ErrorCode, Result};
 use tracing::warn;
@@ -185,6 +189,12 @@ pub fn tokenize_edited_pic(pic_str: &str) -> Result<Vec<PicToken>> {
                     ));
                 }
             }
+            '(' | ')' => {
+                return Err(Error::new(
+                    ErrorCode::CBKP001_SYNTAX,
+                    format!("Unexpected '{ch}' in edited PIC: {pic_str}"),
+                ));
+            }
             _ => {
                 // Skip implicit decimal point markers (V), whitespace, or unknown characters
             }
@@ -287,6 +297,185 @@ impl NumericValue {
     }
 }
 
+/// Floating insertion string: two or more `$`, `+` or `-` symbols, optionally
+/// separated by `,`, `/` or `B`.
+///
+/// The first symbol only reserves room for the inserted character. Each later
+/// one is a digit position that suppresses leading zeros.
+#[derive(Debug, Clone, Copy)]
+struct FloatingRun {
+    /// Pattern index of the first symbol
+    first: usize,
+    /// Floating symbol (`$`, `+` or `-`)
+    symbol: char,
+}
+
+/// Symbol that floats when repeated in a pattern
+fn floating_symbol(token: &PicToken) -> Option<char> {
+    match token {
+        PicToken::Currency => Some('$'),
+        PicToken::LeadingPlus | PicToken::TrailingPlus => Some('+'),
+        PicToken::LeadingMinus | PicToken::TrailingMinus => Some('-'),
+        _ => None,
+    }
+}
+
+/// Find the floating insertion string of a pattern.
+///
+/// Repeated symbols that do not form one string left of the digits and the
+/// decimal point are rejected, because writing them literally would produce
+/// data no COBOL program can read.
+fn find_floating_run(pattern: &[PicToken]) -> Result<Option<FloatingRun>> {
+    let is_insertion =
+        |token: &PicToken| matches!(token, PicToken::Comma | PicToken::Slash | PicToken::Space);
+    let is_digit_or_point = |token: &PicToken| {
+        matches!(
+            token,
+            PicToken::Digit
+                | PicToken::ZeroSuppress
+                | PicToken::ZeroInsert
+                | PicToken::AsteriskFill
+                | PicToken::DecimalPoint
+        )
+    };
+
+    let mut run = None;
+    for symbol in ['$', '+', '-'] {
+        let is_symbol = |token: &PicToken| floating_symbol(token) == Some(symbol);
+        let (Some(first), Some(last)) = (
+            pattern.iter().position(is_symbol),
+            pattern.iter().rposition(is_symbol),
+        ) else {
+            continue;
+        };
+        if first == last {
+            continue;
+        }
+
+        let (head, tail) = (&pattern[..first], &pattern[last + 1..]);
+        let next_digit = tail.iter().position(is_digit_or_point).unwrap_or(0);
+        let supported = run.is_none()
+            && !head.iter().any(is_digit_or_point)
+            && pattern[first..=last]
+                .iter()
+                .all(|token| is_symbol(token) || is_insertion(token))
+            && tail[..next_digit].iter().all(is_insertion)
+            && !tail
+                .iter()
+                .any(|token| matches!(token, PicToken::ZeroSuppress | PicToken::AsteriskFill));
+        if !supported {
+            return Err(Error::new(
+                ErrorCode::CBKP051_UNSUPPORTED_EDITED_PIC,
+                format!(
+                    "Repeated '{symbol}' is supported only as one floating string left of the 9 positions and the decimal point"
+                ),
+            ));
+        }
+        run = Some(FloatingRun { first, symbol });
+    }
+    Ok(run)
+}
+
+/// Whether the token at `idx` holds a digit of the value
+fn is_digit_position(pattern: &[PicToken], run: Option<FloatingRun>, idx: usize) -> bool {
+    match &pattern[idx] {
+        PicToken::Digit
+        | PicToken::ZeroSuppress
+        | PicToken::ZeroInsert
+        | PicToken::AsteriskFill => true,
+        token => {
+            run.is_some_and(|run| idx > run.first && floating_symbol(token) == Some(run.symbol))
+        }
+    }
+}
+
+/// Whether the token at `idx` is a `0` with `Z` or `*` still to come before the
+/// next `9` or decimal point. Such a `0` does not end zero suppression.
+fn is_suppressible_zero_insert(pattern: &[PicToken], idx: usize) -> bool {
+    pattern[idx] == PicToken::ZeroInsert
+        && pattern[idx..]
+            .iter()
+            .find(|token| {
+                matches!(
+                    token,
+                    PicToken::Digit
+                        | PicToken::ZeroSuppress
+                        | PicToken::AsteriskFill
+                        | PicToken::DecimalPoint
+                )
+            })
+            .is_some_and(|token| matches!(token, PicToken::ZeroSuppress | PicToken::AsteriskFill))
+}
+
+/// Image of zero when every digit position can be suppressed: all spaces, or
+/// all asterisks except for the decimal point. Signs and currency are replaced
+/// too. `None` when the pattern always shows a digit.
+fn fully_suppressed_zero(pattern: &[PicToken], run: Option<FloatingRun>) -> Option<String> {
+    if pattern.iter().enumerate().any(|(idx, token)| match token {
+        PicToken::Digit => true,
+        PicToken::ZeroInsert => !is_suppressible_zero_insert(pattern, idx),
+        _ => false,
+    }) || !(0..pattern.len()).any(|idx| is_digit_position(pattern, run, idx))
+    {
+        return None;
+    }
+
+    let asterisks = pattern.contains(&PicToken::AsteriskFill);
+    Some(
+        pattern
+            .iter()
+            .map(|token| match token {
+                PicToken::DecimalPoint if asterisks => ".",
+                PicToken::Credit | PicToken::Debit if asterisks => "**",
+                PicToken::Credit | PicToken::Debit => "  ",
+                _ if asterisks => "*",
+                _ => " ",
+            })
+            .collect(),
+    )
+}
+
+/// Progress through the suppressed part of an edited value during decode
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Suppression {
+    /// No digit position seen yet
+    Before,
+    /// The last digit position held this fill character
+    Filled(char),
+    /// The floating symbol was read, so a digit or the decimal point must follow
+    SymbolPlaced,
+    /// A digit or the decimal point ended suppression
+    Ended,
+}
+
+/// End suppression at the first digit or the decimal point, where a floating
+/// currency or plus symbol must already have been read. An absent floating
+/// minus means a positive value.
+fn end_suppression(
+    state: Suppression,
+    run: Option<FloatingRun>,
+    input_idx: usize,
+) -> Result<Suppression> {
+    if let Some(run) = run
+        && run.symbol != '-'
+        && !matches!(state, Suppression::SymbolPlaced | Suppression::Ended)
+    {
+        let code = if run.symbol == '$' {
+            ErrorCode::CBKD421_EDITED_PIC_INVALID_FORMAT
+        } else {
+            ErrorCode::CBKD422_EDITED_PIC_SIGN_MISMATCH
+        };
+        return Err(Error::new(
+            code,
+            format!(
+                "Expected floating '{}' before position {input_idx}",
+                run.symbol
+            ),
+        ));
+    }
+    Ok(Suppression::Ended)
+}
+
 /// Decode edited numeric string according to PICTURE pattern
 ///
 /// # Errors
@@ -311,12 +500,21 @@ pub fn decode_edited_numeric(
         });
     }
 
+    let run = find_floating_run(pattern)?;
+    if fully_suppressed_zero(pattern, run).is_some_and(|image| image == input) {
+        return Ok(NumericValue {
+            sign: Sign::Positive,
+            digits: "0".to_string(),
+            scale,
+        });
+    }
+
     let input_chars: Vec<char> = input.chars().collect();
     let mut pattern_idx = 0;
     let mut input_idx = 0;
     let mut digits = String::new();
     let mut sign = Sign::Positive;
-    let mut found_non_zero = false;
+    let mut suppression = Suppression::Before;
 
     // Extract sign from pattern and input
     while pattern_idx < pattern.len() {
@@ -335,54 +533,92 @@ pub fn decode_edited_numeric(
 
         let input_char = input_chars[input_idx];
 
-        match token {
-            PicToken::Digit
-            | PicToken::ZeroSuppress
-            | PicToken::ZeroInsert
-            | PicToken::AsteriskFill => {
-                // Expect digit or space or asterisk
-                if input_char.is_ascii_digit() {
-                    let digit_val = input_char;
-                    if digit_val != '0' {
-                        found_non_zero = true;
+        // Floating string, up to the first digit: blanks, then one symbol.
+        // A `9` always shows a digit, so it is never part of the string.
+        if let Some(run) = run
+            && pattern_idx >= run.first
+            && suppression != Suppression::Ended
+            && !matches!(token, PicToken::Digit | PicToken::DecimalPoint)
+            && !input_char.is_ascii_digit()
+        {
+            let is_symbol = input_char == run.symbol || (run.symbol == '+' && input_char == '-');
+            suppression = match suppression {
+                Suppression::Before | Suppression::Filled(_) if input_char == ' ' => {
+                    Suppression::Filled(' ')
+                }
+                Suppression::Before | Suppression::Filled(_) if is_symbol => {
+                    if input_char == '-' {
+                        sign = Sign::Negative;
                     }
-                    if found_non_zero || matches!(token, PicToken::Digit | PicToken::ZeroInsert) {
-                        digits.push(digit_val);
-                    } else {
-                        // Leading zero suppression - push 0 to maintain position
-                        digits.push('0');
-                    }
-                } else if input_char == ' ' {
-                    // Space for zero suppression
-                    if matches!(token, PicToken::Digit) {
-                        // Required digit position cannot be space
-                        return Err(Error::new(
-                            ErrorCode::CBKD421_EDITED_PIC_INVALID_FORMAT,
-                            format!("Expected digit but found space at position {input_idx}"),
-                        ));
-                    }
-                    digits.push('0');
-                } else if input_char == '*' {
-                    // Asterisk fill for check protection
-                    if !matches!(token, PicToken::AsteriskFill) {
-                        return Err(Error::new(
-                            ErrorCode::CBKD421_EDITED_PIC_INVALID_FORMAT,
-                            format!("Unexpected asterisk at position {input_idx}"),
-                        ));
-                    }
-                    digits.push('0');
-                } else {
+                    Suppression::SymbolPlaced
+                }
+                _ => {
                     return Err(Error::new(
                         ErrorCode::CBKD421_EDITED_PIC_INVALID_FORMAT,
                         format!(
-                            "Expected digit, space, or asterisk but found '{input_char}' at position {input_idx}"
+                            "Unexpected '{input_char}' in floating '{}' string at position {input_idx}",
+                            run.symbol
                         ),
                     ));
                 }
-                input_idx += 1;
+            };
+            input_idx += 1;
+            pattern_idx += 1;
+            continue;
+        }
+
+        if is_digit_position(pattern, run, pattern_idx) {
+            if input_char.is_ascii_digit() {
+                if input_char != '0' || !is_suppressible_zero_insert(pattern, pattern_idx) {
+                    suppression = end_suppression(suppression, run, input_idx)?;
+                }
+                digits.push(input_char);
+            } else if input_char == ' ' || input_char == '*' {
+                // Fill characters stand for leading zeros only
+                if matches!(token, PicToken::Digit) || suppression == Suppression::Ended {
+                    return Err(Error::new(
+                        ErrorCode::CBKD421_EDITED_PIC_INVALID_FORMAT,
+                        format!("Expected digit but found '{input_char}' at position {input_idx}"),
+                    ));
+                }
+                // A `0` right of a `*` string shares its fill character
+                let asterisk_allowed = match token {
+                    PicToken::AsteriskFill => true,
+                    PicToken::ZeroInsert => suppression == Suppression::Filled('*'),
+                    _ => false,
+                };
+                if input_char == '*' && !asterisk_allowed {
+                    return Err(Error::new(
+                        ErrorCode::CBKD421_EDITED_PIC_INVALID_FORMAT,
+                        format!("Unexpected asterisk at position {input_idx}"),
+                    ));
+                }
+                suppression = Suppression::Filled(input_char);
+                digits.push('0');
+            } else {
+                return Err(Error::new(
+                    ErrorCode::CBKD421_EDITED_PIC_INVALID_FORMAT,
+                    format!(
+                        "Expected digit, space, or asterisk but found '{input_char}' at position {input_idx}"
+                    ),
+                ));
             }
+            input_idx += 1;
+            pattern_idx += 1;
+            continue;
+        }
+
+        match token {
+            // Handled above as digit positions
+            PicToken::Digit
+            | PicToken::ZeroSuppress
+            | PicToken::ZeroInsert
+            | PicToken::AsteriskFill => {}
             PicToken::Space => {
-                if input_char != ' ' && input_char != 'B' {
+                if input_char != ' '
+                    && input_char != 'B'
+                    && suppression != Suppression::Filled(input_char)
+                {
                     return Err(Error::new(
                         ErrorCode::CBKD421_EDITED_PIC_INVALID_FORMAT,
                         format!("Expected space but found '{input_char}' at position {input_idx}"),
@@ -391,7 +627,7 @@ pub fn decode_edited_numeric(
                 input_idx += 1;
             }
             PicToken::Comma => {
-                if input_char != ',' {
+                if input_char != ',' && suppression != Suppression::Filled(input_char) {
                     return Err(Error::new(
                         ErrorCode::CBKD421_EDITED_PIC_INVALID_FORMAT,
                         format!("Expected comma but found '{input_char}' at position {input_idx}"),
@@ -400,7 +636,7 @@ pub fn decode_edited_numeric(
                 input_idx += 1;
             }
             PicToken::Slash => {
-                if input_char != '/' {
+                if input_char != '/' && suppression != Suppression::Filled(input_char) {
                     return Err(Error::new(
                         ErrorCode::CBKD421_EDITED_PIC_INVALID_FORMAT,
                         format!("Expected slash but found '{input_char}' at position {input_idx}"),
@@ -417,6 +653,7 @@ pub fn decode_edited_numeric(
                         ),
                     ));
                 }
+                suppression = end_suppression(suppression, run, input_idx)?;
                 input_idx += 1;
             }
             PicToken::Currency => {
@@ -541,6 +778,13 @@ pub fn decode_edited_numeric(
         ));
     }
 
+    if run.is_some() && suppression != Suppression::Ended {
+        return Err(Error::new(
+            ErrorCode::CBKD421_EDITED_PIC_INVALID_FORMAT,
+            "No digit follows the floating symbol",
+        ));
+    }
+
     // Clean up digits - remove leading zeros but preserve at least one digit
     let digits = digits.trim_start_matches('0');
     let digits = if digits.is_empty() {
@@ -638,7 +882,8 @@ fn parse_numeric_value(value: &str) -> Result<ParsedNumeric> {
 /// Encode a numeric value to an edited PIC string
 ///
 /// # Errors
-/// Returns error if the value cannot be encoded to the pattern
+/// Returns error if the value cannot be encoded to the pattern, including a
+/// value whose sign or non-zero decimals the pattern cannot show
 #[inline]
 #[allow(clippy::too_many_lines)]
 #[must_use = "Handle the Result or propagate the error"]
@@ -648,266 +893,174 @@ pub fn encode_edited_numeric(
     scale: u16,
     blank_when_zero: bool,
 ) -> Result<String> {
-    // Parse the input value
     let parsed = parse_numeric_value(value)?;
+    let run = find_floating_run(pattern)?;
+    let scale = usize::from(scale);
 
-    // All tokens are now supported in E3.7 (including Space)
-    // No unsupported token check needed
+    let (int_digits, frac_digits) = parsed
+        .digits
+        .split_at(parsed.digits.len() - parsed.decimal_places);
+    // Leading zeros are not significant
+    let leading_zeros = int_digits.iter().take_while(|&&d| d == 0).count();
+    let int_digits = &int_digits[leading_zeros..];
 
-    // Check if value is all zeros (force positive sign)
-    let is_zero = parsed.digits.iter().all(|&d| d == 0);
-    let effective_sign = if is_zero { Sign::Positive } else { parsed.sign };
-
-    // Count numeric positions and decimal point in pattern
-    let mut has_decimal = false;
-    for token in pattern {
-        if *token == PicToken::DecimalPoint {
-            has_decimal = true;
-        }
+    let (frac_digits, excess) = frac_digits.split_at(scale.min(frac_digits.len()));
+    if excess.iter().any(|&d| d != 0) {
+        return Err(Error::new(
+            ErrorCode::CBKE505_SCALE_MISMATCH,
+            format!(
+                "Value has {} decimal places but the edited PIC holds {scale}",
+                parsed.decimal_places
+            ),
+        ));
     }
-
-    // Calculate expected decimal places from pattern
-    let _pattern_decimal_places = if has_decimal {
-        // Count numeric positions after decimal point
-        let mut after_decimal = 0;
-        let mut found = false;
-        for token in pattern {
-            if *token == PicToken::DecimalPoint {
-                found = true;
-            } else if found
-                && matches!(
-                    token,
-                    PicToken::Digit | PicToken::ZeroSuppress | PicToken::ZeroInsert
-                )
-            {
-                after_decimal += 1;
-            }
-        }
-        after_decimal
-    } else {
-        0
-    };
-
-    // Adjust digits to match pattern scale
-    let scale = scale as usize;
-    let mut adjusted_digits = parsed.digits.clone();
-
-    // Pad or truncate to match scale
-    if scale > parsed.decimal_places {
-        // Need to add trailing zeros
-        let to_add = scale - parsed.decimal_places;
-        adjusted_digits.extend(std::iter::repeat_n(0, to_add));
-    } else if scale < parsed.decimal_places {
-        // Need to truncate (round down for now)
-        let to_remove = parsed.decimal_places - scale;
-        for _ in 0..to_remove {
-            adjusted_digits.pop();
-        }
-    }
-
-    let stored_is_zero = adjusted_digits.iter().all(|&d| d == 0);
-
-    // Calculate integer and fractional parts
-    let decimal_places = scale;
-    let total_digits = adjusted_digits.len();
-    let int_digits = total_digits.saturating_sub(decimal_places);
 
     // Count integer and fractional positions in pattern
     let mut int_positions = 0;
     let mut frac_positions = 0;
     let mut after_decimal = false;
-    for token in pattern {
-        match token {
-            PicToken::Digit
-            | PicToken::ZeroSuppress
-            | PicToken::ZeroInsert
-            | PicToken::AsteriskFill => {
-                if after_decimal {
-                    frac_positions += 1;
-                } else {
-                    int_positions += 1;
-                }
+    for (idx, token) in pattern.iter().enumerate() {
+        if *token == PicToken::DecimalPoint {
+            after_decimal = true;
+        } else if is_digit_position(pattern, run, idx) {
+            if after_decimal {
+                frac_positions += 1;
+            } else {
+                int_positions += 1;
             }
-            PicToken::DecimalPoint => {
-                after_decimal = true;
-            }
-            _ => {}
         }
     }
 
     // Check if value fits in pattern
-    if int_digits > int_positions || decimal_places > frac_positions {
+    if int_digits.len() > int_positions
+        || scale > frac_positions
+        || int_positions + frac_positions == 0
+    {
         return Err(Error::new(
             ErrorCode::CBKD421_EDITED_PIC_INVALID_FORMAT,
             format!(
-                "Value too long for pattern (pattern has {int_positions} integer positions, value has {int_digits} digits)"
+                "Value too long for pattern (pattern has {int_positions} integer and {frac_positions} decimal positions, value has {} integer digits and scale {scale})",
+                int_digits.len()
             ),
         ));
     }
 
-    // Calculate output length (CR and DB are 2 characters each, others are 1)
-    let output_len: usize = pattern
-        .iter()
-        .map(|token| match token {
-            PicToken::Credit | PicToken::Debit => 2,
-            _ => 1,
+    // Zero is always positive
+    let is_zero = parsed.digits.iter().all(|&d| d == 0);
+    let sign = if is_zero { Sign::Positive } else { parsed.sign };
+    if sign == Sign::Negative
+        && !pattern.iter().any(|token| {
+            matches!(token, PicToken::Credit | PicToken::Debit)
+                || matches!(floating_symbol(token), Some('+' | '-'))
         })
-        .sum();
+    {
+        return Err(Error::new(
+            ErrorCode::CBKE501_JSON_TYPE_MISMATCH,
+            "Negative value cannot be encoded in an edited PIC without a sign symbol",
+        ));
+    }
 
-    // Build output string by filling from right to left
-    let mut result: Vec<char> = vec![' '; output_len];
-    let mut int_digit_idx = int_digits; // Start from the end
-    let mut frac_digit_idx = decimal_places; // Start from the end
+    if is_zero
+        && !blank_when_zero
+        && let Some(image) = fully_suppressed_zero(pattern, run)
+    {
+        return Ok(image);
+    }
 
-    // Fill from right to left
-    // We need to track character position separately from token index
-    let mut char_pos = output_len;
-    for (token_idx, token) in pattern.iter().enumerate().rev() {
-        // Determine how many characters this token occupies
-        let token_width = match token {
-            PicToken::Credit | PicToken::Debit => 2,
-            _ => 1,
+    let symbol_char = |symbol: char| match (symbol, sign) {
+        ('+' | '-', Sign::Negative) => '-',
+        ('-', Sign::Positive) => ' ',
+        _ => symbol,
+    };
+
+    // One digit per digit position, zero-padded on both sides
+    let mut digits = std::iter::repeat_n(0, int_positions - int_digits.len())
+        .chain(int_digits.iter().copied())
+        .chain(frac_digits.iter().copied())
+        .chain(std::iter::repeat(0));
+
+    let mut result = String::with_capacity(pattern.len() + 1);
+    // Fill character of the current suppression string
+    let mut fill = None;
+    let mut significant = false;
+
+    for (idx, token) in pattern.iter().enumerate() {
+        let is_digit = is_digit_position(pattern, run, idx);
+        let digit = if is_digit {
+            digits.next().unwrap_or(0)
+        } else {
+            0
         };
-        char_pos -= token_width;
 
-        match token {
-            PicToken::Digit => {
-                let digit = {
-                    // Check if this position is before or after decimal
-                    let is_after_decimal = pattern[..token_idx].contains(&PicToken::DecimalPoint);
-                    if is_after_decimal && frac_digit_idx > 0 {
-                        frac_digit_idx -= 1;
-                        char::from_digit(
-                            u32::from(adjusted_digits[int_digits + frac_digit_idx]),
-                            10,
-                        )
-                        .unwrap_or('0')
-                    } else if !is_after_decimal && int_digit_idx > 0 {
-                        int_digit_idx -= 1;
-                        char::from_digit(u32::from(adjusted_digits[int_digit_idx]), 10)
-                            .unwrap_or('0')
-                    } else {
-                        '0'
-                    }
-                };
-                result[char_pos] = digit;
+        // The first significant digit or the decimal point ends suppression
+        // and puts the floating symbol in the position just before it.
+        let suppressible_zero_insert = is_suppressible_zero_insert(pattern, idx);
+        let always_shown = matches!(
+            token,
+            PicToken::Digit | PicToken::ZeroInsert | PicToken::DecimalPoint
+        ) && !suppressible_zero_insert;
+        if !significant && (digit != 0 || always_shown) {
+            significant = true;
+            if let Some(run) = run {
+                result.pop();
+                result.push(symbol_char(run.symbol));
             }
-            PicToken::ZeroSuppress => {
-                let is_after_decimal = pattern[..token_idx].contains(&PicToken::DecimalPoint);
-                if is_after_decimal && frac_digit_idx > 0 {
-                    frac_digit_idx -= 1;
-                    let d = adjusted_digits[int_digits + frac_digit_idx];
-                    result[char_pos] = char::from_digit(u32::from(d), 10).unwrap_or('0');
-                } else if !is_after_decimal && int_digit_idx > 0 {
-                    int_digit_idx -= 1;
-                    let d = adjusted_digits[int_digit_idx];
-                    result[char_pos] = char::from_digit(u32::from(d), 10).unwrap_or('0');
-                } else {
-                    result[char_pos] = ' ';
-                }
-            }
-            PicToken::ZeroInsert => {
-                let is_after_decimal = pattern[..token_idx].contains(&PicToken::DecimalPoint);
-                if is_after_decimal && frac_digit_idx > 0 {
-                    frac_digit_idx -= 1;
-                    let d = adjusted_digits[int_digits + frac_digit_idx];
-                    result[char_pos] = char::from_digit(u32::from(d), 10).unwrap_or('0');
-                } else if !is_after_decimal && int_digit_idx > 0 {
-                    int_digit_idx -= 1;
-                    let d = adjusted_digits[int_digit_idx];
-                    result[char_pos] = char::from_digit(u32::from(d), 10).unwrap_or('0');
-                } else {
-                    result[char_pos] = '0';
-                }
-            }
-            PicToken::AsteriskFill => {
-                let is_after_decimal = pattern[..token_idx].contains(&PicToken::DecimalPoint);
-                if is_after_decimal && frac_digit_idx > 0 {
-                    frac_digit_idx -= 1;
-                    let d = adjusted_digits[int_digits + frac_digit_idx];
-                    result[char_pos] = char::from_digit(u32::from(d), 10).unwrap_or('0');
-                } else if !is_after_decimal && int_digit_idx > 0 {
-                    int_digit_idx -= 1;
-                    let d = adjusted_digits[int_digit_idx];
-                    result[char_pos] = char::from_digit(u32::from(d), 10).unwrap_or('0');
-                } else {
-                    result[char_pos] = '*';
-                }
-            }
-            PicToken::DecimalPoint => {
-                result[char_pos] = '.';
-            }
-            PicToken::Comma => {
-                // Commas are always displayed, but become spaces during zero suppression
-                // Check if there are any significant digits to the right (already filled)
-                // or if the value is not zero
-                let has_significant_right = result[char_pos + 1..]
-                    .iter()
-                    .any(|&ch| ch != ' ' && ch != '0' && ch != ',' && ch != '.');
-                result[char_pos] = if !is_zero || has_significant_right {
-                    ','
+        }
+
+        if is_digit {
+            if significant {
+                result.push(char::from(b'0' + digit));
+            } else if suppressible_zero_insert {
+                // Left of the suppression string a `0` is written as is
+                result.push(fill.unwrap_or('0'));
+            } else {
+                let fill_char = if *token == PicToken::AsteriskFill {
+                    '*'
                 } else {
                     ' '
                 };
+                fill = Some(fill_char);
+                result.push(fill_char);
             }
-            PicToken::Slash => {
-                // Slashes are always displayed (date format use case)
-                result[char_pos] = '/';
-            }
-            PicToken::Currency => {
-                // Currency symbol ($) is always displayed at its pattern position
-                result[char_pos] = '$';
-            }
-            PicToken::LeadingPlus | PicToken::TrailingPlus => {
-                result[char_pos] = match effective_sign {
-                    Sign::Positive => '+',
-                    Sign::Negative => '-',
-                };
-            }
-            PicToken::LeadingMinus | PicToken::TrailingMinus => {
-                result[char_pos] = match effective_sign {
-                    Sign::Positive => ' ',
-                    Sign::Negative => '-',
-                };
-            }
-            PicToken::Credit => {
-                // CR occupies 2 characters: "CR" for negative, "  " for positive
-                match effective_sign {
-                    Sign::Positive => {
-                        result[char_pos] = ' ';
-                        result[char_pos + 1] = ' ';
-                    }
-                    Sign::Negative => {
-                        result[char_pos] = 'C';
-                        result[char_pos + 1] = 'R';
-                    }
+            continue;
+        }
+
+        let insertion_fill = fill.filter(|_| !significant);
+        match token {
+            // Handled above as digit positions
+            PicToken::Digit
+            | PicToken::ZeroSuppress
+            | PicToken::ZeroInsert
+            | PicToken::AsteriskFill => {}
+            PicToken::DecimalPoint => result.push('.'),
+            PicToken::Comma => result.push(insertion_fill.unwrap_or(',')),
+            PicToken::Slash => result.push(insertion_fill.unwrap_or('/')),
+            PicToken::Space => result.push(insertion_fill.unwrap_or(' ')),
+            PicToken::Currency
+            | PicToken::LeadingPlus
+            | PicToken::TrailingPlus
+            | PicToken::LeadingMinus
+            | PicToken::TrailingMinus => {
+                if run.is_some_and(|run| run.first == idx) {
+                    fill = Some(' ');
+                    result.push(' ');
+                } else if let Some(symbol) = floating_symbol(token) {
+                    result.push(symbol_char(symbol));
                 }
             }
-            PicToken::Debit => {
-                // DB occupies 2 characters: "DB" for negative, "  " for positive
-                match effective_sign {
-                    Sign::Positive => {
-                        result[char_pos] = ' ';
-                        result[char_pos + 1] = ' ';
-                    }
-                    Sign::Negative => {
-                        result[char_pos] = 'D';
-                        result[char_pos + 1] = 'B';
-                    }
-                }
-            }
-            PicToken::Space => {
-                // B token always inserts a literal space character
-                result[char_pos] = ' ';
-            }
+            // CR and DB show only for negative values
+            PicToken::Credit | PicToken::Debit => match sign {
+                Sign::Positive => result.push_str("  "),
+                Sign::Negative => result.push_str(&token.to_string()),
+            },
         }
     }
 
-    if blank_when_zero && stored_is_zero {
+    if blank_when_zero && is_zero {
         return Ok(" ".repeat(result.len()));
     }
 
-    Ok(result.into_iter().collect())
+    Ok(result)
 }
 
 #[cfg(test)]

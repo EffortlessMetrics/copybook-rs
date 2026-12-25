@@ -306,7 +306,6 @@ fn cbki_infrastructure_error_is_fatal() {
 fn warning_class_codes_produce_warnings_not_errors() {
     let warning_codes = [
         ErrorCode::CBKD412_ZONED_BLANK_IS_ZERO,
-        ErrorCode::CBKC301_INVALID_EBCDIC_BYTE,
         ErrorCode::CBKD423_EDITED_PIC_BLANK_WHEN_ZERO,
         ErrorCode::CBKF104_RDW_SUSPECT_ASCII,
     ];

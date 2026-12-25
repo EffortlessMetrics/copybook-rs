@@ -1,9 +1,8 @@
 use crate::{
-    RDW_HEADER_LEN, RDWRecord, rdw_is_suspect_ascii_corruption, rdw_read_len, rdw_slice_body,
-    rdw_try_peek_len, rdw_validate_and_finish,
+    RDW_HEADER_LEN, RDWRecord, RdwHeader, buffer::read_available, rdw_is_suspect_ascii_corruption,
 };
 use copybook_error::{Error, ErrorCode, ErrorContext, Result};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufReader, Read};
 use tracing::{debug, warn};
 
 const RDW_READER_BUF_CAPACITY: usize = (u16::MAX as usize) + RDW_HEADER_LEN;
@@ -42,88 +41,49 @@ impl<R: Read> RDWRecordReader<R> {
         self
     }
 
+    /// Create a reader that never takes more than the requested records.
+    ///
+    /// [`RDWRecordReader::new`] reads ahead into an internal buffer that is
+    /// lost when the reader is dropped. Use this constructor when the caller
+    /// keeps using `input` afterwards; wrap `input` in a [`BufReader`] first
+    /// if many small reads would be expensive.
     #[inline]
-    fn peek_header(&mut self) -> Result<Option<[u8; RDW_HEADER_LEN]>> {
-        let peek = rdw_try_peek_len(&mut self.input).map_err(|error| {
-            error.with_context(ErrorContext {
-                record_index: Some(self.record_count + 1),
-                field_path: None,
-                byte_offset: Some(0),
-                line_number: None,
-                details: Some("Unable to peek RDW header".to_string()),
-            })
-        })?;
-
-        if peek.is_none() {
-            return self.handle_short_or_empty_header();
+    #[must_use]
+    pub fn unbuffered(input: R, strict_mode: bool) -> Self {
+        Self {
+            // A zero-capacity `BufReader` passes every read straight through.
+            input: BufReader::with_capacity(0, input),
+            record_count: 0,
+            strict_mode,
+            max_record_length: None,
         }
+    }
 
-        let buf = self.input.fill_buf().map_err(|e| {
+    /// Read one header; `None` only when the stream ends on a record boundary.
+    fn read_header(&mut self) -> Result<Option<[u8; RDW_HEADER_LEN]>> {
+        let mut header = [0u8; RDW_HEADER_LEN];
+        let have = read_available(&mut self.input, &mut header).map_err(|e| {
             Error::new(
                 ErrorCode::CBKR201_RDW_READ_ERROR,
                 format!("I/O error reading RDW header: {e}"),
             )
-            .with_context(ErrorContext {
-                record_index: Some(self.record_count + 1),
-                field_path: None,
-                byte_offset: Some(0),
-                line_number: None,
-                details: Some("Unable to read RDW header".to_string()),
-            })
+            .with_context(self.header_context("Unable to read RDW header"))
         })?;
 
-        if buf.len() < RDW_HEADER_LEN {
-            return self.handle_truncated_header();
-        }
-
-        Ok(Some([buf[0], buf[1], buf[2], buf[3]]))
-    }
-
-    fn handle_short_or_empty_header(&mut self) -> Result<Option<[u8; RDW_HEADER_LEN]>> {
-        let context = self.header_context("Unable to read RDW header");
-        let buf = self.input.fill_buf().map_err(|e| {
-            Error::new(
-                ErrorCode::CBKR201_RDW_READ_ERROR,
-                format!("I/O error reading RDW header: {e}"),
-            )
-            .with_context(context)
-        })?;
-
-        if buf.is_empty() {
-            debug!("Reached EOF after {} RDW records", self.record_count);
-            return Ok(None);
-        }
-
-        self.handle_truncated_header()
-    }
-
-    fn handle_truncated_header(&mut self) -> Result<Option<[u8; RDW_HEADER_LEN]>> {
-        if self.strict_mode {
-            return Err(Error::new(
+        match have {
+            0 => {
+                debug!("Reached EOF after {} RDW records", self.record_count);
+                Ok(None)
+            }
+            RDW_HEADER_LEN => Ok(Some(header)),
+            // A partial header is a cut-off file, exactly like a partial
+            // payload, so it is fatal in lenient mode too.
+            _ => Err(Error::new(
                 ErrorCode::CBKF221_RDW_UNDERFLOW,
-                "Incomplete RDW header: expected 4 bytes".to_string(),
+                format!("Incomplete RDW header: expected 4 bytes (have {have})"),
             )
-            .with_context(self.header_context("File ends with incomplete RDW header")));
+            .with_context(self.header_context("File ends with incomplete RDW header"))),
         }
-
-        debug!(
-            "Reached EOF after {} RDW records (truncated header ignored)",
-            self.record_count
-        );
-        let context = self.header_context("Unable to read RDW header");
-        let remaining = self
-            .input
-            .fill_buf()
-            .map_err(|e| {
-                Error::new(
-                    ErrorCode::CBKR201_RDW_READ_ERROR,
-                    format!("I/O error reading RDW header: {e}"),
-                )
-                .with_context(context)
-            })?
-            .len();
-        self.input.consume(remaining);
-        Ok(None)
     }
 
     fn header_context(&self, details: impl Into<String>) -> ErrorContext {
@@ -144,26 +104,12 @@ impl<R: Read> RDWRecordReader<R> {
     #[inline]
     #[must_use = "Handle the Result or propagate the error"]
     pub fn read_record(&mut self) -> Result<Option<RDWRecord>> {
-        let Some(header) = self.peek_header()? else {
+        let Some(header) = self.read_header()? else {
             return Ok(None);
         };
-
-        let length = match rdw_read_len(&mut self.input) {
-            Ok(len) => len,
-            Err(error) => {
-                return Err(error.with_context(ErrorContext {
-                    record_index: Some(self.record_count + 1),
-                    field_path: None,
-                    byte_offset: Some(0),
-                    line_number: None,
-                    details: Some("Unable to read RDW body length".to_string()),
-                }));
-            }
-        };
-
-        // Consume reserved bytes so the buffer now points at the body.
-        self.input.consume(2);
-        let reserved = u16::from_be_bytes([header[2], header[3]]);
+        let parsed = RdwHeader::from_bytes(header);
+        let length = parsed.length();
+        let reserved = parsed.reserved();
 
         self.record_count += 1;
         debug!(
@@ -185,7 +131,7 @@ impl<R: Read> RDWRecordReader<R> {
             }));
         }
 
-        let payload = self.read_payload(length)?;
+        let payload = self.read_payload(header, length)?;
 
         debug!(
             "Read RDW record {} payload: {} bytes",
@@ -249,8 +195,14 @@ impl<R: Read> RDWRecordReader<R> {
         }))
     }
 
+    /// Reject a header whose four bytes are all ASCII digits.
+    ///
+    /// Digit length bytes alone are not proof: 0x3030 through 0x3939 are
+    /// ordinary binary lengths (12,336 to 14,649). They only warn here, and
+    /// [`Self::read_payload`] reports the corruption when the stream does not
+    /// hold the payload they declare.
     fn reject_ascii_corruption(&self, header: [u8; RDW_HEADER_LEN]) -> Result<()> {
-        if !Self::is_suspect_ascii_corruption(header) {
+        if !rdw_is_suspect_ascii_corruption(header) {
             return Ok(());
         }
 
@@ -259,7 +211,14 @@ impl<R: Read> RDWRecordReader<R> {
             self.record_count, header[0], header[1], header[2], header[3]
         );
 
-        Err(Error::new(
+        if header[2..].iter().all(u8::is_ascii_digit) {
+            return Err(self.ascii_corruption_error(header));
+        }
+        Ok(())
+    }
+
+    fn ascii_corruption_error(&self, header: [u8; RDW_HEADER_LEN]) -> Error {
+        Error::new(
             ErrorCode::CBKF104_RDW_SUSPECT_ASCII,
             format!(
                 "RDW appears to be ASCII-corrupted: {:02X} {:02X} {:02X} {:02X}",
@@ -272,27 +231,39 @@ impl<R: Read> RDWRecordReader<R> {
             byte_offset: Some(0),
             line_number: None,
             details: Some("Suspected ASCII transfer corruption".to_string()),
-        }))
+        })
     }
 
-    fn read_payload(&mut self, length: u16) -> Result<Vec<u8>> {
-        let payload_len = usize::from(length);
-        let body_slice = match rdw_slice_body(&mut self.input, length) {
-            Ok(slice) => slice,
-            Err(error) => {
-                return Err(error.with_context(ErrorContext {
-                    record_index: Some(self.record_count),
-                    field_path: None,
-                    byte_offset: Some(4),
-                    line_number: None,
-                    details: Some("File ends with incomplete RDW payload".to_string()),
-                }));
-            }
-        };
+    fn read_payload(&mut self, header: [u8; RDW_HEADER_LEN], length: u16) -> Result<Vec<u8>> {
+        let mut payload = vec![0u8; usize::from(length)];
+        let have = read_available(&mut self.input, &mut payload).map_err(|e| {
+            Error::new(
+                ErrorCode::CBKR201_RDW_READ_ERROR,
+                format!("I/O error reading RDW payload: {e}"),
+            )
+            .with_context(self.payload_context("Unable to read RDW payload"))
+        })?;
+        if have == payload.len() {
+            return Ok(payload);
+        }
+        if rdw_is_suspect_ascii_corruption(header) {
+            return Err(self.ascii_corruption_error(header));
+        }
+        Err(Error::new(
+            ErrorCode::CBKF102_RECORD_LENGTH_INVALID,
+            format!("Incomplete RDW record payload: expected {length} bytes (have {have})"),
+        )
+        .with_context(self.payload_context("File ends with incomplete RDW payload")))
+    }
 
-        let payload = rdw_validate_and_finish(body_slice).to_vec();
-        self.input.consume(payload_len);
-        Ok(payload)
+    fn payload_context(&self, details: &str) -> ErrorContext {
+        ErrorContext {
+            record_index: Some(self.record_count),
+            field_path: None,
+            byte_offset: Some(4),
+            line_number: None,
+            details: Some(details.to_string()),
+        }
     }
 
     /// Number of RDW records consumed from the stream.
@@ -300,10 +271,5 @@ impl<R: Read> RDWRecordReader<R> {
     #[must_use]
     pub fn record_count(&self) -> u64 {
         self.record_count
-    }
-
-    #[inline]
-    fn is_suspect_ascii_corruption(rdw_header: [u8; RDW_HEADER_LEN]) -> bool {
-        rdw_is_suspect_ascii_corruption(rdw_header)
     }
 }

@@ -14,7 +14,9 @@ pub struct Schema {
     pub fields: Vec<Field>,
     /// Fixed record length (LRECL) if applicable
     pub lrecl_fixed: Option<u32>,
-    /// Tail ODO information if present
+    /// Tail ODO information if present. When set, `lrecl_fixed` is the maximum
+    /// record length. A projection keeps it even when the array is not selected,
+    /// so `array_path` may name a field that `fields` does not hold.
     pub tail_odo: Option<TailODO>,
     /// Schema fingerprint for provenance tracking
     pub fingerprint: String,
@@ -103,6 +105,17 @@ pub enum FieldKind {
         /// Number of bits (16, 32, 64)
         bits: u16,
         /// Whether field is signed
+        signed: bool,
+    },
+    /// Fixed-point COMP/BINARY with an implied decimal point.
+    BinaryDecimal {
+        /// Physical width in bits (16, 32 or 64).
+        bits: u16,
+        /// Total number of digit positions in the picture.
+        digits: u16,
+        /// Number of digit positions following V.
+        scale: i16,
+        /// Whether the stored coefficient is signed.
         signed: bool,
     },
     /// Packed decimal field (COMP-3)
@@ -210,7 +223,8 @@ pub enum Occurs {
     },
     /// Variable-size array (OCCURS DEPENDING ON)
     ODO {
-        /// Minimum number of elements
+        /// Minimum number of elements. In a parsed schema this is the minimum
+        /// in effect under the dialect, which can differ from the declared one.
         min: u32,
         /// Maximum number of elements
         max: u32,
@@ -338,6 +352,14 @@ impl Schema {
                 sign_separate,
             } => {
                 format!("ZonedDecimal({digits},{scale},{signed},{sign_separate:?})")
+            }
+            FieldKind::BinaryDecimal {
+                bits,
+                digits,
+                scale,
+                signed,
+            } => {
+                format!("BinaryDecimal({bits},{digits},{scale},{signed})")
             }
             FieldKind::BinaryInt { bits, signed } => {
                 format!("BinaryInt({bits},{signed})")
@@ -682,10 +704,13 @@ impl Field {
         matches!(self.kind, FieldKind::PackedDecimal { .. })
     }
 
-    /// Returns true if this is a binary integer (COMP/BINARY) field.
+    /// Returns true if this is a binary (COMP/BINARY) field.
     #[must_use]
     pub fn is_binary(&self) -> bool {
-        matches!(self.kind, FieldKind::BinaryInt { .. })
+        matches!(
+            self.kind,
+            FieldKind::BinaryInt { .. } | FieldKind::BinaryDecimal { .. }
+        )
     }
 
     /// Returns true if this field's name is FILLER (case-insensitive).

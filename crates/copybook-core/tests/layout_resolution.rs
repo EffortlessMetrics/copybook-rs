@@ -470,8 +470,9 @@ fn test_sync_binary_fullword_alignment() {
 }
 
 #[test]
-fn test_sync_binary_doubleword_alignment() {
-    // PIC 9(10-18) COMP = 8 bytes → doubleword (8-byte) alignment when SYNC
+fn test_sync_eight_byte_binary_fullword_alignment() {
+    // PIC 9(10-18) COMP = 8 bytes, but IBM Enterprise COBOL aligns every binary
+    // item of five or more digits to a fullword (m = 4)
     let cpy = r"
        01 REC.
           05 CHAR1 PIC X(3).
@@ -481,11 +482,11 @@ fn test_sync_binary_doubleword_alignment() {
     let schema = parse_copybook(cpy).unwrap();
 
     let bin8 = find_field(&schema, "BIN8");
-    assert_eq!(bin8.offset, 8, "aligned to 8-byte boundary");
+    assert_eq!(bin8.offset, 4, "aligned to 4-byte boundary");
     assert_eq!(bin8.len, 8);
-    assert_eq!(bin8.sync_padding, Some(5));
+    assert_eq!(bin8.sync_padding, Some(1));
 
-    assert_eq!(find_field(&schema, "CHAR2").offset, 16);
+    assert_eq!(find_field(&schema, "CHAR2").offset, 12);
 }
 
 #[test]

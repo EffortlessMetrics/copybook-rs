@@ -196,7 +196,7 @@
     "record_len": {
       "type": "integer",
       "minimum": 0,
-      "description": "Maximum field end offset across the flattened layout, in bytes."
+      "description": "Maximum storage end across the flattened layout, in bytes, with every table repetition counted."
     },
     "record_len_min": {
       "type": ["integer", "null"],

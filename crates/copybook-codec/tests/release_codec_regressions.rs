@@ -172,14 +172,15 @@ fn formatting_scale_beyond_i64_power_does_not_panic() {
 }
 
 #[test]
-fn edited_bwz_blanks_values_that_truncate_to_zero() {
+fn edited_bwz_blanks_zero_but_never_a_truncated_value() {
     let pattern = tokenize_edited_pic("ZZZ9.99").expect("tokenize");
-    let out =
-        encode_edited_numeric("0.001", &pattern, 2, true).expect("value truncates to stored zero");
+    let out = encode_edited_numeric("0.000", &pattern, 2, true).expect("zero encodes");
     assert_eq!(out, " ".repeat(7), "stored zero must blank whole field");
-    let nonzero =
-        encode_edited_numeric("0.019", &pattern, 2, true).expect("value truncates to nonzero");
-    assert_eq!(nonzero, "   0.01");
+    // Blanking 0.001 or writing 0.019 as 0.01 would change the value.
+    for value in ["0.001", "0.019"] {
+        let error = encode_edited_numeric(value, &pattern, 2, true).expect_err(value);
+        assert_eq!(error.code().to_string(), "CBKE505_SCALE_MISMATCH");
+    }
 }
 
 #[test]

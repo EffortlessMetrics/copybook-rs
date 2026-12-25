@@ -15,8 +15,8 @@
 //! - **Packed Decimal** (`COMP-3`): Compact binary format where each byte contains
 //!   two decimal digits (nibbles), with the last nibble containing the sign.
 //!
-//! - **Binary Integer** (`COMP-4`, `COMP-5`, `BINARY`): Standard binary integer
-//!   encoding in big-endian byte order.
+//! - **Binary** (`COMP`, `BINARY`) stores a big-endian integer coefficient.
+//!   A V in the picture supplies its decimal scale.
 //!
 //! ## Module Organization
 //!
@@ -94,7 +94,7 @@
 //!
 //! ### Decoding a Zoned Decimal
 //!
-//! ```no_run
+//! ```
 //! use copybook_codec::numeric::{decode_zoned_decimal};
 //! use copybook_codec::options::Codepage;
 //!
@@ -107,12 +107,12 @@
 //!
 //! ### Encoding a Packed Decimal
 //!
-//! ```no_run
+//! ```
 //! use copybook_codec::numeric::{encode_packed_decimal};
 //!
 //! // Encode "123.45" as 7-digit COMP-3 with 2 decimal places
 //! let encoded = encode_packed_decimal("123.45", 7, 2, true)?;
-//! // Result: [0x12, 0x34, 0x5C] (12345 positive)
+//! assert_eq!(encoded, [0x00, 0x12, 0x34, 0x5C]); // 0012345 positive
 //! # Ok::<(), copybook_core::Error>(())
 //! ```
 //!
@@ -184,7 +184,7 @@ const EBCDIC_DIGIT_ZONE: u8 = 0xF; // EBCDIC '0'..'9' => 0xF0..0xF9
 ///
 /// ## ASCII Zoned Decimal
 ///
-/// ```no_run
+/// ```
 /// use copybook_codec::numeric::{decode_zoned_decimal};
 /// use copybook_codec::options::Codepage;
 ///
@@ -197,12 +197,12 @@ const EBCDIC_DIGIT_ZONE: u8 = 0xF; // EBCDIC '0'..'9' => 0xF0..0xF9
 ///
 /// ## Signed ASCII Zoned Decimal (Overpunch)
 ///
-/// ```no_run
+/// ```
 /// use copybook_codec::numeric::{decode_zoned_decimal};
 /// use copybook_codec::options::Codepage;
 ///
-/// // ASCII "-123" with overpunch: [0x31, 0x32, 0x4D] (M = 3 with negative sign)
-/// let data = [0x31, 0x32, 0x4D];
+/// // ASCII "-123" with overpunch: [0x31, 0x32, 0x4C] (L = 3 with negative sign)
+/// let data = [0x31, 0x32, 0x4C];
 /// let result = decode_zoned_decimal(&data, 3, 0, true, Codepage::ASCII, false)?;
 /// assert_eq!(result.to_string(), "-123");
 /// # Ok::<(), copybook_core::Error>(())
@@ -210,7 +210,7 @@ const EBCDIC_DIGIT_ZONE: u8 = 0xF; // EBCDIC '0'..'9' => 0xF0..0xF9
 ///
 /// ## EBCDIC Zoned Decimal
 ///
-/// ```no_run
+/// ```
 /// use copybook_codec::numeric::{decode_zoned_decimal};
 /// use copybook_codec::options::Codepage;
 ///
@@ -223,7 +223,7 @@ const EBCDIC_DIGIT_ZONE: u8 = 0xF; // EBCDIC '0'..'9' => 0xF0..0xF9
 ///
 /// ## Decimal Scale
 ///
-/// ```no_run
+/// ```
 /// use copybook_codec::numeric::{decode_zoned_decimal};
 /// use copybook_codec::options::Codepage;
 ///
@@ -236,7 +236,7 @@ const EBCDIC_DIGIT_ZONE: u8 = 0xF; // EBCDIC '0'..'9' => 0xF0..0xF9
 ///
 /// ## BLANK WHEN ZERO
 ///
-/// ```no_run
+/// ```
 /// use copybook_codec::numeric::{decode_zoned_decimal};
 /// use copybook_codec::options::Codepage;
 ///
@@ -397,7 +397,7 @@ fn zoned_append_digit(value: i64, digit: u8, position: usize) -> Result<i64> {
 ///
 /// ## Leading Sign (ASCII)
 ///
-/// ```no_run
+/// ```
 /// use copybook_codec::numeric::{decode_zoned_decimal_sign_separate};
 /// use copybook_codec::options::Codepage;
 /// use copybook_core::SignPlacement;
@@ -413,7 +413,7 @@ fn zoned_append_digit(value: i64, digit: u8, position: usize) -> Result<i64> {
 ///
 /// ## Trailing Sign (ASCII)
 ///
-/// ```no_run
+/// ```
 /// use copybook_codec::numeric::{decode_zoned_decimal_sign_separate};
 /// use copybook_codec::options::Codepage;
 /// use copybook_core::SignPlacement;
@@ -429,7 +429,7 @@ fn zoned_append_digit(value: i64, digit: u8, position: usize) -> Result<i64> {
 ///
 /// ## EBCDIC Leading Sign
 ///
-/// ```no_run
+/// ```
 /// use copybook_codec::numeric::{decode_zoned_decimal_sign_separate};
 /// use copybook_codec::options::Codepage;
 /// use copybook_core::SignPlacement;
@@ -584,7 +584,8 @@ pub fn decode_zoned_decimal_sign_separate(
 /// * `buffer` - Output buffer (must be at least digits + 1 bytes)
 ///
 /// # Errors
-/// Returns `CBKE530_SIGN_SEPARATE_ENCODE_ERROR` if the value cannot be encoded.
+/// * `CBKE505_SCALE_MISMATCH` - if the value has non-zero digits beyond `scale`
+/// * `CBKE530_SIGN_SEPARATE_ENCODE_ERROR` - if the value cannot be encoded
 #[inline]
 #[must_use = "Handle the Result or propagate the error"]
 pub fn encode_zoned_decimal_sign_separate(
@@ -650,7 +651,7 @@ pub fn encode_zoned_decimal_sign_separate(
     }
 
     // Build the scaled digit string
-    let scaled = build_scaled_digit_string(abs_str, scale);
+    let scaled = build_scaled_digit_string(abs_str, scale)?;
 
     // Pad with leading zeros or truncate to match digit count
     let digits_usize = usize::from(digits);
@@ -708,14 +709,15 @@ pub fn encode_zoned_decimal_sign_separate(
 
 /// Build a digit string scaled to the given number of decimal places.
 ///
-/// Splits the absolute value string at the decimal point (if present),
-/// pads or truncates the fractional part to `scale` digits, and concatenates.
-fn build_scaled_digit_string(abs_str: &str, scale: i16) -> String {
+/// Splits the absolute value string at the decimal point (if present), fits
+/// the fractional part to `scale` digits, and concatenates. Only zeros may be
+/// dropped; any other excess digit is `CBKE505_SCALE_MISMATCH`.
+fn build_scaled_digit_string(abs_str: &str, scale: i16) -> Result<String> {
     // Extract only digit characters (ignoring other formatting)
     let digit_str: String = abs_str.chars().filter(char::is_ascii_digit).collect();
 
     if scale <= 0 {
-        return digit_str;
+        return Ok(digit_str);
     }
 
     let scale_usize = usize::try_from(scale).unwrap_or(0);
@@ -731,13 +733,22 @@ fn build_scaled_digit_string(abs_str: &str, scale: i16) -> String {
         .filter(char::is_ascii_digit)
         .collect();
 
-    // Pad or truncate fractional part to match scale
-    let padded_frac = if frac_digits.len() >= scale_usize {
-        frac_digits[..scale_usize].to_string()
+    // Pad the fractional part to match scale, or drop surplus zeros
+    let padded_frac = if let Some((kept, excess)) = frac_digits.split_at_checked(scale_usize) {
+        if excess.bytes().any(|digit| digit != b'0') {
+            return Err(Error::new(
+                ErrorCode::CBKE505_SCALE_MISMATCH,
+                format!(
+                    "Scale mismatch: expected {scale} decimal places, got {}",
+                    frac_digits.len()
+                ),
+            ));
+        }
+        kept.to_string()
     } else {
         format!("{frac_digits:0<scale_usize$}")
     };
-    format!("{int_digits}{padded_frac}")
+    Ok(format!("{int_digits}{padded_frac}"))
 }
 
 /// Decode zoned decimal field with encoding detection and preservation
@@ -775,7 +786,7 @@ fn build_scaled_digit_string(abs_str: &str, scale: i16) -> String {
 ///
 /// ## Basic Decoding Without Preservation
 ///
-/// ```no_run
+/// ```
 /// use copybook_codec::numeric::{decode_zoned_decimal_with_encoding};
 /// use copybook_codec::options::Codepage;
 ///
@@ -790,7 +801,7 @@ fn build_scaled_digit_string(abs_str: &str, scale: i16) -> String {
 ///
 /// ## Encoding Detection
 ///
-/// ```no_run
+/// ```
 /// use copybook_codec::numeric::{decode_zoned_decimal_with_encoding};
 /// use copybook_codec::options::Codepage;
 /// use copybook_codec::options::ZonedEncodingFormat;
@@ -1039,7 +1050,7 @@ fn zoned_decode_digits_with_encoding(
 ///
 /// ## Basic Positive Value
 ///
-/// ```no_run
+/// ```
 /// use copybook_codec::numeric::{decode_packed_decimal};
 ///
 /// // "123" as COMP-3: [0x12, 0x3C] (12 positive, 3C = positive sign)
@@ -1051,11 +1062,11 @@ fn zoned_decode_digits_with_encoding(
 ///
 /// ## Negative Value
 ///
-/// ```no_run
+/// ```
 /// use copybook_codec::numeric::{decode_packed_decimal};
 ///
-/// // "-456" as COMP-3: [0x04, 0x56, 0xD] (456 negative)
-/// let data = [0x04, 0x56, 0xD];
+/// // "-456" as COMP-3: [0x45, 0x6D] (456 negative)
+/// let data = [0x45, 0x6D];
 /// let result = decode_packed_decimal(&data, 3, 0, true)?;
 /// assert_eq!(result.to_string(), "-456");
 /// # Ok::<(), copybook_core::Error>(())
@@ -1063,11 +1074,11 @@ fn zoned_decode_digits_with_encoding(
 ///
 /// ## Decimal Scale
 ///
-/// ```no_run
+/// ```
 /// use copybook_codec::numeric::{decode_packed_decimal};
 ///
-/// // "12.34" with 2 decimal places: [0x12, 0x34, 0xC]
-/// let data = [0x12, 0x34, 0xC];
+/// // "12.34" with 2 decimal places: [0x01, 0x23, 0x4C]
+/// let data = [0x01, 0x23, 0x4C];
 /// let result = decode_packed_decimal(&data, 4, 2, true)?;
 /// assert_eq!(result.to_string(), "12.34");
 /// # Ok::<(), copybook_core::Error>(())
@@ -1075,11 +1086,11 @@ fn zoned_decode_digits_with_encoding(
 ///
 /// ## Unsigned Field
 ///
-/// ```no_run
+/// ```
 /// use copybook_codec::numeric::{decode_packed_decimal};
 ///
-/// // Unsigned "789": [0x07, 0x89, 0xF] (F = unsigned sign)
-/// let data = [0x07, 0x89, 0xF];
+/// // Unsigned "789": [0x78, 0x9F] (F = unsigned sign)
+/// let data = [0x78, 0x9F];
 /// let result = decode_packed_decimal(&data, 3, 0, false)?;
 /// assert_eq!(result.to_string(), "789");
 /// # Ok::<(), copybook_core::Error>(())
@@ -1087,7 +1098,7 @@ fn zoned_decode_digits_with_encoding(
 ///
 /// ## Zero Value
 ///
-/// ```no_run
+/// ```
 /// use copybook_codec::numeric::{decode_packed_decimal};
 ///
 /// // Zero: [0x00, 0x0C]
@@ -1478,13 +1489,14 @@ fn decode_packed_fast_general(
 /// Applies `ZeroSignPolicy::Positive` for ASCII and `ZeroSignPolicy::Preferred` for EBCDIC when no overrides are provided.
 ///
 /// # Errors
-/// Returns an error if the value cannot be encoded as a zoned decimal with the specified parameters.
+/// Returns an error if the value cannot be encoded as a zoned decimal with the specified parameters,
+/// including a negative value for an unsigned field.
 ///
 /// # Examples
 ///
 /// ## Basic ASCII Encoding
 ///
-/// ```no_run
+/// ```
 /// use copybook_codec::numeric::{encode_zoned_decimal};
 /// use copybook_codec::options::Codepage;
 ///
@@ -1496,20 +1508,20 @@ fn decode_packed_fast_general(
 ///
 /// ## Signed ASCII Encoding (Overpunch)
 ///
-/// ```no_run
+/// ```
 /// use copybook_codec::numeric::{encode_zoned_decimal};
 /// use copybook_codec::options::Codepage;
 ///
 /// // Encode "-456" with overpunch sign
 /// let encoded = encode_zoned_decimal("-456", 3, 0, true, Codepage::ASCII)?;
-/// // Last byte 0x4D = 'M' = digit 3 with negative sign
-/// assert_eq!(encoded, [0x34, 0x35, 0x4D]);
+/// // Last byte 0x4F = 'O' = digit 6 with negative sign
+/// assert_eq!(encoded, [0x34, 0x35, 0x4F]);
 /// # Ok::<(), copybook_core::Error>(())
 /// ```
 ///
 /// ## EBCDIC Encoding
 ///
-/// ```no_run
+/// ```
 /// use copybook_codec::numeric::{encode_zoned_decimal};
 /// use copybook_codec::options::Codepage;
 ///
@@ -1521,7 +1533,7 @@ fn decode_packed_fast_general(
 ///
 /// ## Decimal Scale
 ///
-/// ```no_run
+/// ```
 /// use copybook_codec::numeric::{encode_zoned_decimal};
 /// use copybook_codec::options::Codepage;
 ///
@@ -1583,13 +1595,14 @@ pub fn encode_zoned_decimal(
 /// Resolves `ZeroSignPolicy` from `encoding_override` first; when unset or `Auto`, falls back to the code page defaults.
 ///
 /// # Errors
-/// Returns an error if the value cannot be encoded as a zoned decimal with the specified parameters.
+/// Returns an error if the value cannot be encoded as a zoned decimal with the specified parameters,
+/// including a negative value for an unsigned field.
 ///
 /// # Examples
 ///
 /// ## ASCII Encoding (Explicit)
 ///
-/// ```no_run
+/// ```
 /// use copybook_codec::numeric::{encode_zoned_decimal_with_format};
 /// use copybook_codec::options::Codepage;
 /// use copybook_codec::options::ZonedEncodingFormat;
@@ -1604,7 +1617,7 @@ pub fn encode_zoned_decimal(
 ///
 /// ## EBCDIC Encoding (Explicit)
 ///
-/// ```no_run
+/// ```
 /// use copybook_codec::numeric::{encode_zoned_decimal_with_format};
 /// use copybook_codec::options::Codepage;
 /// use copybook_codec::options::ZonedEncodingFormat;
@@ -1619,7 +1632,7 @@ pub fn encode_zoned_decimal(
 ///
 /// ## Auto Encoding (Codepage Default)
 ///
-/// ```no_run
+/// ```
 /// use copybook_codec::numeric::{encode_zoned_decimal_with_format};
 /// use copybook_codec::options::Codepage;
 /// use copybook_codec::options::ZonedEncodingFormat;
@@ -1683,7 +1696,7 @@ pub fn encode_zoned_decimal_with_format(
 /// * `signed` - Whether the field carries a sign (PIC S9 vs PIC 9)
 /// * `codepage` - Target character encoding (ASCII or EBCDIC variant)
 /// * `encoding_override` - Explicit format override; `None` falls back to codepage default
-/// * `zero_policy` - How the sign nibble is encoded for zero values
+/// * `zero_policy` - How the sign nibble is encoded when the whole value is zero
 ///
 /// # Returns
 /// A vector of bytes containing the encoded zoned decimal in the target encoding.
@@ -1694,7 +1707,8 @@ pub fn encode_zoned_decimal_with_format(
 ///
 /// # Errors
 /// * `CBKE510_NUMERIC_OVERFLOW` - if the value is too large for the digit count
-/// * `CBKE501_JSON_TYPE_MISMATCH` - if the input contains non-digit characters
+/// * `CBKE501_JSON_TYPE_MISMATCH` - if the input contains non-digit characters,
+///   or is negative for an unsigned field
 ///
 /// # See Also
 /// * [`encode_zoned_decimal`] - Convenience wrapper that resolves policy from the codepage
@@ -1713,6 +1727,7 @@ pub fn encode_zoned_decimal_with_format_and_policy(
 ) -> Result<Vec<u8>> {
     // Parse the input value with scale validation (NORMATIVE)
     let decimal = SmallDecimal::from_str(value, scale)?;
+    ensure_sign_representable(&decimal, signed)?;
 
     // Convert to string representation of digits
     let abs_value = decimal.value.abs();
@@ -1768,8 +1783,14 @@ pub fn encode_zoned_decimal_with_format_and_policy(
                 } else {
                     codepage
                 };
+                // The zero policy covers a zero value, not a trailing 0 digit.
+                let sign_policy = if decimal.value == 0 {
+                    zero_policy
+                } else {
+                    ZeroSignPolicy::Positive
+                };
                 let overpunch_byte =
-                    encode_overpunch_byte(digit, decimal.negative, encode_codepage, zero_policy)?;
+                    encode_overpunch_byte(digit, decimal.negative, encode_codepage, sign_policy)?;
                 result.push(overpunch_byte);
             }
         } else {
@@ -1782,6 +1803,78 @@ pub fn encode_zoned_decimal_with_format_and_policy(
     }
 
     Ok(result)
+}
+
+/// Reject a negative value for an unsigned field, which has nowhere to store
+/// the sign. Negative zero is already normalized by [`SmallDecimal::from_str`].
+fn ensure_sign_representable(decimal: &SmallDecimal, signed: bool) -> Result<()> {
+    if !signed && decimal.is_negative() {
+        return Err(Error::new(
+            ErrorCode::CBKE501_JSON_TYPE_MISMATCH,
+            "Negative value cannot be encoded in an unsigned field",
+        ));
+    }
+    Ok(())
+}
+
+/// Decode a big-endian COMP coefficient at the picture's implied decimal point.
+///
+/// # Errors
+/// Rejects invalid widths and values outside the declared picture.
+#[inline]
+#[must_use = "Handle the Result or propagate the error"]
+pub fn decode_binary_decimal(
+    data: &[u8],
+    bits: u16,
+    digits: u16,
+    scale: i16,
+    signed: bool,
+) -> Result<SmallDecimal> {
+    let value = decode_binary_int(data, bits, signed)?;
+    if !valid_binary_coefficient(value, digits, scale) {
+        return Err(Error::new(
+            ErrorCode::CBKD101_INVALID_FIELD_TYPE,
+            "Binary coefficient or scale exceeds the declared decimal picture",
+        ));
+    }
+    // At most 18 decimal digits, so the magnitude always fits in an i64.
+    Ok(SmallDecimal::new(value.saturating_abs(), scale, value < 0))
+}
+
+fn valid_binary_coefficient(value: i64, digits: u16, scale: i16) -> bool {
+    (1..=18).contains(&digits)
+        && scale > 0
+        && scale.unsigned_abs() <= digits
+        && value.unsigned_abs() < 10_u64.pow(u32::from(digits))
+}
+
+pub(crate) fn encode_binary_decimal(
+    value: &str,
+    bits: u16,
+    digits: u16,
+    scale: i16,
+    signed: bool,
+) -> Result<Vec<u8>> {
+    if value.trim().is_empty() {
+        return Err(Error::new(
+            ErrorCode::CBKE501_JSON_TYPE_MISMATCH,
+            "Empty binary decimal",
+        ));
+    }
+    let decimal = SmallDecimal::from_str(value, scale)?;
+    ensure_sign_representable(&decimal, signed)?;
+    if !valid_binary_coefficient(decimal.value, digits, scale) {
+        return Err(Error::new(
+            ErrorCode::CBKE510_NUMERIC_OVERFLOW,
+            "Binary coefficient or scale exceeds the declared decimal picture",
+        ));
+    }
+    let value = if decimal.negative {
+        -decimal.value
+    } else {
+        decimal.value
+    };
+    encode_binary_int(value, bits, signed)
 }
 
 /// Encode packed decimal (COMP-3) field
@@ -1800,7 +1893,8 @@ pub fn encode_zoned_decimal_with_format_and_policy(
 /// A vector of bytes containing the encoded packed decimal
 ///
 /// # Errors
-/// Returns an error if the value cannot be encoded as a packed decimal with the specified parameters.
+/// Returns an error if the value cannot be encoded as a packed decimal with the specified parameters,
+/// including a negative value for an unsigned field.
 ///
 /// # Performance
 /// This function uses optimized digit extraction to avoid `format!()` allocation overhead.
@@ -1809,7 +1903,7 @@ pub fn encode_zoned_decimal_with_format_and_policy(
 ///
 /// ## Basic Positive Value
 ///
-/// ```no_run
+/// ```
 /// use copybook_codec::numeric::{encode_packed_decimal};
 ///
 /// // Encode "123" as COMP-3: [0x12, 0x3C] (12 positive, 3C = positive sign)
@@ -1820,40 +1914,40 @@ pub fn encode_zoned_decimal_with_format_and_policy(
 ///
 /// ## Negative Value
 ///
-/// ```no_run
+/// ```
 /// use copybook_codec::numeric::{encode_packed_decimal};
 ///
-/// // Encode "-456" as COMP-3: [0x04, 0x56, 0xD] (456 negative)
+/// // Encode "-456" as COMP-3: [0x45, 0x6D] (456 negative)
 /// let encoded = encode_packed_decimal("-456", 3, 0, true)?;
-/// assert_eq!(encoded, [0x04, 0x56, 0xD]);
+/// assert_eq!(encoded, [0x45, 0x6D]);
 /// # Ok::<(), copybook_core::Error>(())
 /// ```
 ///
 /// ## Decimal Scale
 ///
-/// ```no_run
+/// ```
 /// use copybook_codec::numeric::{encode_packed_decimal};
 ///
-/// // Encode "12.34" with 2 decimal places: [0x12, 0x34, 0xC]
+/// // Encode "12.34" with 2 decimal places: [0x01, 0x23, 0x4C]
 /// let encoded = encode_packed_decimal("12.34", 4, 2, true)?;
-/// assert_eq!(encoded, [0x12, 0x34, 0xC]);
+/// assert_eq!(encoded, [0x01, 0x23, 0x4C]);
 /// # Ok::<(), copybook_core::Error>(())
 /// ```
 ///
 /// ## Unsigned Field
 ///
-/// ```no_run
+/// ```
 /// use copybook_codec::numeric::{encode_packed_decimal};
 ///
-/// // Unsigned "789": [0x07, 0x89, 0xF] (F = unsigned sign)
+/// // Unsigned "789": [0x78, 0x9F] (F = unsigned sign)
 /// let encoded = encode_packed_decimal("789", 3, 0, false)?;
-/// assert_eq!(encoded, [0x07, 0x89, 0xF]);
+/// assert_eq!(encoded, [0x78, 0x9F]);
 /// # Ok::<(), copybook_core::Error>(())
 /// ```
 ///
 /// ## Zero Value
 ///
-/// ```no_run
+/// ```
 /// use copybook_codec::numeric::{encode_packed_decimal};
 ///
 /// // Zero: [0x00, 0x0C]
@@ -1884,6 +1978,7 @@ pub fn encode_packed_decimal(
 
     // Parse the input value with scale validation (NORMATIVE)
     let decimal = SmallDecimal::from_str(value, scale)?;
+    ensure_sign_representable(&decimal, signed)?;
 
     // CRITICAL PERFORMANCE OPTIMIZATION: Avoid format!() allocation
     // Direct integer-to-digits conversion for massive speedup
@@ -2015,7 +2110,7 @@ pub fn encode_packed_decimal(
 /// COBOL `BLANK WHEN ZERO` clause.
 ///
 /// Returns `true` when `bwz_encode` is enabled **and** the string value
-/// represents zero (including decimal zeros such as `"0.00"`).  Callers
+/// represents zero in any spelling (`"0"`, `"000"`, `"-0.00"`).  Callers
 /// use this check before encoding to decide whether to emit a
 /// space-filled field instead of the normal numeric encoding.
 ///
@@ -2032,7 +2127,8 @@ pub fn encode_packed_decimal(
 /// use copybook_codec::numeric::should_encode_as_blank_when_zero;
 ///
 /// assert!(should_encode_as_blank_when_zero("0", true));
-/// assert!(should_encode_as_blank_when_zero("0.00", true));
+/// assert!(should_encode_as_blank_when_zero("000", true));
+/// assert!(should_encode_as_blank_when_zero("-0.00", true));
 /// assert!(!should_encode_as_blank_when_zero("42", true));
 /// assert!(!should_encode_as_blank_when_zero("0", false)); // BWZ disabled
 /// ```
@@ -2046,23 +2142,16 @@ pub fn should_encode_as_blank_when_zero(value: &str, bwz_encode: bool) -> bool {
         return false;
     }
 
-    // Check if value is zero (with any scale)
     let trimmed = value.trim();
-    if trimmed.is_empty() || trimmed == "0" {
+    if trimmed.is_empty() {
         return true;
     }
 
-    // Check for decimal zero (0.00, 0.000, etc.)
-    if let Some(dot_pos) = trimmed.find('.') {
-        let integer_part = &trimmed[..dot_pos];
-        let fractional_part = &trimmed[dot_pos + 1..];
-
-        if integer_part == "0" && fractional_part.chars().all(|c| c == '0') {
-            return true;
-        }
-    }
-
-    false
+    // Zero with any sign, padding, or scale: at least one digit, all of them 0
+    let unsigned = trimmed.strip_prefix(['-', '+']).unwrap_or(trimmed);
+    let (integer, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    !(integer.is_empty() && fraction.is_empty())
+        && integer.bytes().chain(fraction.bytes()).all(|b| b == b'0')
 }
 
 /// Encode a zoned decimal with COBOL `BLANK WHEN ZERO` support.
@@ -2406,7 +2495,7 @@ fn zoned_ensure_unsigned(
 ///
 /// ## Basic Decoding
 ///
-/// ```no_run
+/// ```
 /// use copybook_codec::numeric::{decode_zoned_decimal_with_scratch};
 /// use copybook_codec::runtime::ScratchBuffers;
 /// use copybook_codec::options::Codepage;
@@ -2420,7 +2509,7 @@ fn zoned_ensure_unsigned(
 ///
 /// ## With BLANK WHEN ZERO
 ///
-/// ```no_run
+/// ```
 /// use copybook_codec::numeric::{decode_zoned_decimal_with_scratch};
 /// use copybook_codec::runtime::ScratchBuffers;
 /// use copybook_codec::options::Codepage;

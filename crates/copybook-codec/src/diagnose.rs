@@ -13,6 +13,7 @@
 //! Probes that guess (format, codepage) always state their confidence and
 //! their evidence window; a guess is never rendered as certainty.
 
+use crate::file::rdw::validate_payload_length;
 use crate::record::{RDWRecordReader, VbBlockReader};
 use crate::{Codepage, DecodeOptions, RecordFormat, UnmappablePolicy, decode_record};
 use copybook_core::{Dialect, ErrorCode};
@@ -1220,7 +1221,9 @@ fn trial_decode(
         .with_format(format)
         .with_codepage(codepage);
     for (index, record) in records.iter().enumerate() {
-        if let Err(error) = decode_record(schema, record, &options) {
+        if let Err(error) = validate_payload_length(schema, index as u64 + 1, record.len())
+            .and_then(|()| decode_record(schema, record, &options))
+        {
             push_trial_failure(
                 &mut *diagnosis,
                 copybook,

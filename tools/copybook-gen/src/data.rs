@@ -161,7 +161,7 @@ fn fill_field_data(
                 invalid,
             );
         }
-        FieldKind::BinaryInt { bits, signed } => {
+        FieldKind::BinaryInt { bits, signed } | FieldKind::BinaryDecimal { bits, signed, .. } => {
             fill_binary_field(
                 &mut record[start..end],
                 *bits,
@@ -377,7 +377,8 @@ fn fill_binary_field(
     let max_value = if signed {
         (1u64 << (bits - 1)) - 1
     } else {
-        (1u64 << bits) - 1
+        1u64.checked_shl(u32::from(bits))
+            .map_or(u64::MAX, |limit| limit - 1)
     };
 
     let value = if edge_cases && rng.random_bool(0.3) {
@@ -460,9 +461,11 @@ fn fill_performance_field_data(record: &mut [u8], field: &Field, record_idx: usi
                 record[start + i] = (high << 4) | low;
             }
         }
-        FieldKind::BinaryInt { bits, .. } => {
+        FieldKind::BinaryInt { bits, .. } | FieldKind::BinaryDecimal { bits, .. } => {
             // Predictable binary pattern
-            let max_value = (1u64 << bits) - 1;
+            let max_value = 1u64
+                .checked_shl(u32::from(*bits))
+                .map_or(u64::MAX, |limit| limit - 1);
             let value = (record_idx as u64) % max_value;
             let bytes = value.to_be_bytes();
             let byte_len = end - start;

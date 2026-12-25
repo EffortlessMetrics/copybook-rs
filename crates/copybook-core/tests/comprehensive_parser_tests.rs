@@ -26,36 +26,29 @@ fn test_fixed_form_vs_free_form_detection() {
 }
 
 #[test]
-fn test_column_7_continuation_normative() {
-    // NORMATIVE: Only column-7 '-' is continuation
-    let with_continuation = r"       01 VERY-LONG-FIELD-NAME-THAT-NEEDS-
-      -    CONTINUATION PIC X(20).
-";
-
-    let schema = parse_copybook(with_continuation).unwrap();
-    assert_eq!(schema.fields.len(), 1);
-    assert_eq!(
-        schema.fields[0].name,
-        "VERY-LONG-FIELD-NAME-THAT-NEEDS-CONTINUATION"
-    );
-
-    // Test whitespace handling: strip trailing/leading spaces, preserve interior
-    let with_spaces = r"       01 FIELD-WITH-SPACES
-      -      AND-MORE-SPACES PIC X(10).
-";
-
-    let schema = parse_copybook(with_spaces).unwrap();
-    assert_eq!(schema.fields.len(), 1);
-    // Current parser only treats continuation when previous line ends with '-'
-    assert_eq!(schema.fields[0].name, "FIELD-WITH-SPACES");
-
-    // Dash not in column 7 should be treated as literal
-    let literal_dash = r"       01 FIELD-WITH-DASH PIC X(10).
-";
-
-    let schema = parse_copybook(literal_dash).unwrap();
-    assert_eq!(schema.fields.len(), 1);
-    assert_eq!(schema.fields[0].name, "FIELD-WITH-DASH");
+fn test_column_7_continuation_normative() -> anyhow::Result<()> {
+    for (source, name, width) in [
+        (
+            "       01 VERY-LONG-FIELD-NAME-THAT-NEEDS-\n      -    CONTINUATION PIC X(20).",
+            "VERY-LONG-FIELD-NAME-THAT-NEEDS-CONTINUATION",
+            20,
+        ),
+        (
+            "       01 FIELD-WITH-SPACES    \n      -      PIC X(10).",
+            "FIELD-WITH-SPACES",
+            10,
+        ),
+        (
+            "       01 FIELD-WITH-DASH PIC X(10).",
+            "FIELD-WITH-DASH",
+            10,
+        ),
+    ] {
+        let schema = parse_copybook(source)?;
+        anyhow::ensure!(schema.fields.len() == 1 && schema.lrecl_fixed == Some(width));
+        anyhow::ensure!(schema.find_field(name).is_some(), "{source}");
+    }
+    Ok(())
 }
 
 #[test]
@@ -73,59 +66,41 @@ fn test_comment_handling_normative() {
 }
 
 #[test]
-fn test_edited_pic_error_normative() {
-    // Edited PICs are now parsed as PicKind::Edited (Phase E1/E2)
-    let edited_pics = vec![
-        ("01 FIELD1 PIC ZZ9.99.", false, "Z for zero suppression"),
-        ("01 FIELD2 PIC 999/99/99.", true, "/ for insertion"),
-        ("01 FIELD3 PIC 999,999.99.", false, ", for insertion"),
-        ("01 FIELD4 PIC $999.99.", false, "$ for currency"),
-        ("01 FIELD5 PIC +999.99.", false, "+ for sign"),
-        ("01 FIELD6 PIC -999.99.", false, "- for sign"),
-        ("01 FIELD7 PIC 999.99CR.", false, "CR for credit"),
-        ("01 FIELD8 PIC 999.99DB.", false, "DB for debit"),
-        ("01 FIELD9 PIC ***9.99.", false, "* for asterisk fill"),
-        ("01 FIELD10 PIC BBB9.99.", false, "B for blank insertion"),
-        ("01 FIELD11 PIC 999.99-.", false, "Trailing sign"),
-        (
-            "01 FIELD12 PIC +999.99+.",
-            true,
-            "Leading and trailing sign",
-        ),
-    ];
-
-    for (edited_pic, should_parse, description) in edited_pics {
-        let result = parse_copybook(edited_pic);
-        if should_parse {
-            assert!(
-                result.is_ok(),
-                "Should parse edited PIC for {}: {}",
-                description,
-                edited_pic
-            );
-        } else {
-            assert!(
-                result.is_err(),
-                "Should fail edited PIC for {}: {}",
-                description,
-                edited_pic
-            );
-            let error = result.unwrap_err();
-            assert!(matches!(
-                error.code,
-                ErrorCode::CBKP001_SYNTAX | ErrorCode::CBKP051_UNSUPPORTED_EDITED_PIC
-            ));
-        }
+fn test_edited_pic_display_width_and_scale() -> anyhow::Result<()> {
+    for (picture, width, scale, signed) in [
+        ("ZZ9.99", 6, 2, false),
+        ("999/99/99", 9, 0, false),
+        ("999,999.99", 10, 2, false),
+        ("$999.99", 7, 2, false),
+        ("+999.99", 7, 2, true),
+        ("-999.99", 7, 2, true),
+        ("999.99CR", 8, 2, true),
+        ("999.99DB", 8, 2, true),
+        ("***9.99", 7, 2, false),
+        ("BBB9.99", 7, 2, false),
+        ("999.99-", 7, 2, true),
+        ("+999.99+", 8, 2, true),
+    ] {
+        let schema = parse_copybook(&format!("01 AMT PIC {picture}."))?;
+        let field = schema
+            .find_field("AMT")
+            .ok_or_else(|| anyhow::anyhow!("missing {picture}"))?;
+        anyhow::ensure!(
+            matches!(&field.kind, FieldKind::EditedNumeric {
+                pic_string, width: w, scale: places, signed: s,
+            } if pic_string == picture && *w == width && *places == scale && *s == signed),
+            "{picture}: {:?}",
+            field.kind
+        );
+        anyhow::ensure!(field.len == u32::from(width));
     }
+    Ok(())
 }
 
 #[test]
 fn test_sign_clause_as_edited_pic_normative() {
-    // NORMATIVE: SIGN LEADING/TRAILING are rejected as edited PIC syntax variants.
-    let sign_clauses = vec![
-        ("01 FIELD1 PIC S999 SIGN LEADING.", "SIGN LEADING"),
-        ("01 FIELD2 PIC S999 SIGN TRAILING.", "SIGN TRAILING"),
-    ];
+    // NORMATIVE: SIGN LEADING without SEPARATE is rejected; TRAILING is the default.
+    let sign_clauses = vec![("01 FIELD1 PIC S999 SIGN LEADING.", "SIGN LEADING")];
 
     for (sign_clause, description) in sign_clauses {
         let result = parse_copybook(sign_clause);
@@ -141,6 +116,7 @@ fn test_sign_clause_as_edited_pic_normative() {
     }
 
     let supported_clauses = vec![
+        "01 FIELD2 PIC S999 SIGN TRAILING.",
         "01 FIELD3 PIC S999 SIGN LEADING SEPARATE.",
         "01 FIELD4 PIC S999 SIGN IS LEADING SEPARATE.",
         "01 FIELD5 PIC S999 SIGN TRAILING SEPARATE.",
@@ -676,73 +652,42 @@ fn test_binary_width_mapping_normative() {
 }
 
 #[test]
-fn test_explicit_binary_width_normative() {
-    // Test NORMATIVE explicit USAGE BINARY(n) for n ∈ {1,2,4,8}
-    let copybook = r"
-01 EXPLICIT-BINARY.
-   05 BIN1 PIC 9(3) USAGE BINARY(1).
-   05 BIN2 PIC 9(5) USAGE BINARY(2).
-   05 BIN4 PIC 9(9) USAGE BINARY(4).
-   05 BIN8 PIC 9(18) USAGE BINARY(8).
-";
-
-    let schema = parse_copybook(copybook).unwrap();
-
-    let root = &schema.fields[0];
-    assert_eq!(root.children.len(), 4);
-
-    // Verify explicit widths override digit-based calculation
-    assert_eq!(root.children[0].len, 2); // BINARY(1) currently maps to 2 bytes
-    assert_eq!(root.children[1].len, 4); // BINARY(2) currently maps to 4 bytes
-    assert_eq!(root.children[2].len, 4); // BINARY(4)
-    assert_eq!(root.children[3].len, 8); // BINARY(8)
-
-    // Verify bit widths
-    for (i, expected_bits) in [16, 32, 32, 64].iter().enumerate() {
-        if let FieldKind::BinaryInt { bits, .. } = &root.children[i].kind {
-            assert_eq!(*bits, *expected_bits);
-        } else {
-            panic!("Expected BinaryInt for child {i}");
-        }
+fn test_explicit_binary_width_normative() -> anyhow::Result<()> {
+    for (digits, width) in [(5, 2_u32), (9, 4), (18, 8)] {
+        let schema = parse_copybook(&format!("01 BIN PIC 9({digits}) USAGE BINARY({width})."))?;
+        let field = schema
+            .find_field("BIN")
+            .ok_or_else(|| anyhow::anyhow!("missing binary field"))?;
+        anyhow::ensure!(field.len == width);
+        anyhow::ensure!(matches!(field.kind, FieldKind::BinaryInt { bits, .. }
+            if u32::from(bits) == width * 8));
     }
+    for usage in ["BINARY(1)", "COMP(1)"] {
+        let source = format!("01 BIN PIC 9(3) {usage}.");
+        anyhow::ensure!(
+            matches!(parse_copybook(&source),
+            Err(error) if error.code == ErrorCode::CBKP011_UNSUPPORTED_CLAUSE),
+            "{source}"
+        );
+    }
+    Ok(())
 }
 
 #[test]
-fn test_binary_clause_with_and_without_explicit_width() {
-    let copybook = r"
-01 BINARY-WIDTH-TEST.
-   05 BIN-IMPLICIT PIC 9(4) BINARY.
-   05 BIN-EXPLICIT PIC 9(4) BINARY(4).
-   05 COMP-EXPLICIT PIC 9(3) COMP(1).
-";
-
-    let schema = parse_copybook(copybook).unwrap();
-    let root = &schema.fields[0];
-    assert_eq!(root.children.len(), 3);
-
-    // Implicit BINARY should infer width from digits (4 digits → 2 bytes / 16 bits)
-    assert_eq!(root.children[0].len, 2);
-    if let FieldKind::BinaryInt { bits, .. } = &root.children[0].kind {
-        assert_eq!(*bits, 16);
-    } else {
-        panic!("Expected BinaryInt for BIN-IMPLICIT");
+fn test_binary_clause_with_and_without_explicit_width() -> anyhow::Result<()> {
+    let schema = parse_copybook(
+        "01 R.\n 05 INFERRED PIC 9(4) BINARY.\n 05 EXPLICIT PIC 9(4) BINARY(4).\n 05 WIDE PIC 9(3) COMP(8).",
+    )?;
+    for (name, offset, bytes) in [("R.INFERRED", 0, 2), ("R.EXPLICIT", 2, 4), ("R.WIDE", 6, 8)] {
+        let field = schema
+            .find_field(name)
+            .ok_or_else(|| anyhow::anyhow!("missing {name}"))?;
+        anyhow::ensure!(field.offset == offset && field.len == bytes, "{name}");
+        anyhow::ensure!(matches!(field.kind, FieldKind::BinaryInt { bits, .. }
+            if u32::from(bits) == bytes * 8));
     }
-
-    // Explicit BINARY(4) is not yet honored; uses digit-based inference
-    assert_eq!(root.children[1].len, 2);
-    if let FieldKind::BinaryInt { bits, .. } = &root.children[1].kind {
-        assert_eq!(*bits, 16);
-    } else {
-        panic!("Expected BinaryInt for BIN-EXPLICIT");
-    }
-
-    // Explicit COMP(1) is not yet honored; uses digit-based inference
-    assert_eq!(root.children[2].len, 2);
-    if let FieldKind::BinaryInt { bits, .. } = &root.children[2].kind {
-        assert_eq!(*bits, 16);
-    } else {
-        panic!("Expected BinaryInt for COMP-EXPLICIT");
-    }
+    anyhow::ensure!(schema.lrecl_fixed == Some(14));
+    Ok(())
 }
 
 #[test]

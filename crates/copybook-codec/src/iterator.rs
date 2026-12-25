@@ -258,10 +258,25 @@ fn fill_at_record_boundary<R: Read>(
     }
 }
 
+/// Byte-source framing for [`RecordIterator`]: a plain buffered stream for
+/// fixed/RDW records, or a bounded VB block reader.
+#[derive(Debug)]
+enum FramingInput<R: Read> {
+    Stream(BufReader<R>),
+    Blocks(VbBlockReader<R>),
+}
+
 /// Iterator over records in a data file, yielding decoded JSON values
 ///
 /// This iterator provides streaming access to records, processing them one at a time
 /// to maintain bounded memory usage even for very large files.
+///
+/// # Error recovery
+///
+/// A record whose bytes framed correctly but failed to decode yields `Err`, and
+/// iteration continues with the next record. A framing or I/O failure leaves no
+/// reliable record boundary to resume from: it yields `Err` once, and the
+/// iterator then ends.
 ///
 /// # Examples
 ///
@@ -294,14 +309,6 @@ fn fill_at_record_boundary<R: Read>(
 /// # Ok(())
 /// # }
 /// ```
-/// Byte-source framing for [`RecordIterator`]: a plain buffered stream for
-/// fixed/RDW records, or a bounded VB block reader.
-#[derive(Debug)]
-enum FramingInput<R: Read> {
-    Stream(BufReader<R>),
-    Blocks(VbBlockReader<R>),
-}
-
 pub struct RecordIterator<R: Read> {
     /// The buffered reader or VB block reader
     input: FramingInput<R>,
@@ -397,7 +404,8 @@ impl<R: Read> RecordIterator<R> {
         self.record_index
     }
 
-    /// Check if the iterator has reached the end of the file
+    /// Check if the iterator has finished: at the end of the file, or at a
+    /// framing or I/O error that ended iteration
     #[inline]
     #[must_use]
     pub fn is_eof(&self) -> bool {
@@ -473,6 +481,10 @@ impl<R: Read> RecordIterator<R> {
     ///
     /// # Errors
     /// Returns an error if underlying I/O operations fail or the record format is invalid.
+    /// Every such error is terminal: later calls return `Ok(None)`.
+    ///
+    /// The bytes are not checked against the schema. A caller that decodes them itself
+    /// applies [`crate::file::rdw::validate_payload_length`] first.
     ///
     /// # Examples
     ///
@@ -515,6 +527,15 @@ impl<R: Read> RecordIterator<R> {
             return Ok(None);
         }
 
+        let frame = self.read_frame();
+        // After any framing or I/O error the stream position no longer marks a
+        // record boundary, so it ends iteration exactly like end of file.
+        self.eof_reached = !matches!(frame, Ok(Some(_)));
+        frame
+    }
+
+    /// Read one framed record payload; the caller owns termination.
+    fn read_frame(&mut self) -> Result<Option<Vec<u8>>> {
         self.buffer.clear();
         self.raw_data_with_header = None;
 
@@ -542,11 +563,9 @@ impl<R: Read> RecordIterator<R> {
                         Some(self.buffer.clone())
                     }
                     Ok(BoundaryRead::CleanEof) => {
-                        self.eof_reached = true;
                         return Ok(None);
                     }
                     Ok(BoundaryRead::Partial(read)) => {
-                        self.eof_reached = true;
                         return Err(Error::new(
                             ErrorCode::CBKR101_FIXED_RECORD_ERROR,
                             format!("Incomplete record at end of file: expected {lrecl} bytes"),
@@ -574,7 +593,6 @@ impl<R: Read> RecordIterator<R> {
                 &mut self.buffer,
                 &mut self.raw_data_with_header,
                 &mut self.record_index,
-                &mut self.eof_reached,
                 self.policy,
                 self.options.strict_mode,
             )?,
@@ -594,7 +612,6 @@ impl<R: Read> RecordIterator<R> {
                     self.record_index += 1;
                     Some(self.buffer.clone())
                 } else {
-                    self.eof_reached = true;
                     return Ok(None);
                 }
             }
@@ -617,18 +634,18 @@ impl<R: Read> RecordIterator<R> {
     /// # Errors
     /// Returns `CBKF221_RDW_UNDERFLOW` on a truncated header or payload,
     /// `CBKR211_RDW_RESERVED_NONZERO` when the policy enforces reserved
-    /// bytes and the header reserved bytes are non-zero, and
+    /// bytes and the header reserved bytes are non-zero,
+    /// `CBKF104_RDW_SUSPECT_ASCII` on an all-digit header or a digit-like
+    /// length followed by a truncated payload, and
     /// `CBKF226_RECORD_BOUND_EXCEEDED` when the declared payload exceeds
     /// the reviewed record bound.
     #[inline]
     #[must_use = "Handle the Result or propagate the error"]
-    #[allow(clippy::too_many_arguments)]
     fn read_rdw_raw_record(
         reader: &mut std::io::BufReader<R>,
         buffer: &mut Vec<u8>,
         raw_data_with_header: &mut Option<Vec<u8>>,
         record_index: &mut u64,
-        eof_reached: &mut bool,
         policy: ExecutionPolicy,
         strict_mode: bool,
     ) -> Result<Option<Vec<u8>>> {
@@ -638,11 +655,9 @@ impl<R: Read> RecordIterator<R> {
         match fill_at_record_boundary(reader, &mut rdw_header) {
             Ok(BoundaryRead::Complete) => {}
             Ok(BoundaryRead::CleanEof) => {
-                *eof_reached = true;
                 return Ok(None);
             }
             Ok(BoundaryRead::Partial(read)) => {
-                *eof_reached = true;
                 return Err(Error::new(
                     ErrorCode::CBKF221_RDW_UNDERFLOW,
                     "Incomplete RDW header at end of file: expected 4 bytes".to_string(),
@@ -686,6 +701,26 @@ impl<R: Read> RecordIterator<R> {
             );
         }
 
+        // Digit pairs are legal binary lengths. As in RDWRecordReader,
+        // reject only an all-digit header or a missing declared payload.
+        let suspect_length = header.looks_ascii_corrupt();
+        let ascii_error = || {
+            Error::new(
+                ErrorCode::CBKF104_RDW_SUSPECT_ASCII,
+                format!("RDW appears to be ASCII-corrupted: {rdw_header:02X?}"),
+            )
+            .with_context(ErrorContext {
+                record_index: Some(*record_index + 1),
+                field_path: None,
+                byte_offset: Some(0),
+                line_number: None,
+                details: Some("Suspected ASCII transfer corruption".to_string()),
+            })
+        };
+        if suspect_length && reserved.to_be_bytes().iter().all(u8::is_ascii_digit) {
+            return Err(ascii_error());
+        }
+
         // Reject an over-cap declared payload before any allocation.
         if let Some(cap) = policy.maximum_record_length()
             && u64::try_from(length).is_ok_and(|declared| declared > cap)
@@ -717,6 +752,9 @@ impl<R: Read> RecordIterator<R> {
                 *record_index += 1;
                 Ok(Some(buffer.clone()))
             }
+            Err(error) if suspect_length && error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                Err(ascii_error())
+            }
             Err(error) => Err(Self::rdw_payload_read_error_for(
                 *record_index,
                 &error,
@@ -737,10 +775,7 @@ impl<R: Read> RecordIterator<R> {
             ));
         };
         match blocks.read_record()? {
-            None => {
-                self.eof_reached = true;
-                Ok(None)
-            }
+            None => Ok(None),
             Some(record) => {
                 let mut raw_data_with_header =
                     Vec::with_capacity(record.rdw.len() + record.payload.len());
@@ -761,6 +796,11 @@ impl<R: Read> RecordIterator<R> {
     fn decode_next_record(&mut self) -> Result<Option<Value>> {
         match self.read_raw_record()? {
             Some(record_bytes) => {
+                crate::file::rdw::validate_payload_length(
+                    &self.schema,
+                    self.record_index,
+                    record_bytes.len(),
+                )?;
                 let raw_data_with_header = self.raw_data_with_header.take();
                 let json_value = decode_record_with_raw_data(
                     &self.schema,
@@ -785,17 +825,7 @@ impl<R: Read> Iterator for RecordIterator<R> {
             return None;
         }
 
-        match self.decode_next_record() {
-            Ok(Some(value)) => Some(Ok(value)),
-            Ok(None) => {
-                self.eof_reached = true;
-                None
-            }
-            Err(error) => {
-                // On error, we still advance the record index if we were able to read something
-                Some(Err(error))
-            }
-        }
+        self.decode_next_record().transpose()
     }
 }
 
@@ -1246,8 +1276,8 @@ mod tests {
             // Record 1
             0x00, 0x08, 0x00, 0x00, // RDW header: length=8
             b'0', b'0', b'1', b'A', b'L', b'I', b'C', b'E', // Record 2
-            0x00, 0x06, 0x00, 0x00, // RDW header: length=6
-            b'0', b'0', b'2', b'B', b'O', b'B', // Record 3
+            0x00, 0x08, 0x00, 0x00, // RDW header: length=8
+            b'0', b'0', b'2', b'B', b'O', b'B', b' ', b' ', // Record 3
             0x00, 0x08, 0x00, 0x00, // RDW header: length=8
             b'0', b'0', b'3', b'C', b'A', b'R', b'O', b'L',
         ];

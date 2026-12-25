@@ -50,8 +50,9 @@ fn snapshot_parse_json_output_structure() -> TestResult<()> {
         "missing 'fingerprint' key"
     );
 
-    // fields array contains the parsed fields (01-level children inlined)
-    let fields = json["fields"].as_array().unwrap();
+    // fields array holds the 01-level record; its children are the parsed fields
+    assert_eq!(json["fields"].as_array().unwrap().len(), 1);
+    let fields = json["fields"][0]["children"].as_array().unwrap();
     assert_eq!(fields.len(), 2);
 
     // Verify field types in output

@@ -58,6 +58,9 @@ pub struct RunSummary {
     /// `records_with_errors` remains the full count; this carries enough of the
     /// detail to tell the caller *which* records failed and *why*.
     pub failures: Vec<RecordFailure>,
+    /// Distinct error families (such as `CBKD`) over *all* failed records, in
+    /// the order first seen. Unlike [`Self::failures`] this is never cut short.
+    pub failed_families: Vec<&'static str>,
 }
 
 impl RunSummary {
@@ -100,6 +103,10 @@ impl RunSummary {
     /// first failures reportable.
     pub fn note_failure(&mut self, record_index: u64, error: &Error) {
         self.records_with_errors += 1;
+        let family = error.family_prefix();
+        if !self.failed_families.contains(&family) {
+            self.failed_families.push(family);
+        }
         if self.failures.len() < MAX_CAPTURED_FAILURES {
             self.failures.push(RecordFailure {
                 record_index,

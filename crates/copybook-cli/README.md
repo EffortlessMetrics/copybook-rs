@@ -41,7 +41,7 @@ copybook verify fixtures/copybooks/simple.cpy demo.bin \
 
 ```bash
 copybook support
-copybook support --json
+copybook support --format json
 copybook support --check level-88
 ```
 

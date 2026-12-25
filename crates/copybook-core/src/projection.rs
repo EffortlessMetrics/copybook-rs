@@ -28,7 +28,7 @@ use std::collections::HashSet;
 /// # Errors
 /// - `CBKS701_PROJECTION_INVALID_ODO`: ODO array selected but counter not accessible
 /// - `CBKS702_PROJECTION_UNRESOLVED_ALIAS`: RENAMES alias spans unselected fields
-/// - `CBKS703_PROJECTION_FIELD_NOT_FOUND`: Selected field doesn't exist in schema
+/// - `CBKS703_PROJECTION_FIELD_NOT_FOUND`: Missing or ambiguous selection
 ///
 /// # Examples
 ///
@@ -51,19 +51,14 @@ pub fn project_schema(schema: &Schema, selections: &[String]) -> Result<Schema> 
         return Ok(Schema::from_fields(Vec::new()));
     }
 
-    // Step 1: Normalize and resolve field selections
+    // Normalize and resolve field selections
+    let fields = schema.all_fields();
     let mut selected_paths = HashSet::new();
 
     for selection in selections {
         let normalized = selection.trim();
 
-        // Try to find the field by path or name
-        let field = find_field_by_name_or_path(schema, normalized).ok_or_else(|| {
-            Error::new(
-                ErrorCode::CBKS703_PROJECTION_FIELD_NOT_FOUND,
-                format!("Field '{}' not found in schema", normalized),
-            )
-        })?;
+        let field = selected_field(&fields, normalized)?;
 
         // If it's a level-66 RENAMES alias, expand to target fields
         if field.level == 66 {
@@ -101,35 +96,32 @@ pub fn project_schema(schema: &Schema, selections: &[String]) -> Result<Schema> 
         }
     }
 
-    // Step 2: Add parent groups first so ODO detection sees ancestor arrays
-    add_parent_groups(schema, &mut selected_paths);
-
-    // Step 3: Find and add ODO counter dependencies (after parents are present)
-    let odo_counters = find_odo_counters(schema, &schema.fields, &selected_paths);
-    if !odo_counters.is_empty() {
-        selected_paths.extend(odo_counters);
-        // Ensure newly added counters bring their parent groups along
-        add_parent_groups(schema, &mut selected_paths);
+    // Selecting a leaf also selects any enclosing ODO group and its counter.
+    add_parent_groups(&mut selected_paths);
+    let mut counters = Vec::new();
+    for field in &fields {
+        if selected_paths.contains(&field.path)
+            && let Some(Occurs::ODO { counter_path, .. }) = &field.occurs
+        {
+            let counter = odo_counter(schema, &fields, &field.path, counter_path)?;
+            counters.push(counter.path.clone());
+        }
+    }
+    if !counters.is_empty() {
+        selected_paths.extend(counters);
+        add_parent_groups(&mut selected_paths);
     }
 
-    // Step 4: Validate projection has no structural errors
-    validate_projection(schema, &selected_paths)?;
-
-    // Step 5: Build new schema with filtered field tree
+    // Build new schema with filtered field tree
     let projected_fields = filter_fields(&schema.fields, &selected_paths);
 
-    // Step 6: Create new schema with recalculated properties
+    // Create new schema with recalculated properties
     let mut projected_schema = Schema::from_fields(projected_fields);
 
-    // Update tail_odo if the ODO array is included
-    if let Some(ref tail_odo) = schema.tail_odo
-        && let Some(array_field) = find_field_by_name_or_path(schema, &tail_odo.array_path)
-        && selected_paths.contains(&array_field.path)
-    {
-        projected_schema.tail_odo = Some(tail_odo.clone());
-    }
-
-    // Preserve the physical record contract regardless of projection contents
+    // Preserve the physical record contract regardless of projection contents.
+    // The two travel together: with a tail ODO, lrecl_fixed is only the maximum
+    // length, and shorter records are valid whether or not the array is selected.
+    projected_schema.tail_odo.clone_from(&schema.tail_odo);
     projected_schema.lrecl_fixed = schema.lrecl_fixed;
 
     // Recalculate fingerprint for the new schema
@@ -138,37 +130,55 @@ pub fn project_schema(schema: &Schema, selections: &[String]) -> Result<Schema> 
     Ok(projected_schema)
 }
 
-/// Find a field by name or full path
-///
-/// First tries exact path match, then searches by field name recursively
-fn find_field_by_name_or_path<'a>(schema: &'a Schema, name_or_path: &str) -> Option<&'a Field> {
-    // Try exact path match first
-    if let Some(field) = schema.find_field(name_or_path) {
-        return Some(field);
+/// A qualified selection must name the whole path, including for aliases.
+/// A short name must identify one field, independent of traversal order.
+fn selected_field<'a>(fields: &[&'a Field], selection: &str) -> Result<&'a Field> {
+    let qualified = selection.contains('.');
+    let mut candidates = fields.iter().copied().filter(|field| {
+        let key = if qualified { &field.path } else { &field.name };
+        key.eq_ignore_ascii_case(selection)
+    });
+    let field = candidates.next().ok_or_else(|| {
+        Error::new(
+            ErrorCode::CBKS703_PROJECTION_FIELD_NOT_FOUND,
+            format!("Field '{selection}' not found in schema"),
+        )
+    })?;
+    if let Some(other) = candidates.next() {
+        return Err(Error::new(
+            ErrorCode::CBKS703_PROJECTION_FIELD_NOT_FOUND,
+            format!(
+                "Ambiguous field '{selection}' matches '{}' and '{}'; specify a unique field path",
+                field.path, other.path
+            ),
+        ));
     }
-
-    // Try alias lookup (level-66)
-    if let Some(field) = schema.find_field_or_alias(name_or_path) {
-        return Some(field);
-    }
-
-    // Search by name in all fields
-    find_field_by_name_recursive(&schema.fields, name_or_path)
+    Ok(field)
 }
 
-/// Recursively search for a field by name (case-insensitive)
-fn find_field_by_name_recursive<'a>(fields: &'a [Field], name: &str) -> Option<&'a Field> {
-    for field in fields {
-        // Check if this field's name matches (case-insensitive)
-        if field.name.eq_ignore_ascii_case(name) {
-            return Some(field);
-        }
-        // Recurse into children
-        if let Some(found) = find_field_by_name_recursive(&field.children, name) {
-            return Some(found);
+/// Resolve a DEPENDING ON reference relative to its table, not as a user
+/// selection. A nearer group may contain its own counter of the same name.
+fn odo_counter<'a>(
+    schema: &'a Schema,
+    fields: &[&'a Field],
+    table: &str,
+    counter: &str,
+) -> Result<&'a Field> {
+    if !counter.contains('.') {
+        let mut scope = table;
+        while let Some((parent, _)) = scope.rsplit_once('.') {
+            if let Some(field) = schema.find_field(&format!("{parent}.{counter}")) {
+                return Ok(field);
+            }
+            scope = parent;
         }
     }
-    None
+    selected_field(fields, counter).map_err(|error| {
+        Error::new(
+            ErrorCode::CBKS701_PROJECTION_INVALID_ODO,
+            format!("Cannot resolve counter '{counter}' for ODO array '{table}': {error}"),
+        )
+    })
 }
 
 /// Collect all fields under a group recursively
@@ -190,96 +200,15 @@ fn collect_level88_children(field: &Field, collected: &mut HashSet<String>) {
     }
 }
 
-/// Find ODO counter dependencies in selected fields
-///
-/// Returns full paths to counter fields that need to be included
-fn find_odo_counters(
-    schema: &Schema,
-    fields: &[Field],
-    selected: &HashSet<String>,
-) -> HashSet<String> {
-    fn scan_fields(
-        schema: &Schema,
-        fields: &[Field],
-        selected: &HashSet<String>,
-        counters: &mut HashSet<String>,
-    ) {
-        for field in fields {
-            // Check if this field is selected and has ODO
-            if selected.contains(&field.path)
-                && let Some(Occurs::ODO { counter_path, .. }) = &field.occurs
-                && let Some(counter_field) = find_field_by_name_or_path(schema, counter_path)
-            {
-                counters.insert(counter_field.path.clone());
-            }
-
-            // Recurse into children
-            scan_fields(schema, &field.children, selected, counters);
+/// Add each ancestor once, from a selected field up to the record.
+fn add_parent_groups(selected: &mut HashSet<String>) {
+    for path in selected.clone() {
+        let mut current = path.as_str();
+        while let Some((parent, _)) = current.rsplit_once('.') {
+            selected.insert(parent.to_owned());
+            current = parent;
         }
     }
-
-    let mut counters = HashSet::new();
-    scan_fields(schema, fields, selected, &mut counters);
-    counters
-}
-
-/// Add parent groups to maintain structural integrity
-fn add_parent_groups(schema: &Schema, selected: &mut HashSet<String>) {
-    let paths_to_check: Vec<String> = selected.iter().cloned().collect();
-
-    for path in paths_to_check {
-        // Walk up the path hierarchy
-        let mut current_path = path.as_str();
-
-        while let Some(parent_path) = get_parent_path(current_path) {
-            if selected.insert(parent_path.to_string()) {
-                // If we added a new parent, check if there's a field for it
-                if let Some(_parent_field) = schema.find_field(parent_path) {
-                    // Parent exists and was added to selected set
-                }
-            }
-            current_path = parent_path;
-        }
-    }
-}
-
-/// Get parent path from a field path (e.g., "A.B.C" -> "A.B")
-fn get_parent_path(path: &str) -> Option<&str> {
-    path.rfind('.').map(|idx| &path[..idx])
-}
-
-/// Validate projection has no structural errors
-fn validate_projection(schema: &Schema, selected: &HashSet<String>) -> Result<()> {
-    // Check all selected ODO fields have accessible counters
-    for path in selected {
-        if let Some(field) = schema.find_field(path)
-            && let Some(Occurs::ODO { counter_path, .. }) = &field.occurs
-        {
-            // Resolve counter_path to full path
-            if let Some(counter_field) = find_field_by_name_or_path(schema, counter_path) {
-                if !selected.contains(&counter_field.path) {
-                    return Err(Error::new(
-                        ErrorCode::CBKS701_PROJECTION_INVALID_ODO,
-                        format!(
-                            "ODO array '{}' requires counter '{}' which is not selected",
-                            field.path, counter_path
-                        ),
-                    ));
-                }
-            } else {
-                // Counter not found in schema - this is also an error
-                return Err(Error::new(
-                    ErrorCode::CBKS701_PROJECTION_INVALID_ODO,
-                    format!(
-                        "ODO array '{}' references non-existent counter '{}'",
-                        field.path, counter_path
-                    ),
-                ));
-            }
-        }
-    }
-
-    Ok(())
 }
 
 /// Filter fields to include only selected paths
@@ -584,6 +513,7 @@ mod tests {
 
         let projected = project_schema(&schema, &["CTR".to_string()]).unwrap();
         assert_eq!(projected.lrecl_fixed, Some(32));
-        assert!(projected.tail_odo.is_none());
+        // Without the marker, 32 would read as an exact length, not a maximum.
+        assert_eq!(projected.tail_odo.unwrap().array_path, "ROOT.ITEMS");
     }
 }

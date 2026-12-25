@@ -3,11 +3,6 @@ name: Publish Dry Run
 
 on:
   workflow_dispatch:
-    inputs:
-      tag:
-        description: 'Tag to test (e.g., v0.3.1)'
-        required: false
-        type: string
 
 permissions:
   contents: read
@@ -17,6 +12,52 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  matrix:
+    name: Archive matrix
+    runs-on: ubuntu-latest
+    outputs:
+      targets: ${{ steps.targets.outputs.matrix }}
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+    - id: targets
+      run: |
+        matrix="$(python3 scripts/ci/release_assets.py matrix)"
+        echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  native:
+    name: Native archive (${{ matrix.triple }})
+    needs: matrix
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.matrix.outputs.targets) }}
+    runs-on: ${{ matrix.runner }}
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.12'
+    - uses: Swatinem/rust-cache@v2
+      with:
+        key: release-binaries-${{ matrix.triple }}
+    - name: Smoke the native archive outside the checkout
+      shell: bash
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+        rustup toolchain install 1.98.1 --profile minimal --target "${{ matrix.triple }}" --no-self-update
+        export RUSTUP_TOOLCHAIN=1.98.1
+        bash scripts/ci/witness_toolchain.sh 1.98.1
+        cargo build --locked --release -p copybook-cli --target "${{ matrix.triple }}"
+        version="$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+        python scripts/ci/release_assets.py package --version "$version" --triple "${{ matrix.triple }}" \
+          --bindir "target/${{ matrix.triple }}/release" --dir dist
+        python scripts/ci/release_assets.py smoke --version "$version" --triple "${{ matrix.triple }}" --dir dist
+        git diff --exit-code
+
   publish-dry-run:
     name: Publish Dry Run
     runs-on: ubuntu-latest
@@ -24,9 +65,14 @@ jobs:
     - uses: actions/checkout@v7
       with:
         fetch-depth: 0
-        ref: ${{ inputs.tag || github.ref }}
+        ref: ${{ github.sha }}
 
-    - uses: dtolnay/rust-toolchain@stable
+    - name: Install the rehearsal compiler
+      run: |
+        rustup toolchain install 1.98.1 --profile minimal --no-self-update
+        echo "RUSTUP_TOOLCHAIN=1.98.1" >> "$GITHUB_ENV"
+    - name: Witness the rehearsal compiler
+      run: bash scripts/ci/witness_toolchain.sh 1.98.1
 
     - uses: Swatinem/rust-cache@v2
       with:
@@ -34,7 +80,7 @@ jobs:
 
     - name: Verify ref context
       run: |
-        echo "Testing publish preflight for ref: ${{ inputs.tag || github.ref_name }}"
+        echo "Testing publish preflight for ref: ${{ github.sha }}"
         git rev-parse HEAD
         git describe --tags --always
 
@@ -44,8 +90,8 @@ jobs:
         set -euo pipefail
 
         PLAN_JSON="${{ runner.temp }}/publish-plan.json"
-        cargo run -p xtask -- publish plan --check
-        cargo run -p xtask -- publish plan --format json > "${PLAN_JSON}"
+        cargo run --locked -p xtask -- publish plan --check
+        cargo run --locked -p xtask -- publish plan --format json > "${PLAN_JSON}"
 
         PLAN_COUNT=$(python - "${PLAN_JSON}" <<'PY'
         import json
@@ -63,6 +109,43 @@ jobs:
 
         echo "plan_json=${PLAN_JSON}" >> "${GITHUB_OUTPUT}"
         echo "plan_count=${PLAN_COUNT}" >> "${GITHUB_OUTPUT}"
+
+    - name: Rehearse the registry smoke against the release build
+      run: |
+        set -euo pipefail
+        cargo build --locked --release -p copybook-cli
+        COPYBOOK_CLI_BIN="${GITHUB_WORKSPACE}/target/release/copybook" \
+          RELEASE_SMOKE_DEPS=local \
+          bash scripts/ci/release_smoke.sh "$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+
+    - name: Measure peak RSS for fixed-record verification
+      run: |
+        python3 - <<'PY'
+        import json
+        from pathlib import Path
+        import resource
+        import subprocess
+        import tempfile
+
+        # The benchmark summary cannot witness the memory bound in docs/VERIFY.md.
+        # Run the release binary once so RUSAGE_CHILDREN is for this command alone.
+        with tempfile.TemporaryDirectory() as tmp:
+            data, report = Path(tmp) / "input.bin", Path(tmp) / "report.json"
+            record = Path("fixtures/data/simple.bin").read_bytes()
+            if len(record) != 50:
+                raise SystemExit("expected a single 50-byte fixture")
+            with data.open("wb") as stream:
+                stream.writelines([record * 65536] * 800)
+            subprocess.run(["target/release/copybook", "verify", "fixtures/copybooks/simple.cpy",
+                            data, "--format", "fixed", "--codepage", "cp037", "--report", report],
+                           check=True)
+            kib = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+            result = json.loads(report.read_bytes())
+            print(f"records={result['records_total']} bytes={result['file_size_bytes']} peak_rss_kib={kib}")
+            if (result["records_total"] != 52428800 or result["file_size_bytes"] != 2621440000
+                    or result["errors_total"] or result["truncated"] or not 0 < kib < 256 * 1024):
+                raise SystemExit("large-file verification incomplete or peak RSS outside bound")
+        PY
 
     - name: Package closure check (pre-publication)
       run: bash scripts/ci/package-plan.sh --install-cli

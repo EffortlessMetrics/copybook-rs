@@ -127,3 +127,80 @@ fn odo_tail_validation_with_non_storage_after() {
         Err(e) => panic!("Expected success but got error: {e:?}"),
     }
 }
+
+const ODO_RECORD: &str = "01 A.\n 05 N PIC 9.\n 05 T PIC X OCCURS 1 TO 5 DEPENDING ON N.\n";
+
+#[test]
+fn odo_tail_preserves_maximum_slots_before_an_independent_record() -> anyhow::Result<()> {
+    for (later, path, width) in [
+        ("01 C PIC X(2).", "C", 2),
+        ("01 C.\n 05 D PIC X(2).", "C.D", 2),
+        ("01 C.\n 05 D PIC X.\n77 W PIC X.", "C.D", 2),
+        (
+            "01 C.\n 05 M PIC 9.\n 05 U PIC X OCCURS 1 TO 2 DEPENDING ON M.",
+            "C.M",
+            3,
+        ),
+    ] {
+        let source = format!("{ODO_RECORD}{later}\n");
+        let schema = parse_copybook(&source)?;
+        let field = schema
+            .find_field(path)
+            .ok_or_else(|| anyhow::anyhow!("missing {path}"))?;
+        anyhow::ensure!(field.offset == 6, "{path} offset was {}", field.offset);
+        anyhow::ensure!(schema.lrecl_fixed == Some(6 + width), "{source}");
+    }
+    Ok(())
+}
+
+#[test]
+fn odo_tail_rejects_following_level_77_storage() -> anyhow::Result<()> {
+    for later in [
+        "77 C PIC X(2).",
+        "01 V REDEFINES A PIC X(6).\n77 C PIC X(2).",
+    ] {
+        let source = format!("{ODO_RECORD}{later}\n");
+        let Err(err) = parse_copybook(&source) else {
+            anyhow::bail!("accepted trailing level-77 storage: {source}");
+        };
+        anyhow::ensure!(err.code == ErrorCode::CBKP021_ODO_NOT_TAIL, "{err}");
+        anyhow::ensure!(
+            err.message.contains("'A.T'") && err.message.contains("'C'"),
+            "{err}"
+        );
+    }
+
+    // The array itself may be a top-level item.
+    let Err(err) =
+        parse_copybook("01 N PIC 9.\n01 T PIC X OCCURS 1 TO 5 DEPENDING ON N.\n77 C PIC X(2).\n")
+    else {
+        anyhow::bail!("accepted level-77 storage after a top-level ODO");
+    };
+    anyhow::ensure!(err.code == ErrorCode::CBKP021_ODO_NOT_TAIL, "{err}");
+    Ok(())
+}
+
+#[test]
+fn odo_tail_fails_when_storage_follows_an_enclosing_group() {
+    for source in [
+        "01 R.\n 05 N PIC 9.\n 05 G.\n  10 T PIC X OCCURS 1 TO 5 DEPENDING ON N.\n 05 C PIC X.\n",
+        "01 R.\n 05 N PIC 9.\n 05 G.\n  10 H.\n   15 T PIC X OCCURS 1 TO 5 DEPENDING ON N.\n 05 C PIC X.\n",
+        "01 R.\n 05 N PIC 9.\n 05 G.\n  10 H.\n   15 T PIC X OCCURS 1 TO 5 DEPENDING ON N.\n  10 C PIC X.\n",
+    ] {
+        let err = parse_copybook(source).expect_err(source);
+        assert_eq!(err.code, ErrorCode::CBKP021_ODO_NOT_TAIL, "{source}");
+    }
+}
+
+#[test]
+fn odo_tail_ok_when_nothing_after_the_record_adds_storage() {
+    for source in [
+        format!("77 C PIC X(2).\n{ODO_RECORD}"),
+        format!("{ODO_RECORD} 66 AL RENAMES N.\n"),
+        format!("{ODO_RECORD}01 V REDEFINES A PIC X(6).\n"),
+        format!("{ODO_RECORD}01 V REDEFINES A.\n 05 W PIC X(6).\n"),
+    ] {
+        let schema = parse_copybook(&source).expect(&source);
+        assert!(schema.tail_odo.is_some(), "{source}");
+    }
+}

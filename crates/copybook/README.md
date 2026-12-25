@@ -44,8 +44,7 @@ single dependency over the public crate family.
 
 Use `copybook::charset` for character conversion and
 `copybook::codec::options` for codec operation options. Record framing lives
-under `copybook::framing` (`fixed`, `rdw`). The installation example below
-uses the currently published 0.6 release.
+under `copybook::framing` (`fixed`, `rdw`).
 
 Add `copybook` in your `Cargo.toml`:
 

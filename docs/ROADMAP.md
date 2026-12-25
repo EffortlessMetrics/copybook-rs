@@ -1,8 +1,12 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 # Roadmap
 
-**Status**: Engineering Preview (v0.9.0) - release candidate qualified locally, awaiting tag and hosted CI proof; v0.8.1 shipped
-**Release target**: v0.9.0 is the prepared next release - the candidate has passed local qualification, but it is not yet shipped, tagged, or published, and hosted CI proof on the exact release commit is required before tag. Then v0.10.0; there is no calendar-only release promise. v1.0.0 numbering is deferred - the Phase 7 freeze/RC discipline below applies to the stabilization cut when it is scheduled, not to an imminent v1.
+**Status** — Engineering Preview (v0.9.0) in requalification. The latest shipped version is v0.8.1.
+**Release target** — v0.9.0 is undergoing [requalification](releases/v0.9.0-qualification.md)
+after the pre-tag audit. Tagging requires hosted evidence on the exact merged
+candidate and a recorded release decision. The next planned line is v0.10.0.
+The Phase 7 freeze and RC process applies when stabilization is scheduled.
+There is no calendar commitment for v1.0.0.
 **Program tracker**: [#535 — v1 Product Readiness](https://github.com/EffortlessMetrics/copybook-rs/issues/535)
 
 This document is the canonical roadmap. Current feature truth lives in
@@ -364,7 +368,7 @@ freeze clock before the ledger reconciliation (item 5) is complete.
   corrected against independent references (CP1140 Euro `0xFF`→`0x9F`, CP273
   `~/ß`, CP1047 `^`/`¬`), with pinned oracle fixtures, a release-smoke
   installed-binary witness, and byte-output migration notes. No API change.
-- **v0.9.0** (release candidate qualified locally, awaiting tag and hosted CI proof - not shipped, tagged, or published): operator diagnostics and evidence completion -
+- **v0.9.0** (in requalification, unpublished): operator diagnostics and evidence completion -
   release/devex hardening is done (#988 slices A+B, #990, #991, #993, #994,
   #996, #1000; #982 merged), the fixed/RDW pipeline coordinator is closed
   (#572), and preflight freshness/aggregation is done (#992, closed).

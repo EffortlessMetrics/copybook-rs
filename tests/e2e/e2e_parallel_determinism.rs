@@ -318,7 +318,7 @@ fn test_schema_fingerprint_stable_across_runs() {
 // =========================================================================
 
 #[test]
-fn test_determinism_subcommand_decode_exit_zero() {
+fn test_determinism_subcommand_refuses_unchecked_records() {
     let dir = setup_multi_record_dir();
 
     let output = Command::cargo_bin("copybook")
@@ -326,6 +326,27 @@ fn test_determinism_subcommand_decode_exit_zero() {
         .args(["determinism", "decode"])
         .arg(dir.path().join("schema.cpy"))
         .arg(dir.path().join("data.bin"))
+        .args(["--format", "fixed", "--codepage", "cp037"])
+        .output()
+        .expect("run determinism decode");
+
+    // A verdict here would vouch for records nobody compared.
+    let stderr = stderr_str(&output);
+    assert_eq!(output.status.code(), Some(4), "stderr: {stderr}");
+    assert!(stderr.contains("CBKR101_FIXED_RECORD_ERROR"), "{stderr}");
+}
+
+#[test]
+fn test_determinism_subcommand_decode_exit_zero() {
+    let dir = setup_multi_record_dir();
+    // A comparison covers exactly one record: NAME X(10) + AGE 9(3).
+    std::fs::write(dir.path().join("one.bin"), &build_multi_records()[..13]).unwrap();
+
+    let output = Command::cargo_bin("copybook")
+        .unwrap()
+        .args(["determinism", "decode"])
+        .arg(dir.path().join("schema.cpy"))
+        .arg(dir.path().join("one.bin"))
         .args(["--format", "fixed", "--codepage", "cp037"])
         .output()
         .expect("run determinism decode");

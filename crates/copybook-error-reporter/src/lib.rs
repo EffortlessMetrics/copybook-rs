@@ -123,8 +123,10 @@ impl ErrorReporter {
     /// Returns `Ok(())` when work may proceed and `Err(error)` when it must stop.
     ///
     /// # Errors
-    /// Returns the triggering error when severity requires halting, or
-    /// `CBKI002_TOO_MANY_ERRORS` when the configured error budget is exhausted.
+    /// Strict mode returns the triggering error, including a conversion
+    /// failure. Lenient mode returns `CBKI002_TOO_MANY_ERRORS` if a data
+    /// error exceeds the configured budget. Use [`Self::report_warning`]
+    /// when the conversion recovered by replacing or skipping input.
     #[inline]
     #[must_use = "Handle the Result or propagate the error"]
     pub fn report_error(&mut self, error: Error) -> Result<(), Error> {
@@ -165,13 +167,13 @@ impl ErrorReporter {
         // Return result based on decision
         if should_continue {
             Ok(())
-        } else if matches!(severity, ErrorSeverity::Error) && self.max_errors.is_some() {
+        } else if severity == ErrorSeverity::Error
+            && self.mode == ErrorMode::Lenient
+            && let Some(limit) = self.max_errors
+        {
             Err(Error::new(
                 ErrorCode::CBKI002_TOO_MANY_ERRORS,
-                format!(
-                    "Maximum error limit reached: {}",
-                    self.max_errors.unwrap_or(0)
-                ),
+                format!("Maximum error limit reached: {limit}"),
             ))
         } else {
             Err(error)
@@ -382,14 +384,19 @@ impl ErrorReporter {
                 }
             }
 
-            // Character conversion warnings, BLANK WHEN ZERO, transfer corruption
-            ErrorCode::CBKC301_INVALID_EBCDIC_BYTE
-            | ErrorCode::CBKD412_ZONED_BLANK_IS_ZERO
+            // An unrecovered conversion failure cannot be downgraded to a warning.
+            ErrorCode::CBKC301_INVALID_EBCDIC_BYTE if self.mode == ErrorMode::Strict => {
+                ErrorSeverity::Fatal
+            }
+
+            // BLANK WHEN ZERO, transfer corruption
+            ErrorCode::CBKD412_ZONED_BLANK_IS_ZERO
             | ErrorCode::CBKD423_EDITED_PIC_BLANK_WHEN_ZERO
             | ErrorCode::CBKF104_RDW_SUSPECT_ASCII => ErrorSeverity::Warning,
 
             // Data decode errors, encode errors, format errors, audit, arrow/writer
-            ErrorCode::CBKD101_INVALID_FIELD_TYPE
+            ErrorCode::CBKC301_INVALID_EBCDIC_BYTE
+            | ErrorCode::CBKD101_INVALID_FIELD_TYPE
             | ErrorCode::CBKD301_RECORD_TOO_SHORT
             | ErrorCode::CBKD302_EDITED_PIC_NOT_IMPLEMENTED
             | ErrorCode::CBKD401_COMP3_INVALID_NIBBLE
@@ -1017,7 +1024,6 @@ mod tests {
     fn test_severity_warning_codes_are_warnings() {
         let warning_codes = [
             ErrorCode::CBKD412_ZONED_BLANK_IS_ZERO,
-            ErrorCode::CBKC301_INVALID_EBCDIC_BYTE,
             ErrorCode::CBKD423_EDITED_PIC_BLANK_WHEN_ZERO,
             ErrorCode::CBKF104_RDW_SUSPECT_ASCII,
         ];

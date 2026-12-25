@@ -128,13 +128,9 @@ fn snapshot_decode_record_with_filler() {
     assert_eq!(value["RECORD-TYPE"], "HD");
     assert_eq!(value["RECORD-DATA"], "HELLO");
 
-    // FILLER is included in decode_record output (the standard path does
-    // not filter FILLER; only the scratch-buffer fast path does).
-    assert!(
-        value.get("FILLER").is_some(),
-        "FILLER fields should be present in decode_record output"
-    );
-    assert_eq!(value["FILLER"], "XXX");
+    // `emit_filler` is off, so neither the schema name nor the offset key appears.
+    assert!(value.get("FILLER").is_none());
+    assert!(value.get("_filler_00000002").is_none());
 }
 
 // ---------------------------------------------------------------------------
@@ -159,10 +155,7 @@ fn snapshot_decode_record_with_filler_emitted() {
     assert_eq!(value["RECORD-DATA"], "HELLO");
 
     // With emit_filler, the FILLER field should appear
-    assert!(
-        value.get("FILLER").is_some() || value.get("_filler_00000002").is_some(),
-        "FILLER field should appear when emit_filler is enabled"
-    );
+    assert_eq!(value["_filler_00000002"], "XXX");
 }
 
 // ---------------------------------------------------------------------------

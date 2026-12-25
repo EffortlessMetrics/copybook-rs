@@ -13,11 +13,12 @@
 //! - Line length is strict where the oracle is lenient: a payload shorter
 //!   or longer than `lrecl` is a classified `CBKR101` error naming expected
 //!   and actual lengths, never a silent pad or truncation.
-//! - Accumulation past the reviewed record bound fails with `CBKF226`
-//!   before the line can grow without limit.
+//! - A payload past the reviewed record bound fails with `CBKF226`.
+//! - At most `lrecl` bytes of a line are held in memory. The rest of an
+//!   overlong line is counted for the diagnostic, not stored.
 
 use copybook_error::{Error, ErrorCode, ErrorContext, Result};
-use std::io::BufRead;
+use std::io::{BufRead, BufReader, Read};
 
 /// Read one text-framed payload from `reader` into `scratch`.
 ///
@@ -40,8 +41,12 @@ pub fn read_text_record(
     record_index: u64,
 ) -> Result<Option<Vec<u8>>> {
     scratch.clear();
+    // Bytes seen before the terminator, including a CR that may turn out to
+    // be half of a CRLF.
+    let mut length = 0u64;
+    let mut ends_with_cr = false;
     let mut terminated = false;
-    loop {
+    while !terminated {
         let chunk = reader.fill_buf().map_err(|error| {
             Error::new(
                 ErrorCode::CBKR101_FIXED_RECORD_ERROR,
@@ -52,29 +57,40 @@ pub fn read_text_record(
         if chunk.is_empty() {
             break;
         }
-        let end = chunk
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .map_or(chunk.len(), |pos| {
-                terminated = true;
-                pos + 1
-            });
-        // The bound governs payload bytes, not framing: a profile cap at
-        // exactly `lrecl` must accept every terminated line.
-        let fresh = end - usize::from(terminated);
-        let cr = usize::from(terminated && end >= 2 && chunk[end - 2] == b'\r');
-        let pending = scratch.len().saturating_add(fresh).saturating_sub(cr) as u64;
-        check_bound(pending, bound, record_index)?;
-        scratch.extend_from_slice(&chunk[..end]);
-        reader.consume(end);
-        if terminated {
-            break;
+        let newline = chunk.iter().position(|byte| *byte == b'\n');
+        let line = &chunk[..newline.unwrap_or(chunk.len())];
+        terminated = newline.is_some();
+        length = length.saturating_add(line.len() as u64);
+        if let Some(last) = line.last() {
+            ends_with_cr = *last == b'\r';
         }
+        let room = lrecl.saturating_sub(scratch.len());
+        scratch.extend_from_slice(&line[..line.len().min(room)]);
+        let consumed = line.len() + usize::from(terminated);
+        reader.consume(consumed);
+        // The bound governs payload bytes, not framing. Whether a trailing CR
+        // is payload depends on the next byte, which may still be unread, so
+        // it does not count yet.
+        check_bound(length - u64::from(ends_with_cr), bound, record_index)?;
     }
-    if scratch.is_empty() {
+    if length == 0 && !terminated {
         return Ok(None);
     }
-    finish_text_payload(scratch, terminated, lrecl, record_index).map(Some)
+    // A CR is framing only before a newline. On an unterminated final line it
+    // is payload.
+    let payload = length - u64::from(terminated && ends_with_cr);
+    check_bound(payload, bound, record_index)?;
+    if payload != lrecl as u64 {
+        return Err(Error::new(
+            ErrorCode::CBKR101_FIXED_RECORD_ERROR,
+            format!(
+                "Text line {} has {payload} bytes, expected {lrecl}",
+                record_index + 1
+            ),
+        )
+        .with_context(line_context(record_index, Some(payload))));
+    }
+    Ok(Some(scratch.clone()))
 }
 
 /// Read one text-framed payload without buffering the caller stream.
@@ -90,37 +106,16 @@ pub fn read_text_record(
 #[inline]
 #[must_use = "Handle the Result or propagate the error"]
 pub fn read_text_record_unbuffered(
-    reader: &mut impl std::io::Read,
+    reader: &mut impl Read,
     scratch: &mut Vec<u8>,
     lrecl: usize,
     bound: Option<u64>,
     record_index: u64,
 ) -> Result<Option<Vec<u8>>> {
-    scratch.clear();
-    let mut terminated = false;
-    let mut byte = [0u8];
-    loop {
-        let read = reader.read(&mut byte).map_err(|error| {
-            Error::new(
-                ErrorCode::CBKR101_FIXED_RECORD_ERROR,
-                format!("Failed to read text record: {error}"),
-            )
-            .with_context(line_context(record_index, None))
-        })?;
-        if read == 0 {
-            break;
-        }
-        if byte[0] == b'\n' {
-            terminated = true;
-            break;
-        }
-        scratch.push(byte[0]);
-        check_bound(scratch.len() as u64, bound, record_index)?;
-    }
-    if scratch.is_empty() && !terminated {
-        return Ok(None);
-    }
-    finish_text_payload(scratch, terminated, lrecl, record_index).map(Some)
+    // A one-byte buffer is empty again once the newline is consumed, so
+    // nothing past the record is ever read.
+    let mut single = BufReader::with_capacity(1, reader);
+    read_text_record(&mut single, scratch, lrecl, bound, record_index)
 }
 
 fn check_bound(pending_payload: u64, bound: Option<u64>, record_index: u64) -> Result<()> {
@@ -139,41 +134,7 @@ fn check_bound(pending_payload: u64, bound: Option<u64>, record_index: u64) -> R
     Ok(())
 }
 
-/// Strip framing from an accumulated line and enforce the payload width.
-///
-/// A trailing CR only strips when a terminator was seen: on an
-/// unterminated final line a CR is payload data. The buffered reader
-/// retains its own `\n`; the unbuffered reader stops before it, so the
-/// pop is conditional either way.
-fn finish_text_payload(
-    scratch: &mut Vec<u8>,
-    terminated: bool,
-    lrecl: usize,
-    record_index: u64,
-) -> Result<Vec<u8>> {
-    // Only the buffered reader retains `\n` (the unbuffered reader stops
-    // before it), so this pop is conditional either way.
-    if scratch.last() == Some(&b'\n') {
-        scratch.pop();
-    }
-    if terminated && scratch.last() == Some(&b'\r') {
-        scratch.pop();
-    }
-    let actual = scratch.len();
-    if actual != lrecl {
-        return Err(Error::new(
-            ErrorCode::CBKR101_FIXED_RECORD_ERROR,
-            format!(
-                "Text line {} has {actual} bytes, expected {lrecl}",
-                record_index + 1
-            ),
-        )
-        .with_context(line_context(record_index, Some(actual))));
-    }
-    Ok(scratch.clone())
-}
-
-fn line_context(record_index: u64, actual: Option<usize>) -> ErrorContext {
+fn line_context(record_index: u64, actual: Option<u64>) -> ErrorContext {
     ErrorContext {
         record_index: Some(record_index + 1),
         field_path: None,

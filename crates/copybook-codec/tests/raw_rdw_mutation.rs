@@ -436,3 +436,66 @@ fn jsonl_success_and_failure_accounting_matches_across_routes() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn unchanged_frame_preserves_omitted_filler_and_noncanonical_zoned_bytes() -> Result<()> {
+    let schema = parse_copybook("01 REC. 05 N PIC S99. 05 FILLER PIC X.")?;
+    let payload = [0xf1, 0xf2, 0xc1];
+    let frame = [b"\0\x03\xA5\x5A".as_slice(), &payload].concat();
+    for mode in [
+        copybook_codec::JsonNumberMode::Lossless,
+        copybook_codec::JsonNumberMode::Native,
+    ] {
+        for filler in [false, true] {
+            let decode = DecodeOptions::new()
+                .with_codepage(Codepage::CP037)
+                .with_emit_filler(filler)
+                .with_json_number_mode(mode)
+                .with_format(RecordFormat::RDW)
+                .with_emit_raw(RawMode::RecordRDW);
+            let record = decode_record_with_raw_data(&schema, &payload, &decode, Some(&frame), 1)?;
+            let replay = encode_record(
+                &schema,
+                &record,
+                &rdw_options(true, 1, true).with_codepage(Codepage::CP037),
+            )?;
+            anyhow::ensure!(replay == frame, "{mode:?} filler {filler}: {replay:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn edited_frame_must_fit_the_output_bound() -> Result<()> {
+    let schema = parse_copybook("01 REC PIC X(3).")?;
+    let changed = json!({
+        "raw_b64": raw_b64(b"A", RESERVED)?,
+        "raw_capture": "record+rdw",
+        "fields": {"REC": "ABC"},
+    });
+    let error = copybook_codec::encode_record_with_policy(
+        &schema,
+        &changed,
+        &rdw_options(true, 1, true),
+        copybook_codec::ExecutionPolicy::reviewed(false, 2)?,
+    )
+    .err()
+    .context("expanded frame bypassed the output bound")?;
+    anyhow::ensure!(error.code == ErrorCode::CBKF226_RECORD_BOUND_EXCEEDED);
+    Ok(())
+}
+
+#[test]
+fn edited_frame_requires_an_unambiguous_redefines_view() -> Result<()> {
+    let schema = parse_copybook("01 REC. 05 A PIC X. 05 B REDEFINES A PIC X.")?;
+    let changed = json!({
+        "raw_b64": raw_b64(b"A", RESERVED)?,
+        "raw_capture": "record+rdw",
+        "fields": {"A": "A", "B": "B"},
+    });
+    let error = encode_record(&schema, &changed, &rdw_options(true, 1, true))
+        .err()
+        .context("ambiguous frame edit was silently lost")?;
+    anyhow::ensure!(error.code == ErrorCode::CBKE501_JSON_TYPE_MISMATCH);
+    Ok(())
+}

@@ -89,6 +89,7 @@ fn field_kind_to_arrow(kind: &FieldKind, options: &ArrowOptions) -> Result<DataT
         FieldKind::Alphanum { .. } => Ok(DataType::Utf8),
 
         FieldKind::ZonedDecimal { digits, scale, .. }
+        | FieldKind::BinaryDecimal { digits, scale, .. }
         | FieldKind::PackedDecimal { digits, scale, .. } => {
             Ok(decimal_or_fallback(*digits, *scale))
         }

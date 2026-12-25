@@ -9,6 +9,7 @@
 //! | [`encode_jsonl_to_file`] | JSONL → Binary | Whole file |
 #![allow(clippy::missing_inline_in_public_items)]
 
+use crate::file::dispatch::check_text_payload;
 use crate::options::{
     DecodeOptions, EncodeOptions, ExecutionPolicy, RecordFormat, ZonedEncodingFormat,
 };
@@ -16,7 +17,8 @@ use crate::zoned_overpunch::ZeroSignPolicy;
 use base64::Engine;
 use copybook_core::{Error, ErrorCode, Result, Schema};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::convert::TryFrom;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::Arc;
@@ -211,7 +213,8 @@ fn decode_record_with_scratch_and_raw(
     let record_raw = captured_raw_record(data, raw_data, options.emit_raw, options.format)?;
 
     process_fields_recursive_with_scratch(
-        &schema.fields,
+        DecodeFields::all(&schema.fields),
+        schema,
         data,
         &mut fields_map,
         options,
@@ -277,7 +280,8 @@ fn decode_record_with_raw_data_at_offset(
     let mut encoding_acc = Vec::new();
 
     process_fields_recursive(
-        &schema.fields,
+        DecodeFields::all(&schema.fields),
+        schema,
         data,
         &mut fields_map,
         options,
@@ -304,8 +308,10 @@ fn decode_record_with_raw_data_at_offset(
 ///
 /// Iterates through the schema hierarchy, handling groups, scalars, and
 /// conditional logic (ODO, REDEFINES).
+#[allow(clippy::too_many_arguments)]
 fn process_fields_recursive(
-    fields: &[copybook_core::Field],
+    fields: DecodeFields<'_>,
+    schema: &Schema,
     data: &[u8],
     json_obj: &mut serde_json::Map<String, Value>,
     options: &DecodeOptions,
@@ -313,12 +319,44 @@ fn process_fields_recursive(
     record_index: u64,
     encoding_acc: &mut Vec<(String, ZonedEncodingFormat)>,
 ) -> Result<()> {
+    let filler_groups = process_object_fields(
+        fields,
+        schema,
+        data,
+        json_obj,
+        options,
+        scratch_buffers,
+        record_index,
+        encoding_acc,
+    )?;
+    insert_filler_group_fields(json_obj, filler_groups, encoding_acc);
+    Ok(())
+}
+
+/// Decode the fields of one JSON object, returning the FILLER groups whose
+/// named fields still have to be added to it.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn process_object_fields(
+    scope: DecodeFields<'_>,
+    schema: &Schema,
+    data: &[u8],
+    json_obj: &mut serde_json::Map<String, Value>,
+    options: &DecodeOptions,
+    scratch_buffers: &mut Option<crate::memory::ScratchBuffers>,
+    record_index: u64,
+    encoding_acc: &mut Vec<(String, ZonedEncodingFormat)>,
+) -> Result<Vec<FillerGroupFields>> {
     use copybook_core::FieldKind;
 
-    let total_fields = fields.len();
     let mut deferred_group_views = Vec::new();
+    let mut filler_groups = Vec::new();
+    let fields = scope.fields;
 
-    for (field_index, field) in fields.iter().enumerate() {
+    for field in fields {
+        if !options.emit_filler && is_omitted_filler(field, fields) {
+            continue;
+        }
+
         match (&field.kind, &field.occurs) {
             (_, Some(occurs)) => {
                 process_array_field(
@@ -327,7 +365,8 @@ fn process_fields_recursive(
                     data,
                     json_obj,
                     options,
-                    fields,
+                    scope,
+                    schema,
                     scratch_buffers,
                     record_index,
                     encoding_acc,
@@ -335,10 +374,17 @@ fn process_fields_recursive(
                 .map_err(|error| with_field_identity(error, field))?;
             }
             (FieldKind::Group, None) if field.level > 1 => {
+                let is_flattened_view = is_flattened_group_view(field, fields);
+                if field.redefines_of.is_some() && !is_flattened_view {
+                    // Group-over-group views are not emitted, so their bytes
+                    // must not be able to fail the record either.
+                    continue;
+                }
                 let mut group_obj = serde_json::Map::new();
                 let metadata_start = encoding_acc.len();
                 process_fields_recursive(
-                    &field.children,
+                    scope.group_children(field, options),
+                    schema,
                     data,
                     &mut group_obj,
                     options,
@@ -347,38 +393,52 @@ fn process_fields_recursive(
                     encoding_acc,
                 )
                 .map_err(|error| with_field_identity(error, field))?;
-                if is_scalar_target_group_redefine(field, fields) {
-                    let group_value = Value::Object(group_obj);
-                    if let Value::Object(group_fields) = &group_value {
-                        insert_decoded_group_fields(
-                            json_obj,
-                            group_fields,
-                            &mut encoding_acc[metadata_start..],
-                            options.emit_filler,
-                        );
+                let emit_group_object = options.emit_filler || !is_filler_field(field);
+                if is_flattened_view {
+                    insert_decoded_group_fields(
+                        json_obj,
+                        &group_obj,
+                        &mut encoding_acc[metadata_start..],
+                    );
+                    if emit_group_object {
+                        deferred_group_views.push((json_field_name(field), group_obj));
                     }
-                    deferred_group_views.push((field.name.clone(), group_value));
-                } else if field.redefines_of.is_none() {
-                    insert_decoded_field(json_obj, &field.name, Value::Object(group_obj));
+                } else if emit_group_object {
+                    insert_decoded_field(
+                        json_obj,
+                        &json_field_name(field),
+                        Value::Object(group_obj),
+                    );
+                } else {
+                    filler_groups.push(FillerGroupFields {
+                        fields: group_obj,
+                        metadata: metadata_start..encoding_acc.len(),
+                    });
                 }
             }
             (FieldKind::Group, None) => {
-                process_fields_recursive(
-                    &field.children,
-                    data,
-                    json_obj,
-                    options,
-                    scratch_buffers,
-                    record_index,
-                    encoding_acc,
-                )
-                .map_err(|error| with_field_identity(error, field))?;
+                filler_groups.extend(
+                    process_object_fields(
+                        scope.group_children(field, options),
+                        schema,
+                        data,
+                        json_obj,
+                        options,
+                        scratch_buffers,
+                        record_index,
+                        encoding_acc,
+                    )
+                    .map_err(|error| with_field_identity(error, field))?,
+                );
+            }
+            (FieldKind::Renames { .. }, None) => {
+                let alias = decode_renames_alias(field, fields, data, options)
+                    .map_err(|error| with_field_identity(error, field))?;
+                insert_decoded_field(json_obj, &field.name, alias);
             }
             _ => {
                 process_scalar_field_standard(
                     field,
-                    field_index,
-                    total_fields,
                     data,
                     json_obj,
                     options,
@@ -391,11 +451,31 @@ fn process_fields_recursive(
         }
     }
 
-    for (name, value) in deferred_group_views {
-        insert_decoded_field(json_obj, &name, value);
+    for (name, group_obj) in deferred_group_views {
+        insert_decoded_field(json_obj, &name, Value::Object(group_obj));
     }
 
-    Ok(())
+    Ok(filler_groups)
+}
+
+/// Decoded named fields of a FILLER group.
+///
+/// They join the enclosing JSON object after its own fields, so a field nested
+/// in FILLER never takes the key of a field declared directly in the object.
+struct FillerGroupFields {
+    fields: serde_json::Map<String, Value>,
+    /// The group's entries in the zoned-encoding accumulator.
+    metadata: std::ops::Range<usize>,
+}
+
+fn insert_filler_group_fields(
+    json_obj: &mut serde_json::Map<String, Value>,
+    filler_groups: Vec<FillerGroupFields>,
+    encoding_acc: &mut [(String, ZonedEncodingFormat)],
+) {
+    for group in filler_groups {
+        insert_decoded_group_fields(json_obj, &group.fields, &mut encoding_acc[group.metadata]);
+    }
 }
 
 /// Attach field identity to a decode error that lacks it, as an atomic
@@ -435,7 +515,6 @@ fn insert_decoded_group_fields(
     json_obj: &mut serde_json::Map<String, Value>,
     group_fields: &serde_json::Map<String, Value>,
     encoding_metadata: &mut [(String, ZonedEncodingFormat)],
-    allow_filler_collision: bool,
 ) {
     let mut emitted_keys = Vec::new();
     let mut metadata_used = vec![false; encoding_metadata.len()];
@@ -450,12 +529,8 @@ fn insert_decoded_group_fields(
             continue;
         }
 
-        let emitted_key = if allow_filler_collision {
-            insert_decoded_field_with_key_emitting_filler(json_obj, name, value.clone())
-        } else {
-            insert_decoded_field_with_key(json_obj, name, value.clone())
-        }
-        .unwrap_or_else(|| name.clone());
+        let emitted_key = insert_decoded_field_with_key(json_obj, name, value.clone())
+            .unwrap_or_else(|| name.clone());
         if let Some((metadata_index, (metadata_name, _))) = encoding_metadata
             .iter_mut()
             .enumerate()
@@ -476,30 +551,6 @@ fn insert_decoded_field_with_key(
     name: &str,
     value: Value,
 ) -> Option<String> {
-    insert_decoded_field_with_key_mode(json_obj, name, value, false)
-}
-
-fn insert_decoded_field_with_key_emitting_filler(
-    json_obj: &mut serde_json::Map<String, Value>,
-    name: &str,
-    value: Value,
-) -> Option<String> {
-    insert_decoded_field_with_key_mode(json_obj, name, value, true)
-}
-
-fn insert_decoded_field_with_key_mode(
-    json_obj: &mut serde_json::Map<String, Value>,
-    name: &str,
-    value: Value,
-    allow_filler_collision: bool,
-) -> Option<String> {
-    if !allow_filler_collision
-        && (name.eq_ignore_ascii_case("FILLER") || name.starts_with("_filler_"))
-    {
-        json_obj.insert(name.to_owned(), value);
-        return None;
-    }
-
     match json_obj.entry(name.to_owned()) {
         serde_json::map::Entry::Vacant(entry) => {
             entry.insert(value);
@@ -539,8 +590,10 @@ fn duplicate_name_base(name: &str) -> (&str, bool) {
 
 /// Optimized field processing with scratch buffers for COMP-3 performance
 /// CRITICAL PERFORMANCE OPTIMIZATION - reduces string allocations by 90%+
+#[allow(clippy::too_many_arguments)]
 fn process_fields_recursive_with_scratch(
-    fields: &[copybook_core::Field],
+    fields: DecodeFields<'_>,
+    schema: &Schema,
     data: &[u8],
     json_obj: &mut serde_json::Map<String, Value>,
     options: &DecodeOptions,
@@ -548,12 +601,41 @@ fn process_fields_recursive_with_scratch(
     record_index: u64,
     encoding_acc: &mut Vec<(String, ZonedEncodingFormat)>,
 ) -> Result<()> {
+    let filler_groups = process_object_fields_with_scratch(
+        fields,
+        schema,
+        data,
+        json_obj,
+        options,
+        scratch,
+        record_index,
+        encoding_acc,
+    )?;
+    insert_filler_group_fields(json_obj, filler_groups, encoding_acc);
+    Ok(())
+}
+
+/// Decode the fields of one JSON object, returning the FILLER groups whose
+/// named fields still have to be added to it.
+#[allow(clippy::too_many_arguments)]
+fn process_object_fields_with_scratch(
+    scope: DecodeFields<'_>,
+    schema: &Schema,
+    data: &[u8],
+    json_obj: &mut serde_json::Map<String, Value>,
+    options: &DecodeOptions,
+    scratch: &mut crate::memory::ScratchBuffers,
+    record_index: u64,
+    encoding_acc: &mut Vec<(String, ZonedEncodingFormat)>,
+) -> Result<Vec<FillerGroupFields>> {
     use copybook_core::FieldKind;
 
     let mut deferred_group_views = Vec::new();
+    let mut filler_groups = Vec::new();
+    let fields = scope.fields;
 
     for field in fields {
-        if is_filler_field(field) && !options.emit_filler {
+        if !options.emit_filler && is_omitted_filler(field, fields) {
             continue;
         }
 
@@ -565,17 +647,25 @@ fn process_fields_recursive_with_scratch(
                     data,
                     json_obj,
                     options,
-                    fields,
+                    scope,
+                    schema,
                     scratch,
                     record_index,
                     encoding_acc,
                 )?;
             }
             (FieldKind::Group, None) if field.level > 1 => {
+                let is_flattened_view = is_flattened_group_view(field, fields);
+                if field.redefines_of.is_some() && !is_flattened_view {
+                    // Group-over-group views are not emitted, so their bytes
+                    // must not be able to fail the record either.
+                    continue;
+                }
                 let mut group_obj = serde_json::Map::new();
                 let metadata_start = encoding_acc.len();
                 process_fields_recursive_with_scratch(
-                    &field.children,
+                    scope.group_children(field, options),
+                    schema,
                     data,
                     &mut group_obj,
                     options,
@@ -583,31 +673,44 @@ fn process_fields_recursive_with_scratch(
                     record_index,
                     encoding_acc,
                 )?;
-                if is_scalar_target_group_redefine(field, fields) {
-                    let group_value = Value::Object(group_obj);
-                    if let Value::Object(group_fields) = &group_value {
-                        insert_decoded_group_fields(
-                            json_obj,
-                            group_fields,
-                            &mut encoding_acc[metadata_start..],
-                            options.emit_filler,
-                        );
+                let emit_group_object = options.emit_filler || !is_filler_field(field);
+                if is_flattened_view {
+                    insert_decoded_group_fields(
+                        json_obj,
+                        &group_obj,
+                        &mut encoding_acc[metadata_start..],
+                    );
+                    if emit_group_object {
+                        deferred_group_views.push((json_field_name(field), group_obj));
                     }
-                    deferred_group_views.push((field.name.clone(), group_value));
-                } else if field.redefines_of.is_none() {
-                    insert_decoded_field(json_obj, &field.name, Value::Object(group_obj));
+                } else if emit_group_object {
+                    insert_decoded_field(
+                        json_obj,
+                        &json_field_name(field),
+                        Value::Object(group_obj),
+                    );
+                } else {
+                    filler_groups.push(FillerGroupFields {
+                        fields: group_obj,
+                        metadata: metadata_start..encoding_acc.len(),
+                    });
                 }
             }
             (FieldKind::Group, None) => {
-                process_fields_recursive_with_scratch(
-                    &field.children,
+                filler_groups.extend(process_object_fields_with_scratch(
+                    scope.group_children(field, options),
+                    schema,
                     data,
                     json_obj,
                     options,
                     scratch,
                     record_index,
                     encoding_acc,
-                )?;
+                )?);
+            }
+            (FieldKind::Renames { .. }, None) => {
+                let alias = decode_renames_alias(field, fields, data, options)?;
+                insert_decoded_field(json_obj, &field.name, alias);
             }
             _ => {
                 process_scalar_field_with_scratch(
@@ -623,19 +726,17 @@ fn process_fields_recursive_with_scratch(
         }
     }
 
-    for (name, value) in deferred_group_views {
-        insert_decoded_field(json_obj, &name, value);
+    for (name, group_obj) in deferred_group_views {
+        insert_decoded_field(json_obj, &name, Value::Object(group_obj));
     }
 
-    Ok(())
+    Ok(filler_groups)
 }
 
 /// Process a single scalar field using the standard (non-scratch) decode path.
 ///
 /// # Arguments
 /// * `field` - The scalar field metadata
-/// * `field_index` - Index of the current field in its parent group
-/// * `total_fields` - Total number of sibling fields
 /// * `data` - The raw record data bytes
 /// * `json_obj` - The JSON map to populate
 /// * `options` - Decoding configuration
@@ -643,8 +744,6 @@ fn process_fields_recursive_with_scratch(
 #[allow(clippy::too_many_arguments)]
 fn process_scalar_field_standard(
     field: &copybook_core::Field,
-    field_index: usize,
-    total_fields: usize,
     data: &[u8],
     json_obj: &mut serde_json::Map<String, Value>,
     options: &DecodeOptions,
@@ -652,54 +751,7 @@ fn process_scalar_field_standard(
     record_index: u64,
     encoding_acc: &mut Vec<(String, ZonedEncodingFormat)>,
 ) -> Result<()> {
-    // Special handling for RENAMES fields - they use resolved metadata, not field offset/len
-    if matches!(field.kind, copybook_core::FieldKind::Renames { .. }) {
-        let Some(resolved) = &field.resolved_renames else {
-            return Err(Error::new(
-                ErrorCode::CBKD101_INVALID_FIELD_TYPE,
-                format!(
-                    "RENAMES field '{name}' has no resolved metadata",
-                    name = field.name
-                ),
-            ));
-        };
-
-        let alias_start = resolved.offset as usize;
-        let alias_end = alias_start + resolved.length as usize;
-
-        if alias_end > data.len() {
-            return Err(Error::new(
-                ErrorCode::CBKD301_RECORD_TOO_SHORT,
-                format!(
-                    "RENAMES field '{name}' at offset {offset} with length {length} exceeds data length {data_len}",
-                    name = field.name,
-                    offset = resolved.offset,
-                    length = resolved.length,
-                    data_len = data.len()
-                ),
-            ));
-        }
-
-        let alias_data = &data[alias_start..alias_end];
-        let text = crate::charset::ebcdic_to_utf8(
-            alias_data,
-            options.codepage,
-            options.on_decode_unmappable,
-        )?;
-        insert_decoded_field(json_obj, &field.name, Value::String(text));
-        return Ok(());
-    }
-
     let field_start = field.offset as usize;
-    let mut field_end = field_start + field.len as usize;
-
-    if options.format.is_variable()
-        && field_index + 1 == total_fields
-        && matches!(field.kind, copybook_core::FieldKind::Alphanum { .. })
-        && data.len() > field_end
-    {
-        field_end = data.len();
-    }
 
     if field_start > data.len() {
         return Err(Error::new(
@@ -711,7 +763,7 @@ fn process_scalar_field_standard(
         ));
     }
 
-    field_end = field_end.min(data.len());
+    let field_end = data.len().min(field_start + field.len as usize);
 
     if field_start >= field_end {
         return Ok(());
@@ -721,22 +773,19 @@ fn process_scalar_field_standard(
     let value = decode_scalar_field_value_standard(field, field_data, options, scratch_buffers)
         .map_err(|error| add_zoned_overflow_context(error, field, record_index))?;
 
-    let emitted_key = if options.emit_filler {
-        insert_decoded_field_with_key_emitting_filler(json_obj, &field.name, value)
-    } else {
-        insert_decoded_field_with_key(json_obj, &field.name, value)
-    };
+    let name = json_field_name(field);
+    let emitted_key = insert_decoded_field_with_key(json_obj, &name, value);
 
     // Metadata must follow the key emitted by collision-aware insertion.
     if options.preserve_zoned_encoding {
-        let metadata_key = emitted_key.as_deref().unwrap_or(&field.name);
+        let metadata_key = emitted_key.as_deref().unwrap_or(&name);
         collect_zoned_encoding_info(field, metadata_key, field_data, options, encoding_acc);
     }
 
     // Emit field-level raw bytes when RawMode::Field is active
     if matches!(options.emit_raw, crate::options::RawMode::Field) {
         let raw_key = emitted_key.map_or_else(
-            || format!("{}_raw_b64", field.name),
+            || format!("{}_raw_b64", json_field_name(field)),
             |key| format!("{key}_raw_b64"),
         );
         let raw_b64 = base64::engine::general_purpose::STANDARD.encode(field_data);
@@ -759,44 +808,6 @@ fn process_scalar_field_with_scratch(
     record_index: u64,
     encoding_acc: &mut Vec<(String, ZonedEncodingFormat)>,
 ) -> Result<()> {
-    // Special handling for RENAMES fields - they use resolved metadata, not field offset/len
-    if matches!(field.kind, copybook_core::FieldKind::Renames { .. }) {
-        let Some(resolved) = &field.resolved_renames else {
-            return Err(Error::new(
-                ErrorCode::CBKD101_INVALID_FIELD_TYPE,
-                format!(
-                    "RENAMES field '{name}' has no resolved metadata",
-                    name = field.name
-                ),
-            ));
-        };
-
-        let alias_start = resolved.offset as usize;
-        let alias_end = alias_start + resolved.length as usize;
-
-        if alias_end > data.len() {
-            return Err(Error::new(
-                ErrorCode::CBKD301_RECORD_TOO_SHORT,
-                format!(
-                    "RENAMES field '{name}' at offset {offset} with length {length} exceeds data length {data_len}",
-                    name = field.name,
-                    offset = resolved.offset,
-                    length = resolved.length,
-                    data_len = data.len()
-                ),
-            ));
-        }
-
-        let alias_data = &data[alias_start..alias_end];
-        let text = crate::charset::ebcdic_to_utf8(
-            alias_data,
-            options.codepage,
-            options.on_decode_unmappable,
-        )?;
-        insert_decoded_field(json_obj, &field.name, Value::String(text));
-        return Ok(());
-    }
-
     let field_start = field.offset as usize;
     let mut field_end = field_start + field.len as usize;
 
@@ -835,22 +846,19 @@ fn process_scalar_field_with_scratch(
     let value = decode_scalar_field_value_with_scratch(field, field_data, options, scratch)
         .map_err(|error| add_zoned_overflow_context(error, field, record_index))?;
 
-    let emitted_key = if options.emit_filler {
-        insert_decoded_field_with_key_emitting_filler(json_obj, &field.name, value)
-    } else {
-        insert_decoded_field_with_key(json_obj, &field.name, value)
-    };
+    let name = json_field_name(field);
+    let emitted_key = insert_decoded_field_with_key(json_obj, &name, value);
 
     // Metadata must follow the key emitted by collision-aware insertion.
     if options.preserve_zoned_encoding {
-        let metadata_key = emitted_key.as_deref().unwrap_or(&field.name);
+        let metadata_key = emitted_key.as_deref().unwrap_or(&name);
         collect_zoned_encoding_info(field, metadata_key, field_data, options, encoding_acc);
     }
 
     // Emit field-level raw bytes when RawMode::Field is active
     if matches!(options.emit_raw, crate::options::RawMode::Field) {
         let raw_key = emitted_key.map_or_else(
-            || format!("{}_raw_b64", field.name),
+            || format!("{}_raw_b64", json_field_name(field)),
             |key| format!("{key}_raw_b64"),
         );
         let raw_b64 = base64::engine::general_purpose::STANDARD.encode(field_data);
@@ -884,7 +892,8 @@ fn process_array_field(
     data: &[u8],
     json_obj: &mut serde_json::Map<String, Value>,
     options: &DecodeOptions,
-    all_fields: &[copybook_core::Field],
+    siblings: DecodeFields<'_>,
+    schema: &Schema,
     scratch_buffers: &mut Option<crate::memory::ScratchBuffers>,
     record_index: u64,
     encoding_acc: &mut Vec<(String, ZonedEncodingFormat)>,
@@ -896,7 +905,8 @@ fn process_array_field(
         occurs,
         data,
         options,
-        all_fields,
+        siblings.fields,
+        schema,
         &mut ArrayScratch::Optional(scratch_buffers),
         record_index,
     )?;
@@ -916,7 +926,9 @@ fn process_array_field(
                 total_array_size,
                 data.len().saturating_sub(array_start)
             ),
-        ));
+        )
+        .with_field(field.path.clone())
+        .with_offset(first_missing_element_offset(field, data.len())));
     }
 
     // Collect this array's metadata separately so its final collision-aware
@@ -945,7 +957,8 @@ fn process_array_field(
                 let adjusted_children =
                     adjust_field_offsets(&field.children, element_base_offset, field.offset);
                 process_fields_recursive(
-                    &adjusted_children,
+                    DecodeFields::uncovered(&adjusted_children, siblings.covered_end),
+                    schema,
                     data,
                     &mut element_obj,
                     options,
@@ -969,7 +982,12 @@ fn process_array_field(
                     options,
                     scratch_buffers,
                 )
-                .map_err(|error| add_zoned_overflow_context(error, field, record_index))?;
+                .map_err(|error| {
+                    // Anchor the failure to this element, not to the array start.
+                    add_zoned_overflow_context(error, field, record_index)
+                        .with_field(field.path.clone())
+                        .with_offset(element_start as u64)
+                })?;
                 if options.preserve_zoned_encoding {
                     collect_array_zoned_encoding_info(field, element_data, options, encoding_acc);
                 }
@@ -999,7 +1017,8 @@ fn process_array_field_with_scratch(
     data: &[u8],
     json_obj: &mut serde_json::Map<String, Value>,
     options: &DecodeOptions,
-    all_fields: &[copybook_core::Field],
+    siblings: DecodeFields<'_>,
+    schema: &Schema,
     scratch: &mut crate::memory::ScratchBuffers,
     record_index: u64,
     encoding_acc: &mut Vec<(String, ZonedEncodingFormat)>,
@@ -1012,7 +1031,8 @@ fn process_array_field_with_scratch(
         occurs,
         data,
         options,
-        all_fields,
+        siblings.fields,
+        schema,
         &mut ArrayScratch::Direct(scratch),
         record_index,
     )?;
@@ -1031,9 +1051,11 @@ fn process_array_field_with_scratch(
                 count,
                 array_start,
                 total_array_size,
-                data.len() - array_start
+                data.len().saturating_sub(array_start)
             ),
-        ));
+        )
+        .with_field(field.path.clone())
+        .with_offset(first_missing_element_offset(field, data.len())));
     }
 
     let array_metadata_start = encoding_acc.len();
@@ -1064,7 +1086,8 @@ fn process_array_field_with_scratch(
                     adjust_field_offsets(&field.children, element_offset_u32, field.offset);
 
                 process_fields_recursive_with_scratch(
-                    &adjusted_children,
+                    DecodeFields::uncovered(&adjusted_children, siblings.covered_end),
+                    schema,
                     data,
                     &mut group_obj,
                     options,
@@ -1105,18 +1128,29 @@ fn process_array_field_with_scratch(
     Ok(())
 }
 
-/// Find and read the value of a counter field for ODO arrays
+/// Record-relative offset of the first array element that a payload of
+/// `available` bytes does not hold in full.
+fn first_missing_element_offset(field: &copybook_core::Field, available: usize) -> u64 {
+    let start = u64::from(field.offset);
+    let present = (available as u64).saturating_sub(start);
+    let partial = present.checked_rem(u64::from(field.len)).unwrap_or(0);
+    start + present - partial
+}
+
+/// Scratch storage available while an array's element count is resolved
 enum ArrayScratch<'a> {
     Optional(&'a mut Option<crate::memory::ScratchBuffers>),
     Direct(&'a mut crate::memory::ScratchBuffers),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_array_count(
     field: &copybook_core::Field,
     occurs: &copybook_core::Occurs,
     data: &[u8],
     options: &DecodeOptions,
-    all_fields: &[copybook_core::Field],
+    siblings: &[copybook_core::Field],
+    schema: &Schema,
     scratch: &mut ArrayScratch<'_>,
     record_index: u64,
 ) -> Result<u32> {
@@ -1133,15 +1167,17 @@ fn resolve_array_count(
                 }
                 ArrayScratch::Direct(value) => value,
             };
-            let counter_value = find_and_read_counter_field(
+            let counter_field =
+                find_counter_field(counter_path, &field.path, siblings, &schema.fields)?;
+            let counter_value = read_counter_field(
+                counter_field,
                 counter_path,
-                all_fields,
                 data,
                 options,
                 scratch,
                 record_index,
-            )?;
-            let counter_field = find_field_by_path(all_fields, counter_path)?;
+            )
+            .map_err(|error| with_field_identity(error, counter_field))?;
             let validation_context = crate::odo_redefines::OdoValidationContext {
                 field_path: field.path.clone(),
                 counter_path: counter_path.clone(),
@@ -1164,19 +1200,40 @@ fn resolve_array_count(
     }
 }
 
-/// Find and read the value of a counter field for ODO arrays
-fn find_and_read_counter_field(
+/// Find the counter of an ODO array in the group nearest to the array.
+///
+/// The counter may be declared in any enclosing group or elsewhere in the
+/// record. Core rejects ODO inside OCCURS, so record offsets need no rebasing.
+fn find_counter_field<'a>(
     counter_path: &str,
-    all_fields: &[copybook_core::Field],
+    array_path: &str,
+    siblings: &'a [copybook_core::Field],
+    record_fields: &'a [copybook_core::Field],
+) -> Result<&'a copybook_core::Field> {
+    if let Ok(counter) = find_field_by_path(siblings, counter_path) {
+        return Ok(counter);
+    }
+    let mut enclosing_path = array_path;
+    while let Some((parent_path, _)) = enclosing_path.rsplit_once('.') {
+        if let Ok(parent) = find_field_by_path(record_fields, parent_path)
+            && let Ok(counter) = find_field_by_path(&parent.children, counter_path)
+        {
+            return Ok(counter);
+        }
+        enclosing_path = parent_path;
+    }
+    find_field_by_path(record_fields, counter_path)
+}
+
+/// Read the value of a counter field for ODO arrays
+fn read_counter_field(
+    counter_field: &copybook_core::Field,
+    counter_path: &str,
     data: &[u8],
     options: &DecodeOptions,
     scratch: &mut crate::memory::ScratchBuffers,
     record_index: u64,
 ) -> Result<u32> {
-    // Find the counter field by path
-    let counter_field = find_field_by_path(all_fields, counter_path)?;
-
-    // Read the counter field value
     let field_start = counter_field.offset as usize;
     let field_end = field_start + counter_field.len as usize;
 
@@ -1300,6 +1357,10 @@ fn adjust_field_offsets(
         .iter()
         .map(|field| {
             let mut adjusted_field = field.clone();
+            // Rebasing must not change the offset a FILLER key is named after.
+            if let Cow::Owned(name) = json_field_name(field) {
+                adjusted_field.name = name;
+            }
             let relative_offset = field.offset.saturating_sub(source_base_offset);
             adjusted_field.offset = base_offset.saturating_add(relative_offset);
             if !adjusted_field.children.is_empty() {
@@ -1315,6 +1376,199 @@ fn adjust_field_offsets(
 #[inline]
 fn is_filler_field(field: &copybook_core::Field) -> bool {
     field.name.eq_ignore_ascii_case("FILLER") || field.name.starts_with("_filler_")
+}
+
+/// Whether the parser left the field without a name of its own.
+fn has_placeholder_name(field: &copybook_core::Field) -> bool {
+    field.name.eq_ignore_ascii_case("FILLER")
+        || (field.name.starts_with("_filler_0")
+            && duplicate_name_base(&field.name).0 == "_filler_0")
+}
+
+/// The JSON key of a field: its name, or `_filler_<offset>` for a FILLER item.
+fn json_field_name(field: &copybook_core::Field) -> Cow<'_, str> {
+    if has_placeholder_name(field) {
+        Cow::Owned(format!("_filler_{:08}", field.offset))
+    } else {
+        Cow::Borrowed(&field.name)
+    }
+}
+
+/// Whether the field is FILLER and nothing inside it has a name either.
+fn is_unnamed_storage(field: &copybook_core::Field) -> bool {
+    is_filler_field(field)
+        && field.children.iter().all(|child| {
+            matches!(child.kind, copybook_core::FieldKind::Condition { .. })
+                || is_unnamed_storage(child)
+        })
+}
+
+/// Compare whole spans, including tables. Two u32 factors and an offset fit
+/// in u64 even for a programmatic schema larger than the address space.
+pub(crate) fn storage_end(field: &copybook_core::Field) -> u64 {
+    let count = match field.occurs {
+        Some(copybook_core::Occurs::Fixed { count }) => count,
+        Some(copybook_core::Occurs::ODO { max, .. }) => max,
+        None => 1,
+    };
+    u64::from(field.offset) + u64::from(field.len) * u64::from(count)
+}
+
+/// A projected owner cannot stand in for the bytes it no longer describes.
+fn filler_owner<'a>(
+    view: &copybook_core::Field,
+    siblings: &'a [copybook_core::Field],
+) -> Option<&'a copybook_core::Field> {
+    if view.redefines_of.is_none() || !is_filler_field(view) {
+        return None;
+    }
+    siblings.iter().find(|owner| {
+        owner.redefines_of.is_none()
+            && shares_redefined_storage(owner, view)
+            && !is_trimmed_group(owner)
+    })
+}
+
+/// Skip a named FILLER view only when the owner covers its entire extent.
+fn is_omitted_filler(field: &copybook_core::Field, siblings: &[copybook_core::Field]) -> bool {
+    is_unnamed_storage(field)
+        || filler_owner(field, siblings)
+            .is_some_and(|owner| storage_end(owner) >= storage_end(field))
+}
+
+/// A group can straddle the end of the storage already decoded through a
+/// FILLER view's owner. Carry that boundary into nested groups without
+/// copying or changing the schema.
+#[derive(Clone, Copy)]
+struct DecodeFields<'a> {
+    fields: &'a [copybook_core::Field],
+    covered_end: Option<u64>,
+}
+
+impl<'a> DecodeFields<'a> {
+    fn all(fields: &'a [copybook_core::Field]) -> Self {
+        Self {
+            fields,
+            covered_end: None,
+        }
+    }
+
+    fn group_children(self, field: &'a copybook_core::Field, options: &DecodeOptions) -> Self {
+        if options.emit_filler {
+            return Self::all(&field.children);
+        }
+        let covered_end = self
+            .covered_end
+            .max(filler_owner(field, self.fields).map(storage_end));
+        Self::uncovered(&field.children, covered_end)
+    }
+
+    fn uncovered(mut fields: &'a [copybook_core::Field], covered_end: Option<u64>) -> Self {
+        if let Some(end) = covered_end {
+            // Covered bytes need not fit the alternative picture. Leave any
+            // spanning field intact so encode can verify its shared prefix.
+            while let Some((child, rest)) = fields.split_first()
+                && storage_end(child) <= end
+            {
+                fields = rest;
+            }
+        }
+        Self {
+            fields,
+            covered_end,
+        }
+    }
+}
+
+/// Where the storage redefined by `view` starts. SYNCHRONIZED can place the view
+/// itself later.
+fn redefined_offset(view: &copybook_core::Field) -> u32 {
+    view.offset
+        .saturating_sub(view.sync_padding.map_or(0, u32::from))
+}
+
+/// Whether the REDEFINES item `view` covers the same storage as its sibling
+/// `other`: the field it redefines, or another view of that field.
+fn shares_redefined_storage(other: &copybook_core::Field, view: &copybook_core::Field) -> bool {
+    use copybook_core::FieldKind;
+
+    let start = redefined_offset(view);
+    !matches!(
+        other.kind,
+        FieldKind::Condition { .. } | FieldKind::Renames { .. }
+    ) && (other.offset == start || other.redefines_of.is_some() && redefined_offset(other) == start)
+}
+
+/// Decode a level-66 alias as text.
+///
+/// The alias is `null` when it covers packed, binary or floating-point storage,
+/// whose bytes are not characters; the aliased fields carry those values.
+fn decode_renames_alias(
+    field: &copybook_core::Field,
+    siblings: &[copybook_core::Field],
+    data: &[u8],
+    options: &DecodeOptions,
+) -> Result<Value> {
+    let Some(resolved) = &field.resolved_renames else {
+        return Err(Error::new(
+            ErrorCode::CBKD101_INVALID_FIELD_TYPE,
+            format!(
+                "RENAMES field '{name}' has no resolved metadata",
+                name = field.name
+            ),
+        ));
+    };
+
+    let alias_start = resolved.offset as usize;
+    let alias_end = alias_start + resolved.length as usize;
+    let alias_data = data.get(alias_start..alias_end).ok_or_else(|| {
+        Error::new(
+            ErrorCode::CBKD301_RECORD_TOO_SHORT,
+            format!(
+                "RENAMES field '{name}' at offset {offset} with length {length} exceeds data length {data_len}",
+                name = field.name,
+                offset = resolved.offset,
+                length = resolved.length,
+                data_len = data.len()
+            ),
+        )
+    })?;
+
+    if alias_covers_non_text(siblings, resolved, false) {
+        return Ok(Value::Null);
+    }
+    crate::charset::ebcdic_to_utf8(alias_data, options.codepage, options.on_decode_unmappable)
+        .map(Value::String)
+}
+
+/// Whether a member of the alias holds storage that is not DISPLAY text.
+fn alias_covers_non_text(
+    fields: &[copybook_core::Field],
+    alias: &copybook_core::schema::ResolvedRenames,
+    inside_member: bool,
+) -> bool {
+    use copybook_core::FieldKind;
+
+    let alias_end = alias.offset.saturating_add(alias.length);
+    fields.iter().any(|field| {
+        // FILLER items can share a path, so a member must also lie in the range.
+        let is_member = inside_member
+            || ((alias.offset..alias_end).contains(&field.offset)
+                && alias.members.contains(&field.path));
+        match field.kind {
+            FieldKind::Group => alias_covers_non_text(&field.children, alias, is_member),
+            FieldKind::PackedDecimal { .. }
+            | FieldKind::BinaryInt { .. }
+            | FieldKind::BinaryDecimal { .. }
+            | FieldKind::FloatSingle
+            | FieldKind::FloatDouble => is_member,
+            FieldKind::Alphanum { .. }
+            | FieldKind::ZonedDecimal { .. }
+            | FieldKind::EditedNumeric { .. }
+            | FieldKind::Condition { .. }
+            | FieldKind::Renames { .. } => false,
+        }
+    })
 }
 
 /// Collect zoned encoding format info for a field when preservation is enabled.
@@ -1348,32 +1602,40 @@ fn collect_zoned_encoding_info(
 /// Convert a numeric string to a JSON value respecting [`JsonNumberMode`].
 ///
 /// In `Lossless` mode the decimal string is returned as-is (`Value::String`).
-/// In `Native` mode the string is parsed to the narrowest JSON number type
-/// (i64 → u64 → f64), falling back to string if parsing fails.
+/// In `Native` mode the string becomes a JSON number when every JSON reader
+/// gets the exact value back from an IEEE 754 double. Otherwise it is kept.
 fn numeric_string_to_value(s: String, options: &DecodeOptions) -> Value {
     use crate::options::JsonNumberMode;
-    match options.json_number_mode {
-        JsonNumberMode::Lossless => Value::String(s),
-        JsonNumberMode::Native => {
-            // Try integer first (no decimal point and no exponent)
-            if !s.contains('.') && !s.contains('e') && !s.contains('E') {
-                if let Ok(n) = s.parse::<i64>() {
-                    return Value::Number(serde_json::Number::from(n));
-                }
-                if let Ok(n) = s.parse::<u64>() {
-                    return Value::Number(serde_json::Number::from(n));
-                }
-            }
-            // Fall back to f64
-            if let Ok(f) = s.parse::<f64>()
-                && let Some(n) = serde_json::Number::from_f64(f)
-            {
-                return Value::Number(n);
-            }
-            // Unparseable → keep as string
-            Value::String(s)
-        }
+
+    let number = match options.json_number_mode {
+        JsonNumberMode::Lossless => None,
+        JsonNumberMode::Native => exact_json_number(&s),
+    };
+    number.map_or_else(|| Value::String(s), Value::Number)
+}
+
+/// Convert a decimal string to a JSON number, or `None` when a double would
+/// round it or its magnitude is above 2^53.
+fn exact_json_number(decimal: &str) -> Option<serde_json::Number> {
+    /// Most digits that a double always preserves, plus the decimal point.
+    const EXACT_DECIMAL_LEN: usize = f64::DIGITS as usize + 1;
+    const MAX_EXACT_INTEGER: u64 = 1 << f64::MANTISSA_DIGITS;
+
+    if !decimal.contains('.') {
+        return decimal
+            .parse::<i64>()
+            .ok()
+            .filter(|integer| integer.unsigned_abs() <= MAX_EXACT_INTEGER)
+            .map(serde_json::Number::from);
     }
+
+    let float = decimal.parse::<f64>().ok()?;
+    #[allow(clippy::cast_precision_loss)] // 2^53 is exact
+    let in_range = float.abs() <= MAX_EXACT_INTEGER as f64;
+    // `f64` displays the shortest decimal that identifies it.
+    let is_exact = decimal.len() <= EXACT_DECIMAL_LEN
+        || float.to_string() == decimal.trim_end_matches('0').trim_end_matches('.');
+    serde_json::Number::from_f64(float).filter(|_| in_range && is_exact)
 }
 
 /// Decode a scalar field value from raw data (standard path)
@@ -1455,6 +1717,16 @@ fn decode_scalar_field_value_standard(
                     options,
                 ))
             }
+        }
+        FieldKind::BinaryDecimal {
+            bits,
+            digits,
+            scale,
+            signed,
+        } => {
+            let decimal =
+                crate::numeric::decode_binary_decimal(field_data, *bits, *digits, *scale, *signed)?;
+            Ok(numeric_string_to_value(decimal.to_string(), options))
         }
         FieldKind::BinaryInt { bits, signed } => {
             let int_value = crate::numeric::decode_binary_int(field_data, *bits, *signed)?;
@@ -1593,21 +1865,65 @@ fn decode_scalar_field_value_standard(
     }
 }
 
-/// Identify group views that redefine a scalar field.
+/// Whether a redefining group contributes its fields to the enclosing object.
 ///
-/// These views are emitted both as flattened child fields and as a named group
-/// object. Group-over-group redefines retain their existing skip behavior.
-fn is_scalar_target_group_redefine(
+/// A group view of another group is left out of the JSON, because the redefined
+/// group already carries its bytes. That does not hold when a projection left
+/// out the redefined group, which the parser requires to be a sibling, or kept
+/// only part of it.
+fn is_flattened_group_view(
     field: &copybook_core::Field,
     sibling_fields: &[copybook_core::Field],
 ) -> bool {
-    let Some(target_path) = field.redefines_of.as_deref() else {
+    let Some(target) = field.redefines_of.as_deref() else {
         return false;
     };
 
     matches!(field.kind, copybook_core::FieldKind::Group)
-        && find_field_by_path(sibling_fields, target_path)
-            .is_ok_and(|target| !matches!(target.kind, copybook_core::FieldKind::Group))
+        && !sibling_fields.iter().any(|sibling| {
+            (sibling.path == target || sibling.name == target)
+                && matches!(sibling.kind, copybook_core::FieldKind::Group)
+                && !is_trimmed_group(sibling)
+                && (!is_filler_field(field) || storage_end(sibling) >= storage_end(field))
+        })
+}
+
+/// Whether a projection removed fields that hold some of the bytes of `field`.
+///
+/// Layout leaves bytes of a group without a field only as SYNCHRONIZED slack.
+/// Slack at the end of a table element is not recorded, so fewer than 8 missing
+/// bytes there count as slack.
+fn is_trimmed_group(field: &copybook_core::Field) -> bool {
+    use copybook_core::FieldKind;
+
+    if !matches!(field.kind, FieldKind::Group) {
+        return false;
+    }
+
+    let mut covered_end = u64::from(field.offset);
+    for child in &field.children {
+        if matches!(
+            child.kind,
+            FieldKind::Condition { .. } | FieldKind::Renames { .. }
+        ) {
+            continue;
+        }
+        if u64::from(redefined_offset(child)) > covered_end || is_trimmed_group(child) {
+            return true;
+        }
+        covered_end = covered_end.max(storage_end(child));
+    }
+
+    let trailing_slack = if field.occurs.is_some() && contains_synchronized(field) {
+        7
+    } else {
+        0
+    };
+    covered_end.saturating_add(trailing_slack) < u64::from(field.offset) + u64::from(field.len)
+}
+
+fn contains_synchronized(field: &copybook_core::Field) -> bool {
+    field.synchronized || field.children.iter().any(contains_synchronized)
 }
 
 /// Decode a scalar field value using shared scratch buffers
@@ -1662,6 +1978,16 @@ fn decode_scalar_field_value_with_scratch(
                 )?;
                 Ok(numeric_string_to_value(decimal_str, options))
             }
+        }
+        FieldKind::BinaryDecimal {
+            bits,
+            digits,
+            scale,
+            signed,
+        } => {
+            let decimal =
+                crate::numeric::decode_binary_decimal(field_data, *bits, *digits, *scale, *signed)?;
+            Ok(numeric_string_to_value(decimal.to_string(), options))
         }
         FieldKind::BinaryInt { bits, signed } => {
             let int_value = crate::numeric::decode_binary_int(field_data, *bits, *signed)?;
@@ -1883,10 +2209,6 @@ fn encode_record_impl(
         return Ok(framed);
     }
 
-    // No raw data or not using raw - encode from fields
-    validate_lib_api_redefines_encoding(schema, fields_value, options)?;
-    validate_lib_api_odo_encoding(schema, fields_value, options)?;
-
     match options.format {
         RecordFormat::Fixed => {
             let payload = encode_fields_to_bytes(schema, fields_value, encoding_metadata, options)?;
@@ -1919,6 +2241,7 @@ fn encode_record_impl(
             let mut payload =
                 encode_fields_to_bytes(schema, fields_value, encoding_metadata, options)?;
             policy.check_encoded_payload(payload.len(), options.format, record_index)?;
+            check_text_payload(&payload, options.text_terminator)?;
             payload.extend_from_slice(options.text_terminator.as_bytes());
             Ok(payload)
         }
@@ -1966,16 +2289,12 @@ fn encode_raw_replay(
             )
         })?;
 
-    // Logical payload length governs the reviewed bound, independent of
-    // framing: bare `Record` captures replay the bytes as the payload, while
-    // `RecordRDW` captures carry a header the replay validators parse.
-    // The parse calls below re-validate header consistency; they cannot
-    // disagree with the replay below because both read the same bytes.
+    // RDW may rebuild a changed frame. Measure its emitted payload below.
     let payload_len = match (options.format, capture) {
-        (RecordFormat::Fixed | RecordFormat::Text, _)
-        | (RecordFormat::RDW | RecordFormat::Vb, Some(RawCapture::Record)) => raw_data.len(),
-        (RecordFormat::RDW, _) => parse_raw_rdw_frame(&raw_data)?.1.len(),
-        (RecordFormat::Vb, _) => parse_vb_raw_rdw_frame(&raw_data)?.1.len(),
+        (RecordFormat::Vb, None | Some(RawCapture::RecordRdw)) => {
+            parse_vb_raw_rdw_frame(&raw_data)?.1.len()
+        }
+        _ => raw_data.len(),
     };
 
     // Fixed-width replay refuses short tails and overlong captures: only
@@ -2008,18 +2327,23 @@ fn encode_raw_replay(
                     "raw_capture 'record+rdw' conflicts with text record format",
                 ));
             }
+            check_text_payload(&raw_data, options.text_terminator)?;
             let mut framed = raw_data;
             framed.extend_from_slice(options.text_terminator.as_bytes());
             Ok(framed)
         }
-        RecordFormat::RDW => encode_rdw_raw_replay(
-            raw_data,
-            capture,
-            fields,
-            schema,
-            encoding_metadata,
-            options,
-        ),
+        RecordFormat::RDW => {
+            let frame = encode_rdw_raw_replay(
+                raw_data,
+                capture,
+                fields,
+                schema,
+                encoding_metadata,
+                options,
+            )?;
+            let len = frame.len().saturating_sub(crate::record::RDW_HEADER_LEN);
+            return Ok(Some((frame, len)));
+        }
         RecordFormat::Vb => encode_vb_raw_replay(raw_data, capture),
     }
     .map(|framed| Some((framed, payload_len)))
@@ -2127,116 +2451,182 @@ fn encode_rdw_raw_replay(
     // Validate framing before field encoding so a malformed raw frame cannot
     // be masked by an unrelated field error.
     let (reserved, raw_payload) = parse_raw_rdw_frame(&raw_data)?;
-    let field_payload = encode_fields_to_bytes(schema, fields, encoding_metadata, options)?;
-    if field_payload == raw_payload {
+    if captured_fields_match(schema, raw_payload, fields, options) {
         return Ok(raw_data);
     }
+    let field_payload = encode_fields_to_bytes(schema, fields, encoding_metadata, options)?;
     Ok(crate::record::RDWRecord::try_with_reserved(field_payload, reserved)?.as_bytes())
 }
 
-/// Validate REDEFINES encoding constraints for direct `lib_api` encoding.
-fn validate_lib_api_redefines_encoding(
+/// Comparing re-encoded bytes would treat omitted FILLER, padding, and
+/// alternative numeric encodings as edits. Compare the decoded values instead.
+/// The envelope carries neither the FILLER switch nor the JSON number mode.
+fn captured_fields_match(
     schema: &Schema,
-    json_value: &Value,
+    payload: &[u8],
+    fields: &Value,
     options: &EncodeOptions,
+) -> bool {
+    use crate::options::JsonNumberMode;
+
+    let mut decode = DecodeOptions::new()
+        .with_format(RecordFormat::RDW)
+        .with_codepage(options.codepage)
+        .with_preferred_zoned_encoding(options.preferred_zoned_encoding)
+        .with_float_format(options.float_format);
+    for emit_filler in [false, true] {
+        decode.emit_filler = emit_filler;
+        for mode in [JsonNumberMode::Lossless, JsonNumberMode::Native] {
+            decode.json_number_mode = mode;
+            if decode_record(schema, payload, &decode)
+                .is_ok_and(|record| record.get("fields") == Some(fields))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Require exactly one supplied view for every REDEFINES cluster (NORMATIVE).
+///
+/// Clusters are checked in the JSON object that holds their views, so repeated
+/// elements and same-named fields elsewhere do not count as competing views. A
+/// cluster inside a view that is not supplied has nothing to encode.
+fn validate_redefines_views(
+    fields: &[copybook_core::Field],
+    scope: &JsonScope<'_>,
+    occurrence_shift: usize,
 ) -> Result<()> {
-    let redefines_context = crate::odo_redefines::build_redefines_context(schema, json_value);
+    if !fields.iter().any(contains_redefines) {
+        return Ok(());
+    }
 
-    for (cluster_path, non_null_views) in &redefines_context.cluster_views {
-        let field_path = non_null_views
-            .first()
-            .cloned()
-            .unwrap_or_else(|| cluster_path.clone());
+    for views in redefines_clusters(fields) {
+        let supplied = scope.supplied_views(&views);
+        // A longer FILLER may be the only source of the trailing bytes. The
+        // encoder verifies the shared prefix before accepting this pair.
+        if let [owner, view] = supplied.as_slice()
+            && is_filler_extension(owner, view)
+        {
+            continue;
+        }
+        let supplied: Vec<&str> = supplied.iter().map(|view| view.path.as_str()).collect();
+        if let Some(owner) = views.first() {
+            crate::odo_redefines::require_single_redefines_view(
+                &owner.path,
+                &supplied,
+                shifted_field_offset(owner, occurrence_shift)?,
+            )?;
+        }
+    }
 
-        let byte_offset = non_null_views
-            .iter()
-            .find_map(|view| schema.find_field(view).map(|field| u64::from(field.offset)))
-            .or_else(|| {
-                schema
-                    .find_field(cluster_path)
-                    .map(|field| u64::from(field.offset))
-            })
-            .unwrap_or(0);
-
-        crate::odo_redefines::validate_redefines_encoding(
-            &redefines_context,
-            cluster_path,
-            &field_path,
-            json_value,
-            options.use_raw,
-            0,
-            byte_offset,
-        )?;
+    let unused_views = scope.unused_views(fields);
+    for field in fields {
+        if unused_views.contains(&std::ptr::from_ref(field)) {
+            continue;
+        }
+        if is_plain_group(field) {
+            let nested = scope.nested(field);
+            validate_redefines_views(
+                &field.children,
+                nested.as_ref().unwrap_or(scope),
+                occurrence_shift,
+            )?;
+        } else {
+            for (element, object) in scope.elements(field) {
+                validate_redefines_views(
+                    &field.children,
+                    &JsonScope::resolve(&field.children, object),
+                    occurrence_shift + element * field.len as usize,
+                )?;
+            }
+        }
     }
 
     Ok(())
 }
 
-/// Validate ODO encoding constraints for direct `lib_api` encoding.
-fn validate_lib_api_odo_encoding(
+fn contains_redefines(field: &copybook_core::Field) -> bool {
+    field.redefines_of.is_some() || field.children.iter().any(contains_redefines)
+}
+
+/// Group sibling fields that share storage through REDEFINES, owner first.
+///
+/// Layout places every view relative to the storage it redefines, which also
+/// joins a view that redefines another view. A projection can omit the owner,
+/// leaving only the redefining views.
+fn redefines_clusters(fields: &[copybook_core::Field]) -> Vec<Vec<&copybook_core::Field>> {
+    let mut clusters: Vec<Vec<&copybook_core::Field>> = Vec::new();
+    for (index, view) in fields.iter().enumerate() {
+        if view.redefines_of.is_none() {
+            continue;
+        }
+        if let Some(cluster) = clusters.iter_mut().find(|cluster| {
+            cluster
+                .iter()
+                .any(|member| shares_redefined_storage(member, view))
+        }) {
+            cluster.push(view);
+            continue;
+        }
+        let owner = fields[..index]
+            .iter()
+            .rfind(|field| shares_redefined_storage(field, view));
+        clusters.push(owner.into_iter().chain([view]).collect());
+    }
+    clusters
+}
+
+/// Validate each selected table independently. Concatenated level-01
+/// records can each declare an ODO table, even with the same bare name.
+fn validate_odo_tables(
     schema: &Schema,
-    json_value: &Value,
+    fields: &[copybook_core::Field],
+    scope: &JsonScope<'_>,
     options: &EncodeOptions,
 ) -> Result<()> {
-    let Some(tail_odo) = &schema.tail_odo else {
-        return Ok(());
-    };
-
-    let fields_value = if let Some(fields_value) = json_value.get("fields") {
-        fields_value
-    } else {
-        json_value
-    };
-
-    let has_wrapper = json_value.get("fields").is_some();
-    if !fields_value.is_object() {
-        if has_wrapper {
-            return Err(Error::new(
-                ErrorCode::CBKE501_JSON_TYPE_MISMATCH,
-                "`fields` must be a JSON object",
-            ));
+    for field in fields {
+        if matches!(field.occurs, Some(copybook_core::Occurs::ODO { .. })) {
+            validate_odo_table(schema, field, scope, options)?;
+        } else if !field.children.is_empty() {
+            validate_odo_tables(schema, &field.children, scope, options)?;
         }
-        return Ok(());
     }
+    Ok(())
+}
 
-    let array_field =
-        crate::odo_redefines::find_field_by_path_or_unique_name(schema, &tail_odo.array_path)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::CBKS121_COUNTER_NOT_FOUND,
-                    format!(
-                        "ODO array field '{}' not found in schema",
-                        tail_odo.array_path
-                    ),
-                )
-                .with_context(
-                    crate::odo_redefines::create_comprehensive_error_context(
-                        0,
-                        &tail_odo.array_path,
-                        0,
-                        None,
-                    ),
-                )
-            })?;
+fn validate_odo_table(
+    schema: &Schema,
+    array_field: &copybook_core::Field,
+    scope: &JsonScope<'_>,
+    options: &EncodeOptions,
+) -> Result<()> {
+    let Some(copybook_core::Occurs::ODO {
+        min,
+        max,
+        counter_path,
+    }) = &array_field.occurs
+    else {
+        return Ok(());
+    };
 
-    let counter_field =
-        crate::odo_redefines::find_field_by_path_or_unique_name(schema, &tail_odo.counter_path)
-            .ok_or_else(|| {
-                crate::odo_redefines::handle_missing_counter_field(
-                    &tail_odo.counter_path,
-                    &tail_odo.array_path,
-                    schema,
-                    0,
-                    0,
-                )
-            })?;
+    let counter_field = find_counter_field(counter_path, &array_field.path, &[], &schema.fields)
+        .map_err(|_| {
+            crate::odo_redefines::handle_missing_counter_field(
+                counter_path,
+                &array_field.path,
+                schema,
+                0,
+                0,
+            )
+        })?;
 
-    if let Some(array) = json_lookup_array(fields_value, &array_field.path)
-        .or_else(|| json_lookup_array(fields_value, &tail_odo.array_path))
+    if let Some(array) = scope
+        .find(&schema.fields, array_field)
+        .and_then(Value::as_array)
     {
-        let Some(counter_json_value) = json_lookup_value(fields_value, &counter_field.path)
-            .or_else(|| json_lookup_value(fields_value, &tail_odo.counter_path))
-        else {
+        let Some(counter_json_value) = scope.find(&schema.fields, counter_field) else {
             return Err(crate::odo_redefines::handle_missing_counter_field(
                 &counter_field.path,
                 &array_field.path,
@@ -2282,16 +2672,24 @@ fn validate_lib_api_odo_encoding(
             byte_offset: u64::from(array_field.offset),
         };
 
-        crate::odo_redefines::validate_odo_encode(
-            array.len(),
-            tail_odo.min_count,
-            tail_odo.max_count,
-            &context,
-            options,
-        )?;
+        crate::odo_redefines::validate_odo_encode(array.len(), *min, *max, &context, options)?;
     }
 
     Ok(())
+}
+
+/// The ODO array at the highest offset.
+pub(crate) fn last_odo_array(fields: &[copybook_core::Field]) -> Option<&copybook_core::Field> {
+    fields
+        .iter()
+        .filter_map(|field| {
+            if matches!(field.occurs, Some(copybook_core::Occurs::ODO { .. })) {
+                Some(field)
+            } else {
+                last_odo_array(&field.children)
+            }
+        })
+        .max_by_key(|array| array.offset)
 }
 
 /// Parse a JSON counter field value (string or number) into an element count.
@@ -2300,35 +2698,6 @@ fn json_counter_value_as_usize(value: &Value) -> Option<usize> {
         Value::Number(n) => n.as_u64().and_then(|v| usize::try_from(v).ok()),
         Value::String(s) => s.trim().parse::<usize>().ok(),
         _ => None,
-    }
-}
-
-fn json_lookup_value<'a>(value: &'a Value, field_path: &str) -> Option<&'a Value> {
-    json_lookup_exact_value(value, field_path).or_else(|| {
-        let (_, path_without_root) = field_path.split_once('.')?;
-        json_lookup_exact_value(value, path_without_root)
-    })
-}
-
-fn json_lookup_exact_value<'a>(value: &'a Value, field_path: &str) -> Option<&'a Value> {
-    let mut current = value;
-    for segment in field_path.split('.') {
-        current = current.as_object()?.get(segment)?;
-    }
-    Some(current)
-}
-
-fn json_lookup_array<'a>(value: &'a Value, field_path: &str) -> Option<&'a Vec<Value>> {
-    let leaf = field_path.split('.').next_back().unwrap_or("");
-    match json_lookup_value(value, field_path) {
-        Some(Value::Array(array)) => Some(array),
-        _ => {
-            if let Value::Object(obj) = value {
-                obj.get(leaf).and_then(|candidate| candidate.as_array())
-            } else {
-                None
-            }
-        }
     }
 }
 
@@ -2343,24 +2712,41 @@ fn encode_fields_to_bytes(
         // For variable length, estimate based on schema
         schema.fields.iter().map(|f| f.len).sum::<u32>()
     }) as usize;
+    let scope = json
+        .as_object()
+        .map(|object| JsonScope::resolve(&schema.fields, object));
+    // Unchanged raw replay bypasses field encoding. Any rebuild, including
+    // an edit to a framed RDW capture, must obey the same view and ODO rules.
+    if let Some(scope) = &scope {
+        validate_redefines_views(&schema.fields, scope, 0)?;
+        validate_odo_tables(schema, &schema.fields, scope, options)?;
+    }
     let record_length = if options.format.is_variable() {
-        rdw_record_length_for_json(schema, json).unwrap_or(maximum_record_length)
+        scope
+            .as_ref()
+            .and_then(|scope| rdw_record_length_for_json(schema, scope))
+            .unwrap_or(maximum_record_length)
     } else {
         maximum_record_length
     };
 
     let mut buffer = vec![0u8; record_length];
 
-    if let Some(obj) = json.as_object() {
+    if let Some(scope) = scope {
+        // Supplied values are written over the defaults, so a default can never
+        // hide the bytes of another REDEFINES view.
+        blank_text_fillers(
+            &schema.fields,
+            &scope,
+            &mut buffer,
+            0,
+            crate::charset::space_byte(options.codepage),
+        );
         encode_fields_recursive(
             &schema.fields,
-            obj,
+            &scope,
             "",
-            &EncodeFieldsContext {
-                encoding_metadata,
-                flattened: false,
-                flattened_prior_names: None,
-            },
+            encoding_metadata,
             &mut buffer,
             0,
             options,
@@ -2376,11 +2762,8 @@ fn encode_fields_to_bytes(
 /// records are variable-length, so retaining that allocation would silently
 /// add zero-filled occurrences during a decode → encode round-trip. Preserve
 /// any fixed storage after a nested ODO group when calculating the length.
-fn rdw_record_length_for_json(schema: &Schema, json: &Value) -> Option<usize> {
-    let array_field = schema
-        .all_fields()
-        .into_iter()
-        .find(|field| matches!(field.occurs, Some(copybook_core::Occurs::ODO { .. })))?;
+fn rdw_record_length_for_json(schema: &Schema, scope: &JsonScope<'_>) -> Option<usize> {
+    let array_field = last_odo_array(&schema.fields)?;
     let Some(copybook_core::Occurs::ODO { max, .. }) = array_field.occurs else {
         return None;
     };
@@ -2391,104 +2774,195 @@ fn rdw_record_length_for_json(schema: &Schema, json: &Value) -> Option<usize> {
         .checked_add(array_field.len.checked_mul(max)?)?;
     let maximum_array_end = usize::try_from(maximum_array_end).ok()?;
     let schema_length = usize::try_from(schema.lrecl_fixed?).ok()?;
-    let trailing_length = schema_length.checked_sub(maximum_array_end)?;
-    let array = json_lookup_array(json, &array_field.path)
-        .or_else(|| json_lookup_array(json, &array_field.name))?;
-    let count = array.len();
-    let array_bytes = field_length.checked_mul(count)?;
-    field_offset
-        .checked_add(array_bytes)?
-        .checked_add(trailing_length)
+    // Offsets are absolute. Trimming an earlier table would move or
+    // truncate a later level-01 record, even when that record is projected out.
+    if maximum_array_end != schema_length {
+        return None;
+    }
+    let array = scope.find(&schema.fields, array_field)?.as_array()?;
+    field_offset.checked_add(field_length.checked_mul(array.len())?)
 }
 
-/// Recursively encode fields into the buffer
+/// Fill text FILLER items with spaces, as the fields around them would be.
+///
+/// JSON usually omits FILLER, and NUL bytes are not blank to a COBOL program.
+/// FILLER inside a REDEFINES view that is not supplied is left alone, because
+/// its bytes belong to the view that is.
+fn blank_text_fillers(
+    fields: &[copybook_core::Field],
+    scope: &JsonScope<'_>,
+    buffer: &mut [u8],
+    occurrence_shift: usize,
+    space: u8,
+) {
+    use copybook_core::{FieldKind, Occurs};
+
+    if !fields.iter().any(contains_text_filler) {
+        return;
+    }
+
+    let unused_views = scope.unused_views(fields);
+    for field in fields {
+        if unused_views.contains(&std::ptr::from_ref(field)) {
+            continue;
+        }
+        if is_plain_group(field) {
+            let nested = scope.nested(field);
+            blank_text_fillers(
+                &field.children,
+                nested.as_ref().unwrap_or(scope),
+                buffer,
+                occurrence_shift,
+                space,
+            );
+        } else if let Some(Occurs::Fixed { count }) = field.occurs
+            && is_unnamed_storage(field)
+            && matches!(field.kind, FieldKind::Group)
+            && scope.value(field).is_none_or(Value::is_null)
+        {
+            // The decoder omits a table without named fields altogether.
+            let empty = serde_json::Map::new();
+            let element_scope = JsonScope::resolve(&field.children, &empty);
+            for element in 0..count as usize {
+                blank_text_fillers(
+                    &field.children,
+                    &element_scope,
+                    buffer,
+                    occurrence_shift + element * field.len as usize,
+                    space,
+                );
+            }
+        } else if matches!(field.kind, FieldKind::Group) {
+            for (element, object) in scope.elements(field) {
+                blank_text_fillers(
+                    &field.children,
+                    &JsonScope::resolve(&field.children, object),
+                    buffer,
+                    occurrence_shift + element * field.len as usize,
+                    space,
+                );
+            }
+        } else if contains_text_filler(field) {
+            let count = match field.occurs {
+                None => 1,
+                Some(Occurs::Fixed { count }) => count as usize,
+                Some(Occurs::ODO { .. }) => 0,
+            };
+            let start = field.offset as usize + occurrence_shift;
+            let end = start + count * field.len as usize;
+            if let Some(storage) = buffer.get_mut(start..end) {
+                storage.fill(space);
+            }
+        }
+    }
+}
+
+fn contains_text_filler(field: &copybook_core::Field) -> bool {
+    use copybook_core::FieldKind;
+
+    match field.kind {
+        FieldKind::Group => field.children.iter().any(contains_text_filler),
+        FieldKind::Alphanum { .. } | FieldKind::EditedNumeric { .. } => is_filler_field(field),
+        _ => false,
+    }
+}
+
+fn shifted_field_offset(field: &copybook_core::Field, shift: usize) -> Result<usize> {
+    shift.checked_add(field.offset as usize).ok_or_else(|| {
+        Error::new(
+            ErrorCode::CBKE521_ARRAY_LEN_OOB,
+            format!("Field '{}' offset exceeds the address space", field.path),
+        )
+        .with_field(field.path.clone())
+    })
+}
+
+/// Recursively encode fields into the buffer.
+///
+/// Every field is written at its resolved layout offset, so SYNCHRONIZED slack
+/// and fields omitted by a projection keep their space. `occurrence_shift` is
+/// the distance from the first OCCURS element, which layout offsets describe,
+/// to the element being written; it is zero outside arrays.
 fn encode_fields_recursive(
     fields: &[copybook_core::Field],
-    json_obj: &serde_json::Map<String, Value>,
+    scope: &JsonScope<'_>,
     path_prefix: &str,
-    context: &EncodeFieldsContext<'_>,
+    encoding_metadata: Option<&serde_json::Map<String, Value>>,
     buffer: &mut [u8],
-    offset: usize,
+    occurrence_shift: usize,
     options: &EncodeOptions,
-) -> Result<usize> {
-    let mut current_offset = offset;
-    let mut name_occurrences = HashMap::new();
-
+) -> Result<()> {
+    let unused_views = scope.unused_views(fields);
     for field in fields {
-        let occurrence = name_occurrences
-            .get(field.name.as_str())
-            .copied()
-            .unwrap_or(0);
-        let json_field_name = emitted_field_name(
-            json_obj,
-            &field.name,
-            occurrence,
-            context.flattened,
-            context.flattened_prior_names,
-        );
+        // The null that marks a view as unused is not a value: COMP-1 and
+        // COMP-2 would store it as NaN over the view in use.
+        if unused_views.contains(&std::ptr::from_ref(field)) {
+            continue;
+        }
+        // A field crossing the end of the owner (including an OCCURS table)
+        // cannot be split into two JSON values. Check its shared bytes instead
+        // of silently overwriting a conflicting value for the named owner.
+        let owner = filler_owner(field, fields)
+            .filter(|owner| is_filler_extension(owner, field) && scope.supplies(owner));
+        let shared = if let Some(owner) = owner {
+            let start = shifted_field_offset(owner, occurrence_shift)?;
+            let (range, bytes) = usize::try_from(storage_end(owner))
+                .ok()
+                .and_then(|end| end.checked_add(occurrence_shift))
+                .and_then(|end| buffer.get(start..end).map(|bytes| (start..end, bytes)))
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::CBKE521_ARRAY_LEN_OOB,
+                        format!("REDEFINES owner '{}' extends past the record", owner.path),
+                    )
+                    .with_field(owner.path.clone())
+                })?;
+            Some((owner, range, bytes.to_vec()))
+        } else {
+            None
+        };
         let field_path = if path_prefix.is_empty() {
             field.name.clone()
         } else {
             format!("{path_prefix}.{}", field.name)
         };
 
-        let field_names = FieldNames {
-            path: &field_path,
-            json: &json_field_name,
-            prior_name_occurrences: &name_occurrences,
-        };
-        let field_offset = if field.redefines_of.is_some() {
-            match usize::try_from(field.offset) {
-                Ok(offset) => offset,
-                Err(_) => current_offset,
-            }
-        } else {
-            current_offset
-        };
-        let encoded_offset = encode_single_field(
-            field,
-            &field_names,
-            json_obj,
-            context.encoding_metadata,
-            buffer,
-            field_offset,
-            options,
-        )?;
-        current_offset = if field.redefines_of.is_some() {
-            current_offset.max(encoded_offset)
-        } else {
-            encoded_offset
-        };
-
-        let emitted_group = json_obj.contains_key(&field.name);
-        if field.redefines_of.is_none() || emitted_group {
-            name_occurrences.insert(field.name.as_str(), occurrence + 1);
+        if let Some(json_field_name) = scope.key(field) {
+            encode_single_field(
+                field,
+                &FieldNames {
+                    path: &field_path,
+                    json: json_field_name,
+                },
+                scope,
+                encoding_metadata,
+                buffer,
+                shifted_field_offset(field, occurrence_shift)?,
+                options,
+            )?;
+        } else if is_plain_group(field) {
+            encode_fields_recursive(
+                &field.children,
+                scope,
+                &field_path,
+                encoding_metadata,
+                buffer,
+                occurrence_shift,
+                options,
+            )?;
         }
-
-        if matches!(field.kind, copybook_core::FieldKind::Group)
-            && field.redefines_of.is_some()
-            && !json_obj.contains_key(&field.name)
+        if let Some((owner, range, bytes)) = shared
+            && buffer.get(range.clone()) != Some(bytes.as_slice())
         {
-            for child in &field.children {
-                if matches!(child.kind, copybook_core::FieldKind::Group)
-                    && child.redefines_of.is_some()
-                    && !json_obj.contains_key(&child.name)
-                {
-                    continue;
-                }
-                let has_emitted_child = json_obj.contains_key(&child.name)
-                    || json_obj.contains_key(&format!("{}__dup2", child.name));
-                if has_emitted_child {
-                    name_occurrences
-                        .entry(child.name.as_str())
-                        .and_modify(|count| *count += 1)
-                        .or_insert(1);
-                }
-            }
+            crate::odo_redefines::require_single_redefines_view(
+                &owner.path,
+                &[&owner.path, &field.path],
+                range.start,
+            )?;
         }
     }
 
-    Ok(current_offset)
+    Ok(())
 }
 
 #[inline]
@@ -2508,13 +2982,13 @@ fn insert_decoded_array_field(
     encoding_acc: &mut [(String, ZonedEncodingFormat)],
     metadata_start: usize,
 ) -> Option<String> {
-    let emitted_key =
-        insert_decoded_field_with_key(json_obj, &field.name, Value::Array(array_values));
+    let name = json_field_name(field);
+    let emitted_key = insert_decoded_field_with_key(json_obj, &name, Value::Array(array_values));
     finalize_array_zoned_metadata(
         &field.kind,
         encoding_acc,
         metadata_start,
-        emitted_key.as_deref().unwrap_or(&field.name),
+        emitted_key.as_deref().unwrap_or(&name),
     );
     emitted_key
 }
@@ -2529,7 +3003,7 @@ fn insert_decoded_array_raw_sidecar(
         return;
     };
     let raw_key = emitted_key.map_or_else(
-        || format!("{}_raw_b64", field.name),
+        || format!("{}_raw_b64", json_field_name(field)),
         |key| format!("{key}_raw_b64"),
     );
     json_obj.insert(raw_key, Value::Array(raw_values));
@@ -2553,42 +3027,465 @@ fn finalize_array_zoned_metadata(
 struct FieldNames<'a> {
     path: &'a str,
     json: &'a str,
-    prior_name_occurrences: &'a HashMap<&'a str, usize>,
 }
 
-struct EncodeFieldsContext<'a> {
-    encoding_metadata: Option<&'a serde_json::Map<String, Value>>,
-    flattened: bool,
-    flattened_prior_names: Option<&'a HashMap<&'a str, usize>>,
+/// How strongly a field is entitled to a key in a JSON object.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum KeyClaim {
+    /// The decoder always emits the field in this object.
+    Own,
+    /// The decoder emits the field here because it flattens a REDEFINES view.
+    FlattenedView,
+    /// The decoder never emits the field here. It may still be supplied by hand,
+    /// because children of an absent group are looked up in the enclosing object.
+    Borrowed,
 }
 
-fn emitted_field_name(
-    json_obj: &serde_json::Map<String, Value>,
-    field_name: &str,
-    occurrence: usize,
-    flattened: bool,
-    flattened_prior_names: Option<&HashMap<&str, usize>>,
-) -> String {
-    let candidate = if occurrence == 0 {
-        field_name.to_owned()
-    } else {
-        format!("{field_name}__dup{}", occurrence + 1)
-    };
-    if flattened
-        && occurrence == 0
-        && json_obj.contains_key(&candidate)
-        && flattened_prior_names.is_some_and(|names| names.contains_key(field_name))
-    {
-        let duplicate = format!("{field_name}__dup2");
-        if json_obj.contains_key(&duplicate) {
-            duplicate
-        } else {
-            candidate
+struct KeyClaimant<'a> {
+    field: &'a copybook_core::Field,
+    /// The name the field's key is based on.
+    name: Cow<'a, str>,
+    claim: KeyClaim,
+    /// Whether the field is a group whose children are not listed as claimants.
+    children_unlisted: bool,
+}
+
+impl<'a> KeyClaimant<'a> {
+    fn new(
+        field: &'a copybook_core::Field,
+        claim: KeyClaim,
+        object: &serde_json::Map<String, Value>,
+    ) -> Self {
+        // A FILLER item may also be supplied under its plain schema name.
+        let mut name = json_field_name(field);
+        if !object.contains_key(name.as_ref()) && object.contains_key(&field.name) {
+            name = Cow::Borrowed(&field.name);
         }
-    } else if json_obj.contains_key(&candidate) {
-        candidate
-    } else {
-        field_name.to_owned()
+        Self {
+            field,
+            name,
+            claim,
+            children_unlisted: false,
+        }
+    }
+
+    /// Whether the claim is for the named object of a group whose children can
+    /// also appear directly in the enclosing object.
+    fn is_optional_wrapper(&self) -> bool {
+        is_plain_group(self.field) && self.field.redefines_of.is_some()
+    }
+}
+
+/// A group that is one JSON object rather than an array of them.
+fn is_plain_group(field: &copybook_core::Field) -> bool {
+    matches!(field.kind, copybook_core::FieldKind::Group) && field.occurs.is_none()
+}
+
+fn is_filler_extension(owner: &copybook_core::Field, view: &copybook_core::Field) -> bool {
+    owner.redefines_of.is_none()
+        && !is_filler_field(owner)
+        && view.redefines_of.is_some()
+        && is_filler_field(view)
+        && storage_end(view) > storage_end(owner)
+        && !is_trimmed_group(owner)
+}
+
+/// Whether `value` has a JSON type the decoder could have emitted for `field`.
+fn holds_json_type(field: &copybook_core::Field, value: &Value) -> bool {
+    use copybook_core::FieldKind;
+
+    match value {
+        Value::Null => true,
+        Value::Array(_) => field.occurs.is_some(),
+        _ if field.occurs.is_some() => false,
+        Value::Object(_) => is_plain_group(field),
+        Value::String(_) => !is_plain_group(field),
+        Value::Number(_) => !matches!(field.kind, FieldKind::Group | FieldKind::Alphanum { .. }),
+        Value::Bool(_) => false,
+    }
+}
+
+/// A JSON object being encoded, with every contested key assigned to one field.
+///
+/// Fields of one object can share a name: duplicate siblings, children of a
+/// flattened REDEFINES view, and children of a group the JSON omits. A key must
+/// reach only the field it was written for, or a sibling's value would be
+/// written into (or rejected for) storage it does not describe.
+struct JsonScope<'a> {
+    object: &'a serde_json::Map<String, Value>,
+    /// Assigned keys, by field address, for names claimed by several fields and
+    /// for FILLER items, whose key is not their schema name.
+    /// `None` marks a field that has no value in this object.
+    contested: HashMap<*const copybook_core::Field, Option<String>>,
+}
+
+impl<'a> JsonScope<'a> {
+    fn resolve(
+        fields: &[copybook_core::Field],
+        object: &'a serde_json::Map<String, Value>,
+    ) -> Self {
+        // Children of an absent group borrow keys from this object, but which
+        // groups are absent depends on the assignment, so repeat until every
+        // absent group has had its children considered.
+        let mut absent_groups = HashSet::new();
+        loop {
+            let mut claimants = Vec::with_capacity(fields.len());
+            let filler_fields = collect_key_claimants(
+                fields,
+                KeyClaim::Own,
+                object,
+                &absent_groups,
+                &mut claimants,
+            );
+            claimants.extend(filler_fields);
+            let scope = Self {
+                object,
+                contested: assign_contested_keys(&claimants, object),
+            };
+
+            let considered = absent_groups.len();
+            absent_groups.extend(
+                claimants
+                    .iter()
+                    .filter(|claimant| {
+                        claimant.children_unlisted
+                            && scope
+                                .key(claimant.field)
+                                .and_then(|key| object.get(key))
+                                .is_none_or(Value::is_null)
+                    })
+                    .map(|claimant| std::ptr::from_ref(claimant.field)),
+            );
+            if absent_groups.len() == considered {
+                return scope;
+            }
+        }
+    }
+
+    /// The key holding `field`'s value, or `None` when it has no value here.
+    fn key<'k>(&'k self, field: &'k copybook_core::Field) -> Option<&'k str> {
+        self.contested
+            .get(&std::ptr::from_ref(field))
+            .map_or(Some(field.name.as_str()), Option::as_deref)
+    }
+
+    /// The value supplied for `field` under its own key.
+    fn value(&self, field: &copybook_core::Field) -> Option<&'a Value> {
+        self.object.get(self.key(field)?)
+    }
+
+    /// The object holding a group's children, or `None` when the group has no
+    /// object of its own and its children are looked up in this one.
+    fn nested(&self, field: &copybook_core::Field) -> Option<Self> {
+        let object = self.value(field)?.as_object()?;
+        Some(Self::resolve(&field.children, object))
+    }
+
+    /// The supplied elements of an OCCURS group, with their positions.
+    fn elements(
+        &self,
+        field: &copybook_core::Field,
+    ) -> impl Iterator<Item = (usize, &'a serde_json::Map<String, Value>)> + use<'a> {
+        self.value(field)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter_map(|(index, element)| Some((index, element.as_object()?)))
+    }
+
+    /// Whether the JSON holds a non-null value for the field or, for a group
+    /// without an object of its own, for any of its children.
+    fn supplies(&self, field: &copybook_core::Field) -> bool {
+        use copybook_core::FieldKind;
+
+        if matches!(
+            field.kind,
+            FieldKind::Condition { .. } | FieldKind::Renames { .. }
+        ) {
+            return false;
+        }
+        // A record is never emitted by name, so only an object can stand for it.
+        let has_own_value = self.value(field).is_some_and(|value| {
+            value.is_object() || !(value.is_null() || is_plain_group(field) && field.level <= 1)
+        });
+        has_own_value
+            || is_plain_group(field) && field.children.iter().any(|child| self.supplies(child))
+    }
+
+    /// The views of one REDEFINES cluster that compete to provide its bytes.
+    ///
+    /// `--emit-filler` output repeats the bytes of a named view under a FILLER
+    /// key. Only a longer view has additional bytes of its own.
+    fn supplied_views<'f>(
+        &self,
+        views: &[&'f copybook_core::Field],
+    ) -> Vec<&'f copybook_core::Field> {
+        let mut supplied: Vec<_> = views
+            .iter()
+            .copied()
+            .filter(|view| self.supplies(view))
+            .collect();
+        if let Some(&named) = supplied.iter().find(|view| !is_filler_field(view)) {
+            supplied.retain(|view| {
+                !is_filler_field(view)
+                    || is_filler_extension(named, view)
+                    || self.value(view).is_none_or(Value::is_null)
+            });
+        }
+        supplied
+    }
+
+    /// REDEFINES views that provide no bytes. An owner counts only when another
+    /// view provides the shared bytes.
+    fn unused_views(&self, fields: &[copybook_core::Field]) -> Vec<*const copybook_core::Field> {
+        let mut unused = Vec::new();
+        for views in redefines_clusters(fields) {
+            let supplied = self.supplied_views(&views);
+            unused.extend(
+                views
+                    .into_iter()
+                    .filter(|view| !supplied.iter().any(|used| std::ptr::eq(*used, *view)))
+                    .filter(|view| view.redefines_of.is_some() || !supplied.is_empty())
+                    .map(std::ptr::from_ref),
+            );
+        }
+        unused
+    }
+
+    /// The value supplied for `target`, searching the groups that contain it.
+    fn find(
+        &self,
+        fields: &[copybook_core::Field],
+        target: &copybook_core::Field,
+    ) -> Option<&'a Value> {
+        fields.iter().find_map(|field| {
+            if std::ptr::eq(field, target) {
+                return self.value(field);
+            }
+            if !is_plain_group(field) || !target.path.starts_with(&field.path) {
+                return None;
+            }
+            match self.nested(field) {
+                Some(nested) => nested.find(&field.children, target),
+                None => self.find(&field.children, target),
+            }
+        })
+    }
+}
+
+/// List the fields that may own a key of one JSON object, in the order the
+/// decoder emits them.
+///
+/// Returns the fields flattened out of FILLER groups, which the decoder adds
+/// after everything else in the object.
+fn collect_key_claimants<'a>(
+    fields: &'a [copybook_core::Field],
+    claim: KeyClaim,
+    object: &serde_json::Map<String, Value>,
+    absent_groups: &HashSet<*const copybook_core::Field>,
+    claimants: &mut Vec<KeyClaimant<'a>>,
+) -> Vec<KeyClaimant<'a>> {
+    let mut deferred_group_views = Vec::new();
+    let mut filler_fields = Vec::new();
+
+    for field in fields {
+        if matches!(field.kind, copybook_core::FieldKind::Condition { .. }) {
+            continue;
+        }
+        if !is_plain_group(field) {
+            claimants.push(KeyClaimant::new(field, claim, object));
+        } else if field.level <= 1 {
+            // The decoder emits a record's children without a wrapper.
+            claimants.push(KeyClaimant::new(field, KeyClaim::Borrowed, object));
+            let children_claim = if field.redefines_of.is_some() {
+                claim.max(KeyClaim::FlattenedView)
+            } else {
+                claim
+            };
+            filler_fields.extend(collect_key_claimants(
+                &field.children,
+                children_claim,
+                object,
+                absent_groups,
+                claimants,
+            ));
+        } else if is_flattened_group_view(field, fields) {
+            let view_claim = claim.max(KeyClaim::FlattenedView);
+            let view_filler_fields = collect_key_claimants(
+                &field.children,
+                view_claim,
+                object,
+                absent_groups,
+                claimants,
+            );
+            claimants.extend(view_filler_fields);
+            deferred_group_views.push(KeyClaimant::new(field, view_claim, object));
+        } else {
+            let absent = absent_groups.contains(&std::ptr::from_ref(field));
+            let group_claim = if field.redefines_of.is_some() {
+                KeyClaim::Borrowed
+            } else {
+                claim
+            };
+            claimants.push(KeyClaimant {
+                children_unlisted: !absent,
+                ..KeyClaimant::new(field, group_claim, object)
+            });
+            if absent {
+                // The decoder emits the children of an unnamed group here.
+                let (children_claim, children) = if is_filler_field(field) {
+                    (group_claim, &mut filler_fields)
+                } else {
+                    (KeyClaim::Borrowed, &mut *claimants)
+                };
+                let nested_filler_fields = collect_key_claimants(
+                    &field.children,
+                    children_claim,
+                    object,
+                    absent_groups,
+                    children,
+                );
+                children.extend(nested_filler_fields);
+            }
+        }
+    }
+
+    claimants.append(&mut deferred_group_views);
+    filler_fields
+}
+
+/// Assign `NAME`, `NAME__dup2`, ... to the claimants of each shared name.
+///
+/// The parser already suffixes duplicate siblings, so names are compared by base.
+fn assign_contested_keys(
+    claimants: &[KeyClaimant<'_>],
+    object: &serde_json::Map<String, Value>,
+) -> HashMap<*const copybook_core::Field, Option<String>> {
+    let mut name_counts: HashMap<&str, usize> = HashMap::with_capacity(claimants.len());
+    for claimant in claimants {
+        let (base_name, _) = duplicate_name_base(&claimant.name);
+        *name_counts.entry(base_name).or_default() += 1;
+    }
+
+    let mut assigned: HashMap<_, _> = claimants
+        .iter()
+        .filter(|claimant| claimant.name != claimant.field.name)
+        .map(|claimant| {
+            let key = claimant.name.clone().into_owned();
+            (std::ptr::from_ref(claimant.field), Some(key))
+        })
+        .collect();
+    for (name, _) in name_counts.into_iter().filter(|(_, count)| *count > 1) {
+        let rivals: Vec<_> = claimants
+            .iter()
+            .filter(|claimant| duplicate_name_base(&claimant.name).0 == name)
+            .collect();
+        assign_keys_for_name(name, &rivals, object, &mut assigned);
+    }
+    assigned
+}
+
+/// Assign the keys of one shared name.
+///
+/// When the object holds fewer keys than there are claimants, fields the
+/// decoder always emits come first, then flattened views, then borrowers. The
+/// chosen fields take the keys the decoder would give them; the others have no
+/// value in this object.
+fn assign_keys_for_name(
+    base_name: &str,
+    rivals: &[&KeyClaimant<'_>],
+    object: &serde_json::Map<String, Value>,
+    assigned: &mut HashMap<*const copybook_core::Field, Option<String>>,
+) {
+    let duplicate_key = |number: usize| format!("{base_name}__dup{number}");
+    let (records, rivals): (Vec<&KeyClaimant<'_>>, Vec<_>) = rivals
+        .iter()
+        .copied()
+        .partition(|rival| is_plain_group(rival.field) && rival.field.level <= 1);
+
+    // A record is wrapped in an object of its own name only when no group
+    // inside it could be that object.
+    let record_key = (object.get(base_name).is_some_and(Value::is_object)
+        && !rivals.iter().any(|rival| is_plain_group(rival.field)))
+    .then(|| base_name.to_owned());
+    for record in records {
+        assigned.insert(std::ptr::from_ref(record.field), record_key.clone());
+    }
+
+    // The highest suffix present tells how many fields were given a key, even
+    // when the input leaves some of the lower ones out.
+    let mut key_count = 0;
+    let mut spare_objects = 0usize;
+    for number in 1..=rivals.len() {
+        let value = if number == 1 {
+            object.get(base_name)
+        } else {
+            object.get(&duplicate_key(number))
+        };
+        if let Some(value) = value {
+            key_count = number;
+            spare_objects += usize::from(value.is_object());
+        }
+    }
+
+    let mut chosen: Vec<bool> = rivals
+        .iter()
+        .map(|rival| rival.claim == KeyClaim::Own)
+        .collect();
+    let owned = chosen.iter().filter(|own| **own).count();
+    let owned_groups = rivals
+        .iter()
+        .filter(|rival| rival.claim == KeyClaim::Own && is_plain_group(rival.field))
+        .count();
+    let mut spare_keys = key_count.saturating_sub(owned);
+    spare_objects = spare_objects.saturating_sub(owned_groups);
+
+    for claim in [KeyClaim::FlattenedView, KeyClaim::Borrowed] {
+        // An object under a view's name is the view itself, so views choose
+        // before a child that happens to share their name.
+        for wrappers in [true, false] {
+            for (rival, chosen) in rivals.iter().zip(&mut chosen) {
+                if rival.claim != claim
+                    || rival.is_optional_wrapper() != wrappers
+                    || spare_keys == 0
+                    || (wrappers && spare_objects == 0)
+                {
+                    continue;
+                }
+                *chosen = true;
+                spare_keys -= 1;
+                spare_objects = spare_objects.saturating_sub(usize::from(wrappers));
+            }
+        }
+    }
+
+    // The decoder lets unsuffixed FILLER siblings overwrite one another, so a
+    // single key stands for all of them; use it wherever its value can fit.
+    let fillers_share_key = key_count < owned;
+
+    // Number collisions as `insert_decoded_field_with_key` does.
+    let mut taken = HashSet::new();
+    for (rival, chosen) in rivals.iter().zip(chosen) {
+        if fillers_share_key && rival.claim == KeyClaim::Own && is_filler_field(rival.field) {
+            let shared_key = object
+                .get(rival.name.as_ref())
+                .is_none_or(|value| holds_json_type(rival.field, value))
+                .then(|| rival.name.clone().into_owned());
+            assigned.insert(std::ptr::from_ref(rival.field), shared_key);
+            continue;
+        }
+        let key = chosen.then(|| {
+            let mut key = rival.name.clone().into_owned();
+            let mut number = 2;
+            while taken.contains(&key) {
+                key = duplicate_key(number);
+                number += 1;
+            }
+            taken.insert(key.clone());
+            key
+        });
+        assigned.insert(std::ptr::from_ref(rival.field), key);
     }
 }
 
@@ -2601,20 +3498,22 @@ fn emitted_field_name(
 fn encode_single_field(
     field: &copybook_core::Field,
     field_names: &FieldNames<'_>,
-    json_obj: &serde_json::Map<String, Value>,
+    scope: &JsonScope<'_>,
     encoding_metadata: Option<&serde_json::Map<String, Value>>,
     buffer: &mut [u8],
     current_offset: usize,
     options: &EncodeOptions,
-) -> Result<usize> {
+) -> Result<()> {
     use copybook_core::FieldKind;
+
+    let json_obj = scope.object;
 
     if let Some(occurs) = &field.occurs {
         return encode_occurs_field(
             field,
             occurs,
             field_names,
-            json_obj,
+            scope,
             encoding_metadata,
             buffer,
             current_offset,
@@ -2626,7 +3525,7 @@ fn encode_single_field(
         FieldKind::Group => encode_group_field(
             field,
             field_names,
-            json_obj,
+            scope,
             encoding_metadata,
             buffer,
             current_offset,
@@ -2647,18 +3546,23 @@ fn encode_single_field(
             sign_separate,
         } => {
             if let Some(sign_sep) = sign_separate {
-                let field_len = field.len as usize;
-                if let Some(text) = json_obj.get(field_names.json).and_then(|v| v.as_str()) {
+                if let Some(text) = encodable_text(
+                    json_obj,
+                    field,
+                    field_names.json,
+                    "a zoned decimal string",
+                    options.coerce_numbers,
+                )? {
                     crate::numeric::encode_zoned_decimal_sign_separate(
-                        text,
+                        &text,
                         *digits,
                         *scale,
                         sign_sep,
                         options.codepage,
-                        &mut buffer[current_offset..current_offset + field_len],
+                        field_storage(field, buffer, current_offset)?,
                     )?;
                 }
-                Ok(current_offset + field_len)
+                Ok(())
             } else {
                 encode_zoned_decimal_field(
                     field,
@@ -2694,6 +3598,25 @@ fn encode_single_field(
                 signed: *signed,
             },
         ),
+        FieldKind::BinaryDecimal {
+            bits,
+            digits,
+            scale,
+            signed,
+        } => {
+            if let Some(text) = encodable_text(
+                json_obj,
+                field,
+                field_names.json,
+                "a binary decimal string",
+                options.coerce_numbers,
+            )? {
+                let encoded =
+                    crate::numeric::encode_binary_decimal(&text, *bits, *digits, *scale, *signed)?;
+                write_encoded_field(field, &encoded, buffer, current_offset)?;
+            }
+            Ok(())
+        }
         FieldKind::BinaryInt { bits, signed } => encode_binary_int_field(
             field,
             field_names.json,
@@ -2706,21 +3629,21 @@ fn encode_single_field(
                 signed: *signed,
             },
         ),
-        FieldKind::Condition { .. } => Ok(current_offset),
+        FieldKind::Condition { .. } => Ok(()),
         FieldKind::Renames { .. } => {
             // RENAMES fields are aliases with no storage of their own.
             // The actual bytes are written by the storage fields (members).
             // Skip encoding for RENAMES - the aliased fields handle it.
-            Ok(current_offset)
+            Ok(())
         }
         FieldKind::EditedNumeric {
             pic_string, scale, ..
         } => {
             // Phase E3.1: Encode edited PIC fields
-            if let Some(text) = encodable_numeric_text(
+            if let Some(text) = encodable_text(
                 json_obj,
                 field,
-                &field.name,
+                field_names.json,
                 "an edited numeric string",
                 options.coerce_numbers,
             )? {
@@ -2741,22 +3664,16 @@ fn encode_single_field(
                     options.codepage,
                     options.on_encode_unmappable,
                 )?;
-                let field_len = field.len as usize;
-                let copy_len = bytes.len().min(field_len);
-
-                if current_offset + field_len <= buffer.len() {
-                    buffer[current_offset..current_offset + copy_len]
-                        .copy_from_slice(&bytes[..copy_len]);
-                    // Pad with codepage-aware space (0x40 for EBCDIC, 0x20 for ASCII)
-                    let space = crate::charset::space_byte(options.codepage);
-                    buffer[current_offset + copy_len..current_offset + field_len].fill(space);
-                }
+                let storage = field_storage(field, buffer, current_offset)?;
+                let copy_len = bytes.len().min(storage.len());
+                storage[..copy_len].copy_from_slice(&bytes[..copy_len]);
+                // Pad with codepage-aware space (0x40 for EBCDIC, 0x20 for ASCII)
+                storage[copy_len..].fill(crate::charset::space_byte(options.codepage));
             }
-            Ok(current_offset + field.len as usize)
+            Ok(())
         }
         FieldKind::FloatSingle => {
-            let field_len = field.len as usize;
-            if let Some(val) = json_obj.get(&field.name) {
+            if let Some(val) = json_obj.get(field_names.json) {
                 let f = match val {
                     Value::Number(n) => {
                         let f64_val = n.as_f64().unwrap_or(0.0);
@@ -2775,15 +3692,26 @@ fn encode_single_field(
                             f64_val as f32
                         }
                     }
-                    Value::String(s) => s.parse::<f32>().map_err(|e| {
-                        Error::new(
-                            ErrorCode::CBKE501_JSON_TYPE_MISMATCH,
-                            format!(
-                                "Cannot parse '{}' as f32 for field '{}': {}",
-                                s, field.name, e
-                            ),
-                        )
-                    })?,
+                    Value::String(s) => {
+                        let parsed = s.parse::<f32>().map_err(|e| {
+                            Error::new(
+                                ErrorCode::CBKE501_JSON_TYPE_MISMATCH,
+                                format!(
+                                    "Cannot parse '{}' as f32 for field '{}': {}",
+                                    s, field.name, e
+                                ),
+                            )
+                        })?;
+                        // Rust parses out-of-range decimals such as `1e39` to
+                        // infinity; only text that names infinity may encode it.
+                        if parsed.is_infinite() && s.contains(|c: char| c.is_ascii_digit()) {
+                            return Err(Error::new(
+                                ErrorCode::CBKE531_FLOAT_ENCODE_OVERFLOW,
+                                format!("Value overflow for COMP-1 field '{}'", field.name),
+                            ));
+                        }
+                        parsed
+                    }
                     Value::Null => f32::NAN,
                     _ => {
                         return Err(Error::new(
@@ -2792,30 +3720,38 @@ fn encode_single_field(
                         ));
                     }
                 };
-                if current_offset + field_len <= buffer.len() {
-                    crate::numeric::encode_float_single_with_format(
-                        f,
-                        &mut buffer[current_offset..current_offset + field_len],
-                        options.float_format,
-                    )?;
-                }
+                crate::numeric::encode_float_single_with_format(
+                    f,
+                    field_storage(field, buffer, current_offset)?,
+                    options.float_format,
+                )?;
             }
-            Ok(current_offset + field_len)
+            Ok(())
         }
         FieldKind::FloatDouble => {
-            let field_len = field.len as usize;
-            if let Some(val) = json_obj.get(&field.name) {
+            if let Some(val) = json_obj.get(field_names.json) {
                 let f = match val {
                     Value::Number(n) => n.as_f64().unwrap_or(0.0),
-                    Value::String(s) => s.parse::<f64>().map_err(|e| {
-                        Error::new(
-                            ErrorCode::CBKE501_JSON_TYPE_MISMATCH,
-                            format!(
-                                "Cannot parse '{}' as f64 for field '{}': {}",
-                                s, field.name, e
-                            ),
-                        )
-                    })?,
+                    Value::String(s) => {
+                        let parsed = s.parse::<f64>().map_err(|e| {
+                            Error::new(
+                                ErrorCode::CBKE501_JSON_TYPE_MISMATCH,
+                                format!(
+                                    "Cannot parse '{}' as f64 for field '{}': {}",
+                                    s, field.name, e
+                                ),
+                            )
+                        })?;
+                        // Rust parses out-of-range decimals such as `1e400` to
+                        // infinity; only text that names infinity may encode it.
+                        if parsed.is_infinite() && s.contains(|c: char| c.is_ascii_digit()) {
+                            return Err(Error::new(
+                                ErrorCode::CBKE531_FLOAT_ENCODE_OVERFLOW,
+                                format!("Value overflow for COMP-2 field '{}'", field.name),
+                            ));
+                        }
+                        parsed
+                    }
                     Value::Null => f64::NAN,
                     _ => {
                         return Err(Error::new(
@@ -2824,15 +3760,13 @@ fn encode_single_field(
                         ));
                     }
                 };
-                if current_offset + field_len <= buffer.len() {
-                    crate::numeric::encode_float_double_with_format(
-                        f,
-                        &mut buffer[current_offset..current_offset + field_len],
-                        options.float_format,
-                    )?;
-                }
+                crate::numeric::encode_float_double_with_format(
+                    f,
+                    field_storage(field, buffer, current_offset)?,
+                    options.float_format,
+                )?;
             }
-            Ok(current_offset + field_len)
+            Ok(())
         }
     }
 }
@@ -2842,20 +3776,18 @@ fn encode_occurs_field(
     field: &copybook_core::Field,
     occurs: &copybook_core::Occurs,
     field_names: &FieldNames<'_>,
-    json_obj: &serde_json::Map<String, Value>,
+    scope: &JsonScope<'_>,
     encoding_metadata: Option<&serde_json::Map<String, Value>>,
     buffer: &mut [u8],
     current_offset: usize,
     options: &EncodeOptions,
-) -> Result<usize> {
-    let max_count = occurs_max_count(occurs);
+) -> Result<()> {
     let element_len = field.len as usize;
-    let allocation_len = element_len
-        .checked_mul(max_count as usize)
-        .ok_or_else(|| Error::new(ErrorCode::CBKS141_RECORD_TOO_LARGE, "OCCURS size overflow"))?;
 
-    let Some(array) = json_obj.get(field_names.json).and_then(Value::as_array) else {
-        return Ok(current_offset + allocation_len);
+    let array = match scope.object.get(field_names.json) {
+        None | Some(Value::Null) => return Ok(()),
+        Some(Value::Array(array)) => array,
+        Some(value) => return Err(json_type_mismatch(field, "an array", value, "")),
     };
 
     validate_occurs_array_len(array.len(), occurs, field)?;
@@ -2873,14 +3805,7 @@ fn encode_occurs_field(
         )?;
     }
 
-    Ok(current_offset + allocation_len)
-}
-
-fn occurs_max_count(occurs: &copybook_core::Occurs) -> u32 {
-    match occurs {
-        copybook_core::Occurs::Fixed { count } => *count,
-        copybook_core::Occurs::ODO { max, .. } => *max,
-    }
+    Ok(())
 }
 
 fn validate_occurs_array_len(
@@ -2933,15 +3858,11 @@ fn encode_occurs_element(
         })?;
         encode_fields_recursive(
             &element_field.children,
-            element_obj,
+            &JsonScope::resolve(&element_field.children, element_obj),
             field_names.path,
-            &EncodeFieldsContext {
-                encoding_metadata,
-                flattened: false,
-                flattened_prior_names: None,
-            },
+            encoding_metadata,
             buffer,
-            element_offset,
+            element_offset - field.offset as usize,
             options,
         )?;
     } else {
@@ -2950,7 +3871,10 @@ fn encode_occurs_element(
         encode_single_field(
             &element_field,
             field_names,
-            &element_obj,
+            &JsonScope {
+                object: &element_obj,
+                contested: HashMap::new(),
+            },
             encoding_metadata,
             buffer,
             element_offset,
@@ -2966,44 +3890,35 @@ fn encode_occurs_element(
 fn encode_group_field(
     field: &copybook_core::Field,
     field_names: &FieldNames<'_>,
-    json_obj: &serde_json::Map<String, Value>,
+    scope: &JsonScope<'_>,
     encoding_metadata: Option<&serde_json::Map<String, Value>>,
     buffer: &mut [u8],
     current_offset: usize,
     options: &EncodeOptions,
-) -> Result<usize> {
-    if let Some(sub_obj) = json_obj.get(field_names.json).and_then(|v| v.as_object()) {
-        encode_fields_recursive(
-            &field.children,
-            sub_obj,
-            field_names.path,
-            &EncodeFieldsContext {
-                encoding_metadata,
-                flattened: false,
-                flattened_prior_names: None,
-            },
-            buffer,
-            current_offset,
-            options,
-        )
-    } else {
-        encode_fields_recursive(
-            &field.children,
-            json_obj,
-            field_names.path,
-            &EncodeFieldsContext {
-                encoding_metadata,
-                flattened: field.redefines_of.is_some(),
-                flattened_prior_names: field
-                    .redefines_of
-                    .is_some()
-                    .then_some(field_names.prior_name_occurrences),
-            },
-            buffer,
-            current_offset,
-            options,
-        )
-    }
+) -> Result<()> {
+    let own_scope;
+    let children_scope = match scope.object.get(field_names.json) {
+        Some(Value::Object(sub_obj)) => {
+            own_scope = JsonScope::resolve(&field.children, sub_obj);
+            &own_scope
+        }
+        // Level-01 groups are never emitted by name, so a field sharing the
+        // record's name is not a value for the group itself.
+        Some(value) if field.level > 1 && !value.is_null() => {
+            return Err(json_type_mismatch(field, "an object", value, ""));
+        }
+        // Children of an absent group may appear in the enclosing object.
+        _ => scope,
+    };
+    encode_fields_recursive(
+        &field.children,
+        children_scope,
+        field_names.path,
+        encoding_metadata,
+        buffer,
+        current_offset - field.offset as usize,
+        options,
+    )
 }
 
 /// Encode an alphanumeric (PIC X) field.
@@ -3015,16 +3930,33 @@ fn encode_alphanum_field(
     buffer: &mut [u8],
     current_offset: usize,
     options: &EncodeOptions,
-) -> Result<usize> {
+) -> Result<()> {
     let field_len = field.len as usize;
 
-    if let Some(text) = json_obj
-        .get(json_field_name)
-        .and_then(|value| value.as_str())
+    // Text keeps every character, but a fraction or an integer beyond 64 bits
+    // is already rounded to a float here, so its original digits are lost.
+    if options.coerce_numbers
+        && let Some(value @ Value::Number(number)) = json_obj.get(json_field_name)
+        && number.is_f64()
     {
+        return Err(json_type_mismatch(
+            field,
+            "a string",
+            value,
+            " that is not a 64-bit integer (quote the value to keep its exact text)",
+        ));
+    }
+
+    if let Some(text) = encodable_text(
+        json_obj,
+        field,
+        json_field_name,
+        "a string",
+        options.coerce_numbers,
+    )? {
         // Validate encoded byte length doesn't exceed field capacity.
         let bytes = crate::charset::utf8_to_ebcdic_with_policy(
-            text,
+            &text,
             options.codepage,
             options.on_encode_unmappable,
         )?;
@@ -3041,17 +3973,14 @@ fn encode_alphanum_field(
             .with_field(field.path.clone()));
         }
 
-        let copy_len = bytes.len();
-
-        if current_offset + field_len <= buffer.len() {
-            buffer[current_offset..current_offset + copy_len].copy_from_slice(&bytes);
-            // Pad with codepage-aware space (0x40 for EBCDIC, 0x20 for ASCII)
-            let space = crate::charset::space_byte(options.codepage);
-            buffer[current_offset + copy_len..current_offset + field_len].fill(space);
-        }
+        let (value, padding) =
+            field_storage(field, buffer, current_offset)?.split_at_mut(bytes.len());
+        value.copy_from_slice(&bytes);
+        // Pad with codepage-aware space (0x40 for EBCDIC, 0x20 for ASCII)
+        padding.fill(crate::charset::space_byte(options.codepage));
     }
 
-    Ok(current_offset + field_len)
+    Ok(())
 }
 
 #[derive(Copy, Clone)]
@@ -3098,7 +4027,7 @@ fn parse_zoned_encoding_format_str(value: &str) -> Option<ZonedEncodingFormat> {
     }
 }
 
-/// Extract a string representation from a JSON value for encoding numeric fields.
+/// Extract a string representation from a JSON value for encoding text and numeric fields.
 ///
 /// When `coerce_numbers` is true, `Value::Number` inputs are converted to their
 /// string representation (e.g., `42` → `"42"`, `123.45` → `"123.45"`).
@@ -3123,13 +4052,79 @@ fn json_type_name(value: &Value) -> &'static str {
     }
 }
 
-/// Look up a numeric field's text value, rejecting a present-but-unusable JSON type.
+/// Build the `CBKE501` error for a value whose JSON type `field` cannot hold.
+fn json_type_mismatch(
+    field: &copybook_core::Field,
+    expected: &str,
+    value: &Value,
+    hint: &str,
+) -> Error {
+    Error::new(
+        ErrorCode::CBKE501_JSON_TYPE_MISMATCH,
+        format!(
+            "Field '{}' expects {expected}, found {}{hint}",
+            field.name,
+            json_type_name(value),
+        ),
+    )
+}
+
+/// Borrow the bytes `field` occupies in the record being encoded.
+///
+/// # Errors
+/// Returns `CBKE521_ARRAY_LEN_OOB` when the record ends before the field does,
+/// which happens when a short OCCURS DEPENDING ON array shrinks a record whose
+/// layout places storage after it.
+fn field_storage<'a>(
+    field: &copybook_core::Field,
+    buffer: &'a mut [u8],
+    offset: usize,
+) -> Result<&'a mut [u8]> {
+    let record_len = buffer.len();
+    let end = offset.saturating_add(field.len as usize);
+    buffer.get_mut(offset..end).ok_or_else(|| {
+        Error::new(
+            ErrorCode::CBKE521_ARRAY_LEN_OOB,
+            format!(
+                "Field '{}' needs bytes {offset}..{end}, but the encoded record has only {record_len}",
+                field.path
+            ),
+        )
+        .with_field(field.path.clone())
+    })
+}
+
+/// Store a fixed-size numeric encoding, refusing one the layout did not size.
+fn write_encoded_field(
+    field: &copybook_core::Field,
+    encoded: &[u8],
+    buffer: &mut [u8],
+    offset: usize,
+) -> Result<()> {
+    let storage = field_storage(field, buffer, offset)?;
+    if encoded.len() != storage.len() {
+        return Err(Error::new(
+            ErrorCode::CBKE515_STRING_LENGTH_VIOLATION,
+            format!(
+                "Field '{}' encoded to {} bytes, but the layout reserves {}",
+                field.path,
+                encoded.len(),
+                storage.len()
+            ),
+        )
+        .with_field(field.path.clone()));
+    }
+    storage.copy_from_slice(encoded);
+    Ok(())
+}
+
+/// Look up a field's text value, rejecting a present-but-unusable JSON type.
 ///
 /// Returns `Ok(None)` when the field is absent or `null`, which leaves the field at
 /// its default bytes. When the field *is* present but carries a type this encoder
 /// cannot use, this returns [`ErrorCode::CBKE501_JSON_TYPE_MISMATCH`] rather than
-/// silently writing zeros over the value the caller supplied.
-fn encodable_numeric_text(
+/// silently writing NUL bytes over the value the caller supplied.
+fn encodable_text(
     json_obj: &serde_json::Map<String, Value>,
     field: &copybook_core::Field,
     json_field_name: &str,
@@ -3151,14 +4146,7 @@ fn encodable_numeric_text(
     } else {
         ""
     };
-    Err(Error::new(
-        ErrorCode::CBKE501_JSON_TYPE_MISMATCH,
-        format!(
-            "Field '{}' expects {expected}, found {}{hint}",
-            field.name,
-            json_type_name(value),
-        ),
-    ))
+    Err(json_type_mismatch(field, expected, value, hint))
 }
 
 #[inline]
@@ -3173,10 +4161,8 @@ fn encode_zoned_decimal_field(
     current_offset: usize,
     options: &EncodeOptions,
     spec: DecimalSpec,
-) -> Result<usize> {
-    let field_len = field.len as usize;
-
-    if let Some(text) = encodable_numeric_text(
+) -> Result<()> {
+    if let Some(text) = encodable_text(
         json_obj,
         field,
         json_field_name,
@@ -3185,19 +4171,12 @@ fn encode_zoned_decimal_field(
     )? {
         // Check BWZ policy: when field has BLANK WHEN ZERO and bwz_encode is enabled,
         // zero values are encoded as spaces instead of numeric zeros.
-        if field.blank_when_zero && options.bwz_encode {
-            let encoded = crate::numeric::encode_zoned_decimal_with_bwz(
-                &text,
-                spec.digits,
-                spec.scale,
-                spec.signed,
-                options.codepage,
-                options.bwz_encode,
-            )?;
-            if current_offset + field_len <= buffer.len() && encoded.len() == field_len {
-                buffer[current_offset..current_offset + field_len].copy_from_slice(&encoded);
-            }
-            return Ok(current_offset + field_len);
+        if field.blank_when_zero
+            && crate::numeric::should_encode_as_blank_when_zero(&text, options.bwz_encode)
+        {
+            let encoded =
+                vec![crate::charset::space_byte(options.codepage); usize::from(spec.digits)];
+            return write_encoded_field(field, &encoded, buffer, current_offset);
         }
 
         let preserved_format = encoding_metadata
@@ -3229,12 +4208,10 @@ fn encode_zoned_decimal_field(
             zero_policy,
         )?;
 
-        if current_offset + field_len <= buffer.len() && encoded.len() == field_len {
-            buffer[current_offset..current_offset + field_len].copy_from_slice(&encoded);
-        }
+        write_encoded_field(field, &encoded, buffer, current_offset)?;
     }
 
-    Ok(current_offset + field_len)
+    Ok(())
 }
 
 #[inline]
@@ -3246,10 +4223,8 @@ fn encode_packed_decimal_field(
     current_offset: usize,
     options: &EncodeOptions,
     spec: DecimalSpec,
-) -> Result<usize> {
-    let field_len = field.len as usize;
-
-    if let Some(text) = encodable_numeric_text(
+) -> Result<()> {
+    if let Some(text) = encodable_text(
         json_obj,
         field,
         json_field_name,
@@ -3258,12 +4233,10 @@ fn encode_packed_decimal_field(
     )? {
         let encoded =
             crate::numeric::encode_packed_decimal(&text, spec.digits, spec.scale, spec.signed)?;
-        if current_offset + field_len <= buffer.len() && encoded.len() == field_len {
-            buffer[current_offset..current_offset + field_len].copy_from_slice(&encoded);
-        }
+        write_encoded_field(field, &encoded, buffer, current_offset)?;
     }
 
-    Ok(current_offset + field_len)
+    Ok(())
 }
 
 #[derive(Copy, Clone)]
@@ -3281,9 +4254,7 @@ fn encode_binary_int_field(
     current_offset: usize,
     options: &EncodeOptions,
     spec: BinarySpec,
-) -> Result<usize> {
-    let field_len = field.len as usize;
-
+) -> Result<()> {
     let value = match json_obj.get(json_field_name) {
         None => None,
         Some(v) if v.is_null() => None,
@@ -3316,12 +4287,10 @@ fn encode_binary_int_field(
             })?
         };
         let encoded = crate::numeric::encode_binary_int(num, spec.bits, spec.signed)?;
-        if current_offset + field_len <= buffer.len() && encoded.len() == field_len {
-            buffer[current_offset..current_offset + field_len].copy_from_slice(&encoded);
-        }
+        write_encoded_field(field, &encoded, buffer, current_offset)?;
     }
 
-    Ok(current_offset + field_len)
+    Ok(())
 }
 
 /// Decode a file to JSONL format
@@ -3394,18 +4363,19 @@ pub fn decode_file_to_jsonl_with_policy(
 
     match options.format {
         RecordFormat::Fixed => {
-            process_fixed_records(schema, input, &mut output, options, policy, &mut summary)?;
+            process_fixed_records(schema, input, &mut output, options, policy, &mut summary)
         }
         RecordFormat::RDW => {
-            process_rdw_records(schema, input, &mut output, options, policy, &mut summary)?;
+            process_rdw_records(schema, input, &mut output, options, policy, &mut summary)
         }
         RecordFormat::Vb => {
-            process_vb_records(schema, input, &mut output, options, policy, &mut summary)?;
+            process_vb_records(schema, input, &mut output, options, policy, &mut summary)
         }
         RecordFormat::Text => {
-            process_text_records(schema, input, &mut output, options, policy, &mut summary)?;
+            process_text_records(schema, input, &mut output, options, policy, &mut summary)
         }
     }
+    .map_err(|error| with_fatal_record_index(error, options, &summary))?;
 
     let elapsed_ms = start_time.elapsed().as_millis();
     summary.processing_time_ms = u64::try_from(elapsed_ms).unwrap_or(u64::MAX);
@@ -3434,6 +4404,50 @@ pub fn decode_file_to_jsonl_with_policy(
     Ok(summary)
 }
 
+/// Name the record that ended a decode run, unless the error already does.
+///
+/// Output and internal failures belong to no record and are left alone.
+fn with_fatal_record_index(error: Error, options: &DecodeOptions, summary: &RunSummary) -> Error {
+    let located = error
+        .context
+        .as_ref()
+        .is_some_and(|context| context.record_index.is_some());
+    if located
+        || error.code() == ErrorCode::CBKC201_JSON_WRITE_ERROR
+        || error.family_prefix() == "CBKI"
+    {
+        return error;
+    }
+    match summary.failures.last() {
+        // Strict runs stop at the failure they noted last.
+        Some(failure) if options.strict_mode => error.with_record(failure.record_index),
+        // Otherwise framing broke after the records counted so far. With none
+        // counted, the layout itself may have been refused before any read.
+        _ if summary.total_records() > 0 => error.with_record(summary.total_records() + 1),
+        _ => error,
+    }
+}
+
+/// Called immediately after counting a failed record. Zero tolerates no
+/// errors, so it stops at the same point as a limit of one.
+fn stop_after_failure(summary: &RunSummary, strict: bool, limit: Option<u64>) -> bool {
+    strict || limit.is_some_and(|limit| summary.records_with_errors >= limit)
+}
+
+fn note_decode_failure(
+    summary: &mut RunSummary,
+    options: &DecodeOptions,
+    record_index: u64,
+    error: Error,
+) -> Result<()> {
+    summary.note_failure(record_index, &error);
+    telemetry::record_error(error.family_prefix());
+    if stop_after_failure(summary, options.strict_mode, options.max_errors) {
+        return Err(error.with_record(record_index));
+    }
+    Ok(())
+}
+
 fn process_fixed_records<R: Read, W: Write>(
     schema: &Schema,
     reader: R,
@@ -3452,7 +4466,8 @@ fn process_fixed_records<R: Read, W: Write>(
     let mut record_index = 0u64;
     let mut record_offset = 0u64;
 
-    while let Some(record_data) = reader.read_record()? {
+    let mut record_data = Vec::new();
+    while reader.read_record_into(&mut record_data)? {
         record_index += 1;
         let current_offset = record_offset;
         record_offset = record_offset.saturating_add(record_data.len() as u64);
@@ -3465,16 +4480,11 @@ fn process_fixed_records<R: Read, W: Write>(
         summary.bytes_processed += record_data.len() as u64;
         telemetry::record_read(record_data.len(), options);
 
-        let raw_data_for_decode = match options.emit_raw {
-            crate::options::RawMode::Record => Some(record_data.clone()),
-            _ => None,
-        };
-
         match decode_record_with_scratch_and_raw(
             schema,
             &record_data,
             options,
-            raw_data_for_decode.as_deref(),
+            None, // Record capture reads the payload directly. Fixed has no RDW header.
             record_index,
             Some(current_offset),
             &mut scratch,
@@ -3484,11 +4494,7 @@ fn process_fixed_records<R: Read, W: Write>(
                 summary.records_processed += 1;
             }
             Err(error) => {
-                summary.note_failure(record_index, &error);
-                telemetry::record_error(error.family_prefix());
-                if options.strict_mode {
-                    return Err(error);
-                }
+                note_decode_failure(summary, options, record_index, error)?;
             }
         }
     }
@@ -3554,11 +4560,7 @@ fn process_text_records<R: Read, W: Write>(
                 summary.records_processed += 1;
             }
             Err(error) => {
-                summary.note_failure(record_index, &error);
-                telemetry::record_error(error.family_prefix());
-                if options.strict_mode {
-                    return Err(error);
-                }
+                note_decode_failure(summary, options, record_index, error)?;
             }
         }
     }
@@ -3600,15 +4602,24 @@ fn decode_worker_pool(
         max_window_size,
         move |work: DecodeWork, scratch: &mut crate::memory::ScratchBuffers| {
             let warning_count_before = warning_count();
-            let result = decode_record_with_scratch_and_raw(
+            // Count short RDW/VB payloads in input order alongside field
+            // errors. The reader may already be several records ahead.
+            let result = crate::file::rdw::validate_payload_length(
                 &schema,
-                &work.payload,
-                &options,
-                work.raw_data.as_deref(),
                 work.record_index,
-                Some(work.record_offset),
-                scratch,
-            );
+                work.payload.len(),
+            )
+            .and_then(|()| {
+                decode_record_with_scratch_and_raw(
+                    &schema,
+                    &work.payload,
+                    &options,
+                    work.raw_data.as_deref(),
+                    work.record_index,
+                    Some(work.record_offset),
+                    scratch,
+                )
+            });
             let warnings = warning_count().saturating_sub(warning_count_before);
             DecodeOutcome {
                 result,
@@ -3654,11 +4665,7 @@ fn process_decode_batch<W: Write>(
                 summary.records_processed += 1;
             }
             Err(error) => {
-                summary.note_failure(record_index, &error);
-                telemetry::record_error(error.family_prefix());
-                if options.strict_mode {
-                    first_error = Some(error);
-                }
+                first_error = note_decode_failure(summary, options, record_index, error).err();
             }
         }
     }
@@ -3791,24 +4798,12 @@ fn process_rdw_records<R: Read, W: Write>(
             increment_warning_counter();
         }
 
-        // The fixed-length underflow guard only applies to genuinely
-        // fixed-length schemas. For variable-length records driven by a tail
-        // OCCURS DEPENDING ON, `lrecl_fixed` holds the *maximum* allocation
-        // (base prefix + max occurrences), so a valid record shorter than that
-        // maximum must not be rejected here. The ODO-aware record decoder below
-        // resolves the actual length from the counter and still raises
-        // `CBKD301_RECORD_TOO_SHORT` when the payload is genuinely too short.
-        if let Some(schema_lrecl) = schema.lrecl_fixed
-            && schema.tail_odo.is_none()
-            && rdw_record.payload.len() < schema_lrecl as usize
-        {
-            let error = rdw_underflow_error(schema_lrecl, rdw_record.payload.len());
-
-            summary.note_failure(record_index, &error);
-            telemetry::record_error(error.family_prefix());
-            if options.strict_mode {
-                return Err(error);
-            }
+        if let Err(error) = crate::file::rdw::validate_payload_length(
+            schema,
+            record_index,
+            rdw_record.payload.len(),
+        ) {
+            note_decode_failure(summary, options, record_index, error)?;
             continue;
         }
 
@@ -3828,11 +4823,7 @@ fn process_rdw_records<R: Read, W: Write>(
                 summary.records_processed += 1;
             }
             Err(error) => {
-                summary.note_failure(record_index, &error);
-                telemetry::record_error(error.family_prefix());
-                if options.strict_mode {
-                    return Err(error);
-                }
+                note_decode_failure(summary, options, record_index, error)?;
             }
         }
     }
@@ -3870,22 +4861,10 @@ fn process_vb_records<R: Read, W: Write>(
             increment_warning_counter();
         }
 
-        // Same fixed-length underflow guard as the RDW path: it only applies
-        // to genuinely fixed-length schemas. For variable-length records
-        // driven by a tail OCCURS DEPENDING ON, `lrecl_fixed` holds the
-        // *maximum* allocation, so a valid record shorter than that maximum
-        // must not be rejected here.
-        if let Some(schema_lrecl) = schema.lrecl_fixed
-            && schema.tail_odo.is_none()
-            && vb_record.payload.len() < schema_lrecl as usize
+        if let Err(error) =
+            crate::file::rdw::validate_payload_length(schema, record_index, vb_record.payload.len())
         {
-            let error = rdw_underflow_error(schema_lrecl, vb_record.payload.len());
-
-            summary.note_failure(record_index, &error);
-            telemetry::record_error(error.family_prefix());
-            if options.strict_mode {
-                return Err(error);
-            }
+            note_decode_failure(summary, options, record_index, error)?;
             continue;
         }
 
@@ -3905,11 +4884,7 @@ fn process_vb_records<R: Read, W: Write>(
                 summary.records_processed += 1;
             }
             Err(error) => {
-                summary.note_failure(record_index, &error);
-                telemetry::record_error(error.family_prefix());
-                if options.strict_mode {
-                    return Err(error);
-                }
+                note_decode_failure(summary, options, record_index, error)?;
             }
         }
     }
@@ -3977,27 +4952,6 @@ fn process_vb_records_parallel<R: Read, W: Write>(
             increment_warning_counter();
         }
 
-        if let Some(schema_lrecl) = schema.lrecl_fixed
-            && schema.tail_odo.is_none()
-            && vb_record.payload.len() < schema_lrecl as usize
-        {
-            let error = rdw_underflow_error(schema_lrecl, vb_record.payload.len());
-
-            summary.note_failure(record_index, &error);
-            telemetry::record_error(error.family_prefix());
-            if options.strict_mode {
-                let pending_result = if batch_len > 0 {
-                    process_decode_batch(&mut pool, batch_len, output, options, summary)
-                } else {
-                    Ok(())
-                };
-                let _ = pool.shutdown();
-                pending_result?;
-                return Err(error);
-            }
-            continue;
-        }
-
         let full_raw_data = vb_raw_data(&vb_record, options.emit_raw);
 
         if let Err(error) = pool.submit(DecodeWork {
@@ -4044,13 +4998,6 @@ fn process_vb_records_parallel<R: Read, W: Write>(
             format!("decode worker pool shutdown failed: {error}"),
         )
     })
-}
-
-fn rdw_underflow_error(schema_lrecl: u32, payload_len: usize) -> Error {
-    Error::new(
-        ErrorCode::CBKF221_RDW_UNDERFLOW,
-        format!("RDW payload too short: {payload_len} bytes, schema requires {schema_lrecl} bytes"),
-    )
 }
 
 fn rdw_raw_data(
@@ -4111,27 +5058,6 @@ fn process_rdw_records_parallel<R: Read, W: Write>(
         telemetry::record_read(record_bytes, options);
         if rdw_record.reserved() != 0 {
             increment_warning_counter();
-        }
-
-        if let Some(schema_lrecl) = schema.lrecl_fixed
-            && schema.tail_odo.is_none()
-            && rdw_record.payload.len() < schema_lrecl as usize
-        {
-            let error = rdw_underflow_error(schema_lrecl, rdw_record.payload.len());
-
-            summary.note_failure(record_index, &error);
-            telemetry::record_error(error.family_prefix());
-            if options.strict_mode {
-                let pending_result = if batch_len > 0 {
-                    process_decode_batch(&mut pool, batch_len, output, options, summary)
-                } else {
-                    Ok(())
-                };
-                let _ = pool.shutdown();
-                pending_result?;
-                return Err(error);
-            }
-            continue;
         }
 
         let full_raw_data = rdw_raw_data(&rdw_record, options.emit_raw);
@@ -4259,9 +5185,8 @@ fn process_encode_batch<W: Write>(
                 // `position` is batch-relative; report the record's absolute index.
                 summary.note_failure(records_before_batch + position as u64 + 1, &error);
                 telemetry::record_error(error.family_prefix());
-                if options.strict_mode {
-                    stop_after_error = true;
-                }
+                stop_after_error =
+                    stop_after_failure(summary, options.strict_mode, options.max_errors);
             }
         }
     }
@@ -4573,7 +5498,7 @@ fn process_encode_jsonl_sequential<R: BufRead, W: Write>(
             Err(error) => {
                 summary.note_failure(records_seen, &error);
                 telemetry::record_error(error.family_prefix());
-                if options.strict_mode {
+                if stop_after_failure(summary, options.strict_mode, options.max_errors) {
                     break;
                 }
             }
@@ -4730,23 +5655,24 @@ mod tests {
     }
 
     #[test]
-    fn rdw_odo_length_preserves_storage_after_nested_group() -> Result<()> {
+    fn rdw_odo_length_counts_storage_outside_nested_group() -> Result<()> {
         let copybook_text = r"
             01 RECORD.
                05 HEADER PIC X(1).
+               05 STATUS-CODE PIC X(2).
                05 WRAP.
                   10 CNT PIC 9(3).
                   10 ITEMS OCCURS 1 TO 5 DEPENDING ON CNT PIC X(4).
-               05 TRAILER PIC X(2).
         ";
         let schema = parse_copybook(copybook_text)?;
         let json = serde_json::json!({
             "HEADER": "H",
-            "WRAP": {"CNT": "002", "ITEMS": ["ABCD", "WXYZ"]},
-            "TRAILER": "TT"
+            "STATUS-CODE": "TT",
+            "WRAP": {"CNT": "002", "ITEMS": ["ABCD", "WXYZ"]}
         });
 
-        assert_eq!(rdw_record_length_for_json(&schema, &json), Some(14));
+        let scope = JsonScope::resolve(&schema.fields, json.as_object().unwrap());
+        assert_eq!(rdw_record_length_for_json(&schema, &scope), Some(14));
         Ok(())
     }
 

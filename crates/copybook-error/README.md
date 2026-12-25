@@ -2,10 +2,8 @@
 
 Error types and taxonomy for copybook-rs.
 
-This crate provides a comprehensive error taxonomy with stable error codes
-for all failure modes in the copybook processing system.
-
-**64 error codes across 10 families** covering parse, schema, data, encoding, record, character set, file, infrastructure, audit, and Arrow/writer errors.
+Use the [error code reference](https://github.com/EffortlessMetrics/copybook-rs/blob/main/docs/reference/ERROR_CODES.md)
+to look up a diagnostic by its stable code.
 
 ## Public API
 

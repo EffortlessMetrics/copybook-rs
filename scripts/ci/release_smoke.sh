@@ -207,6 +207,16 @@ on_exit() {
 
 trap 'on_exit' EXIT
 
+verify_cli_version() {
+  local actual
+  actual="$("$1" --version)"
+  if [ "${actual}" != "copybook ${VERSION}" ]; then
+    printf 'expected copybook %s, got %s\n' "${VERSION}" "${actual}" >&2
+    exit 1
+  fi
+  printf '%s\n' "${actual}"
+}
+
 install_copybook_cli() {
   local features="$1"
   local target_root="$2"
@@ -359,6 +369,11 @@ emit_smoke_manifest() {
   local mode="$2"
 
   if [ "${mode}" = "local" ]; then
+    local repo_path="${REPO_ROOT}"
+    # Cargo on Windows cannot open an MSYS "/c/..." path.
+    if command -v cygpath >/dev/null 2>&1; then
+      repo_path="$(cygpath -m "${REPO_ROOT}")"
+    fi
     cat > "${manifest_path}" <<EOF
 [package]
 name = "copybook-smoke"
@@ -366,8 +381,8 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-copybook = { path = "${REPO_ROOT}/crates/copybook" }
-copybook-rs = { path = "${REPO_ROOT}/crates/copybook-rs" }
+copybook = { path = "${repo_path}/crates/copybook" }
+copybook-rs = { path = "${repo_path}/crates/copybook-rs" }
 EOF
     return
   fi
@@ -496,11 +511,14 @@ run_advise_probes() {
   json_assert assert "${dir}/advise_fixed.json" "effective_options.format" "fixed"
   json_assert refute "${dir}/advise_fixed.json" "verdict" "partial-unknown"
 
-  # VB flows into effective options literally.
-  expect_exit 0 -- "${copybook_cli}" support --advise "${dir}/tail_odo.cpy" \
+  # VB flows into effective options literally. No ledger evidence covers these
+  # constructs under VB, so the honest verdict is partial-unknown (exit 3).
+  expect_exit 3 -- "${copybook_cli}" support --advise "${dir}/tail_odo.cpy" \
     --record-format vb --format json > "${dir}/advise_vb.json"
   validate_advise_envelope "${dir}/advise_vb.json"
   json_assert assert "${dir}/advise_vb.json" "effective_options.format" "vb"
+  json_assert assert "${dir}/advise_vb.json" "verdict" "partial-unknown"
+  json_assert refute "${dir}/advise_vb.json" "verdict" "supported"
 
   # Invalid input: exit 3 with the actionable parse identity, schema-valid.
   expect_exit 3 -- "${copybook_cli}" support --advise "${dir}/nontail_odo.cpy" \
@@ -518,12 +536,13 @@ run_advise_probes() {
   validate_advise_envelope "${dir}/advise_corpus.json"
   json_assert assert "${dir}/advise_corpus.json" "verdict" "invalid-input"
 
-  # Ordinary mixed-construct case: honest non-supported literal, never inflated.
-  expect_exit 3 -- "${copybook_cli}" support --advise "${FIXTURE_COPYBOOK}" \
+  # Ordinary mixed-construct case (alphanumeric, display, packed): every
+  # construct has ledger evidence under the fixed format.
+  expect_exit 0 -- "${copybook_cli}" support --advise "${FIXTURE_COPYBOOK}" \
     --format json > "${dir}/advise_mixed.json"
   validate_advise_envelope "${dir}/advise_mixed.json"
-  json_assert assert "${dir}/advise_mixed.json" "verdict" "partial-unknown"
-  json_assert refute "${dir}/advise_mixed.json" "verdict" "supported"
+  json_assert assert "${dir}/advise_mixed.json" "verdict" "supported"
+  json_assert refute "${dir}/advise_mixed.json" "verdict" "partial-unknown"
 }
 
 # Bounded, sanitized acceptance receipt (#988): hashes and outcomes only,
@@ -540,7 +559,7 @@ emit_acceptance_receipt() {
   plan_digest="not-computed"
   if [ "${OPERATOR_BIN:-0}" = "1" ] || [ "${SMOKE_MODE:-registry}" = "local" ]; then
     plan_digest="not-applicable (workspace-assisted execution)"
-  elif (cargo run -q -p xtask -- publish plan --format json > "${RUN_DIR}/plan.json" 2>/dev/null); then
+  elif (cargo run --locked -q -p xtask -- publish plan --format json > "${RUN_DIR}/plan.json" 2>/dev/null); then
     plan_digest="$(sha256_file "${RUN_DIR}/plan.json")"
   fi
   RECEIPT_STATUS="${status}" RECEIPT_END="${SMOKE_END_EPOCH}" \
@@ -585,7 +604,9 @@ receipt = {
     },
     "mode": os.environ.get("SMOKE_MODE", "registry"),
     "execution_kind": ("workspace-assisted (operator COPYBOOK_CLI_BIN)"
-                       if os.environ.get("OPERATOR_BIN") == "1" else "registry-only"),
+                       if os.environ.get("OPERATOR_BIN") == "1" else
+                       "workspace-assisted (local dependencies)"
+                       if os.environ.get("SMOKE_MODE") == "local" else "registry-only"),
     "toolchain": os.environ["RECEIPT_RUSTC"],
     "executable": {
         "path": durable(os.environ.get("COPYBOOK_CLI_BIN", "registry-installed")),
@@ -645,12 +666,12 @@ if [ "${RELEASE_SMOKE_ADVISORY:-0}" = "1" ]; then
   INSTALL_ARROW="${RUN_DIR}/copybook-arrow"
   echo "Installing copybook-cli@${VERSION} (arrow feature, advisory)"
   install_copybook_cli "arrow" "${INSTALL_ARROW}"
-  "${INSTALL_ARROW}/bin/copybook" --version
+  verify_cli_version "${INSTALL_ARROW}/bin/copybook"
 
   INSTALL_AUDIT="${RUN_DIR}/copybook-audit"
   echo "Installing copybook-cli@${VERSION} (audit feature, advisory)"
   install_copybook_cli "audit" "${INSTALL_AUDIT}"
-  "${INSTALL_AUDIT}/bin/copybook" --version
+  verify_cli_version "${INSTALL_AUDIT}/bin/copybook"
   "${INSTALL_AUDIT}/bin/copybook" audit --help >/dev/null
 
   echo "Advisory experimental-adapter smoke completed successfully."
@@ -678,7 +699,7 @@ fi
 # receipt must not infer the execution kind from its presence.
 export COPYBOOK_CLI_BIN OPERATOR_BIN
 
-"${COPYBOOK_CLI_BIN}" --version
+verify_cli_version "${COPYBOOK_CLI_BIN}"
 "${COPYBOOK_CLI_BIN}" --help >/dev/null
 
 emit_smoke_manifest "${PROJECT_DIR}/Cargo.toml" "${SMOKE_MODE}"

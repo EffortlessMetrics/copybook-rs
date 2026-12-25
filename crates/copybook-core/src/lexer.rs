@@ -180,8 +180,8 @@ pub enum Token {
     #[regex(r"[0-9]+", priority = 4, callback = |lex| lex.slice().parse::<u32>().ok())]
     Number(u32),
 
-    /// COBOL identifier or data name.
-    #[regex(r"[A-Za-z][A-Za-z0-9\-]*", priority = 1, callback = |lex| lex.slice().to_string())]
+    /// COBOL identifier or data name (COBOL-2002 also allows underscores).
+    #[regex(r"[A-Za-z][A-Za-z0-9_\-]*", priority = 1, callback = |lex| lex.slice().to_string())]
     Identifier(String),
 
     /// Quoted string literal (single or double quotes).
@@ -364,6 +364,7 @@ impl<'a> Lexer<'a> {
         O: Into<LexerOptions>,
     {
         let options = options.into();
+        let input = strip_file_markers(input);
         let format = detect_format(input);
         let lines = preprocess_lines(input, format, options);
 
@@ -436,11 +437,27 @@ impl<'a> Lexer<'a> {
             let line = &self.lines[i];
 
             if line.is_comment {
+                // Keep the line break so reported line numbers match the source.
+                result.push('\n');
                 i += 1;
                 continue;
             }
 
             if line.is_continuation && i > 0 {
+                // A quote at the start of a continuation line resumes the
+                // literal left open above; it neither closes nor opens one.
+                let joined_len = result.trim_end_matches('\n').len();
+                let line_start = result[..joined_len].rfind('\n').map_or(0, |pos| pos + 1);
+                if let Some(quote) = open_quote(&result[line_start..joined_len])
+                    && let Some(rest) = line.content.trim_start().strip_prefix(quote)
+                {
+                    result.truncate(joined_len);
+                    result.push_str(rest);
+                    result.push('\n');
+                    i += 1;
+                    continue;
+                }
+
                 if result.ends_with('\n') {
                     result.pop();
                 }
@@ -477,18 +494,125 @@ impl<'a> Lexer<'a> {
     }
 }
 
+/// Remove a leading byte order mark and a trailing Ctrl-Z end-of-file marker
+///
+/// Editors and file transfers add them; they are not source text.
+fn strip_file_markers(input: &str) -> &str {
+    let input = input.strip_prefix('\u{FEFF}').unwrap_or(input);
+    let source_len = input
+        .trim_end_matches(|c: char| c == '\u{1A}' || c.is_whitespace())
+        .len();
+    match input[source_len..].find('\u{1A}') {
+        Some(marker) => &input[..source_len + marker],
+        None => input,
+    }
+}
+
+/// Whether the line is a `>>SOURCE FORMAT` directive, which carries no storage
+///
+/// The format is still detected from the other lines.
+fn is_source_directive(line: &str) -> bool {
+    line.trim_start_matches(|c: char| c.is_ascii_digit() || c.is_whitespace())
+        .strip_prefix(">>")
+        .and_then(|directive| directive.split_whitespace().next())
+        .is_some_and(|word| word.eq_ignore_ascii_case("SOURCE"))
+}
+
+/// Whether the line has `*` (comment) or `/` (page eject) in indicator column 7
+fn is_indicator_comment(line: &str) -> bool {
+    matches!(line.as_bytes().get(6), Some(b'*' | b'/'))
+}
+
+/// Whether columns 1-6 hold a sequence number rather than source text
+///
+/// Six digits need only a valid indicator in column 7. A shorter, blank-padded
+/// number could be a free-form level number, so it counts only when the code
+/// area behind it starts with a data description entry of its own.
+fn has_sequence_number(line: &str) -> bool {
+    let (Some(sequence), Some(rest)) = (line.get(..6), line.get(6..)) else {
+        return false;
+    };
+
+    if sequence.bytes().all(|b| b.is_ascii_digit()) {
+        return rest.starts_with([' ', '*', '-', '/']);
+    }
+
+    !sequence.trim().is_empty()
+        && sequence.bytes().all(|b| b.is_ascii_digit() || b == b' ')
+        && rest.strip_prefix(' ').is_some_and(starts_with_level_entry)
+}
+
+/// Whether the text starts with a level number followed by a word
+fn starts_with_level_entry(text: &str) -> bool {
+    let mut words = text.split_whitespace();
+
+    words.next().is_some_and(|word| {
+        word.len() <= 2
+            && word.bytes().all(|b| b.is_ascii_digit())
+            && matches!(word.parse::<u8>(), Ok(1..=49 | 66 | 77 | 88))
+    }) && words
+        .next()
+        .is_some_and(|name| name.starts_with(|c: char| c.is_ascii_alphabetic()))
+}
+
+/// Whether a data description entry starts left of the fixed-form code area
+///
+/// Fixed-form processing would discard its level number, so such a line can
+/// only be free-form. A tag in the sequence area is not an entry: the code area
+/// behind it starts with its own level number (`10 MAR  05 FIELD ...`), or
+/// column 7 holds a continuation hyphen, which cannot end a data name.
+fn has_level_before_code_area(line: &str) -> bool {
+    if line.len() - line.trim_start().len() >= 7 || !starts_with_level_entry(line) {
+        return false;
+    }
+
+    !line.get(6..).is_some_and(|rest| {
+        rest.starts_with("- ")
+            || rest
+                .strip_prefix(' ')
+                .is_some_and(|code| code.trim_start().starts_with(|c: char| c.is_ascii_digit()))
+    })
+}
+
+/// Whether column 7 starts a free-form inline comment behind short source text
+///
+/// `01 R. *> note` is source, while `10 MAR*> note` is a tagged comment line.
+fn is_inline_comment_at_indicator(line: &str) -> bool {
+    line.get(5..)
+        .is_some_and(|rest| rest.starts_with(" *>") || rest.starts_with(".*>"))
+}
+
 /// Detect whether the input is fixed-form or free-form COBOL
 fn detect_format(input: &str) -> CobolFormat {
     let lines: Vec<&str> = input.lines().collect();
     let mut fixed_form_indicators = 0;
     let mut total_content_lines = 0;
+    let mut sequence_numbered = false;
+    let mut level_before_code_area = false;
 
     for line in &lines {
-        if line.trim().is_empty() || line.trim_start().starts_with('*') {
+        if line.trim().is_empty() || line.trim_start().starts_with('*') || is_source_directive(line)
+        {
+            continue;
+        }
+
+        sequence_numbered |= has_sequence_number(line);
+
+        if is_indicator_comment(line) && !is_inline_comment_at_indicator(line) {
+            // A comment is never evidence of free-form source: its sequence area
+            // may hold a change tag, and its text may be blank or missing.
+            let sequence = &line.as_bytes()[..6];
+            if sequence.iter().all(u8::is_ascii_alphanumeric)
+                || sequence.iter().all(|b| b.is_ascii_digit() || *b == b' ')
+            {
+                total_content_lines += 1;
+                fixed_form_indicators += 1;
+            }
             continue;
         }
 
         total_content_lines += 1;
+        level_before_code_area |= has_level_before_code_area(line);
 
         if line.len() >= 8 && line.is_char_boundary(6) && line.is_char_boundary(7) {
             let first_six = &line[0..6];
@@ -506,6 +630,10 @@ fn detect_format(input: &str) -> CobolFormat {
         if line.len() == 72 || line.len() == 80 {
             fixed_form_indicators += 1;
         }
+    }
+
+    if level_before_code_area && !sequence_numbered {
+        return CobolFormat::Free;
     }
 
     if total_content_lines > 0 && (fixed_form_indicators * 100 / total_content_lines) >= 50 {
@@ -545,7 +673,7 @@ fn process_fixed_form_line(line: &str, line_num: usize) -> ProcessedLine<'_> {
         };
     }
 
-    if line.starts_with('*') {
+    if line.starts_with('*') || is_indicator_comment(line) || is_source_directive(line) {
         return ProcessedLine {
             content: line,
             _original_line: line_num,
@@ -581,11 +709,37 @@ fn process_fixed_form_line(line: &str, line_num: usize) -> ProcessedLine<'_> {
     }
 }
 
+/// Byte offset of an inline comment (`*>`) that is not inside a quoted literal
+fn inline_comment_start(line: &str) -> Option<usize> {
+    let mut open_quote = None;
+
+    for (pos, c) in line.char_indices() {
+        match open_quote {
+            Some(quote) if c == quote => open_quote = None,
+            Some(_) => {}
+            None if c == '"' || c == '\'' => open_quote = Some(c),
+            None if line[pos..].starts_with("*>") => return Some(pos),
+            None => {}
+        }
+    }
+
+    None
+}
+
+/// The quote character of a literal that is still open at the end of the text
+fn open_quote(text: &str) -> Option<char> {
+    text.chars().fold(None, |open, c| match open {
+        Some(quote) if c == quote => None,
+        None if c == '"' || c == '\'' => Some(c),
+        _ => open,
+    })
+}
+
 /// Process a free-form COBOL line
 fn process_free_form_line(line: &str, line_num: usize, options: LexerOptions) -> ProcessedLine<'_> {
     let trimmed = line.trim_start();
 
-    if trimmed.starts_with('*') {
+    if trimmed.starts_with('*') || is_source_directive(line) {
         return ProcessedLine {
             content: line,
             _original_line: line_num,
@@ -595,7 +749,7 @@ fn process_free_form_line(line: &str, line_num: usize, options: LexerOptions) ->
     }
 
     let content = if options.allow_inline_comments && !options.strict_comments {
-        if let Some(comment_pos) = line.find("*>") {
+        if let Some(comment_pos) = inline_comment_start(line) {
             line[..comment_pos].trim_end()
         } else {
             line

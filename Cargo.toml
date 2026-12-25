@@ -83,7 +83,9 @@ copybook-support-matrix = { version = "=0.9.0", path = "crates/copybook-support-
 
 # Core dependencies
 serde = { version = "1.0.228", features = ["derive"] }
-serde_json = { version = "1.0.150", features = ["preserve_order"] }
+# float_roundtrip: without it JSON numbers parse up to one ULP off, so COMP-1
+# and COMP-2 fields do not survive binary -> JSON -> binary.
+serde_json = { version = "1.0.150", features = ["float_roundtrip", "preserve_order"] }
 jsonschema = "0.46"
 serde_plain = "1.0.2"
 thiserror = "2.0.18"

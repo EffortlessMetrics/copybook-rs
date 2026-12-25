@@ -13,18 +13,17 @@
 use copybook_core::{ErrorCode, FieldKind, parse_copybook};
 
 #[test]
-fn bdd_scenario_invalid_copybook_syntax() {
+fn bdd_scenario_invalid_copybook_syntax() -> anyhow::Result<()> {
     // Scenario: User provides copybook with invalid syntax
     // Given: A copybook with invalid PIC clause
     // When: The copybook is parsed
     // Then: An appropriate error should be returned
 
     let copybook = "01 TEST-FIELD PIC INVALID(5).";
-    let result = parse_copybook(copybook);
-
-    assert!(result.is_err());
-    let err = result.unwrap_err();
-    assert!(matches!(err.code(), ErrorCode::CBKP001_SYNTAX));
+    anyhow::ensure!(
+        matches!(parse_copybook(copybook), Err(error) if error.code() == ErrorCode::CBKP101_INVALID_PIC)
+    );
+    Ok(())
 }
 
 #[test]
@@ -85,7 +84,8 @@ fn bdd_scenario_invalid_odo_clause() {
     let copybook = r#"
         01  RECORD.
             05  COUNT  PIC 9(3).
-            05  FIELD  PIC 9(5) OCCURS 0 TO 100 TIMES DEPENDING ON INVALID.
+            05  FIELD  PIC 9(5) OCCURS 0 TO 100 TIMES
+               DEPENDING ON INVALID.
     "#;
     let result = parse_copybook(copybook);
 
@@ -149,22 +149,13 @@ fn bdd_scenario_comp3_packed_decimal() {
 }
 
 #[test]
-fn bdd_scenario_binary_comp4() {
-    // Scenario: User provides copybook with BINARY/COMP-4
-    // Given: A copybook with COMP-4
-    // When: The copybook is parsed
-    // Then: The field should be identified as binary
-
+fn bdd_scenario_binary_comp4() -> anyhow::Result<()> {
+    // An unsupported usage must never silently fall back to DISPLAY.
     let copybook = "01 BINARY-FIELD PIC S9(9) COMP-4.";
-    let result = parse_copybook(copybook);
-
-    assert!(result.is_ok());
-    let schema = result.unwrap();
-    assert!(!schema.all_fields()[0].is_binary());
-    assert!(matches!(
-        schema.all_fields()[0].kind,
-        FieldKind::ZonedDecimal { .. }
-    ));
+    anyhow::ensure!(
+        matches!(parse_copybook(copybook), Err(error) if error.code() == ErrorCode::CBKP011_UNSUPPORTED_CLAUSE)
+    );
+    Ok(())
 }
 
 #[test]
@@ -445,7 +436,7 @@ fn bdd_scenario_complex_pic() {
 }
 
 #[test]
-fn bdd_scenario_comment_in_middle() {
+fn bdd_scenario_comment_in_middle() -> anyhow::Result<()> {
     // Scenario: User provides copybook with comment in middle
     // Given: A copybook with comment lines interspersed
     // When: The copybook is parsed
@@ -454,12 +445,13 @@ fn bdd_scenario_comment_in_middle() {
     let copybook = r#"
         01  RECORD.
             05  FIELD-1  PIC 9(5).
-        * This is a comment
+      *     05  COMMENTED-OUT  PIC X(50).
             05  FIELD-2  PIC X(10).
     "#;
-    let result = parse_copybook(copybook);
-
-    assert!(result.is_ok());
+    let schema = parse_copybook(copybook)?;
+    anyhow::ensure!(schema.lrecl_fixed == Some(15));
+    anyhow::ensure!(schema.find_field("RECORD.COMMENTED-OUT").is_none());
+    Ok(())
 }
 
 #[test]
@@ -496,22 +488,22 @@ fn bdd_scenario_error_message_context() {
 }
 
 #[test]
-fn bdd_scenario_error_code_classification() {
+fn bdd_scenario_error_code_classification() -> anyhow::Result<()> {
     // Scenario: Different error types are classified correctly
     // Given: Various invalid copybooks
     // When: The copybooks are parsed
     // Then: Appropriate error codes should be returned
 
-    // Test invalid PIC
-    let result1 = parse_copybook("01 FIELD PIC INVALID.");
-    assert!(result1.is_err());
-    let err1 = result1.unwrap_err();
-    assert!(matches!(err1.code(), ErrorCode::CBKP001_SYNTAX));
-
-    // Test invalid level
-    let result2 = parse_copybook("99 FIELD PIC 9(5).");
-    // Level 99 is special
-    assert!(result2.is_err() || result2.is_ok());
+    for (source, code) in [
+        ("01 FIELD PIC INVALID.", ErrorCode::CBKP101_INVALID_PIC),
+        ("99 FIELD PIC 9(5).", ErrorCode::CBKP001_SYNTAX),
+    ] {
+        anyhow::ensure!(
+            matches!(parse_copybook(source), Err(error) if error.code() == code),
+            "{source}"
+        );
+    }
+    Ok(())
 }
 
 #[test]

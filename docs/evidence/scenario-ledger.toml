@@ -147,10 +147,10 @@ fixed_rdw_vb_applicability = ["fixed", "rdw"]
 codepage_applicability = ["all"]
 worker_applicability = "not_applicable"
 stable_error_or_rejection_identity = "CBKP022_NESTED_ODO"
-known_limitations_or_remediation = "O5/O6 nesting is rejected by design; the supported O1-O4 subset needs its own row before any partial claim."
+known_limitations_or_remediation = "Tail ODO (O1-O3) is supported. An ODO inside another OCCURS or ODO (O5) is rejected."
 shared_evidence_relationships = ["stable-error:CBKP022_NESTED_ODO"]
 
-last_verified_full_sha = "2cde1ed1aa699fca10c41ee6298670a5458e98f3"
+last_verified_full_sha = "25a7a3ecdf49917c17bcabfa4ae283350ffc11ee"
 
 [[scenarios]]
 scenario_id = "struct.odo.over_redefines"
@@ -176,7 +176,7 @@ stable_error_or_rejection_identity = "CBKP023_ODO_REDEFINES"
 known_limitations_or_remediation = "Restructure so the ODO driver does not overlay a REDEFINES group; no flag or dialect escape exists."
 shared_evidence_relationships = ["stable-error:CBKP023_ODO_REDEFINES"]
 
-last_verified_full_sha = "2cde1ed1aa699fca10c41ee6298670a5458e98f3"
+last_verified_full_sha = "25a7a3ecdf49917c17bcabfa4ae283350ffc11ee"
 
 [[scenarios]]
 scenario_id = "struct.odo.dialect_minimum"
@@ -537,12 +537,15 @@ scenario_id = "struct.level88.codec_context"
 feature_identity = "level-88"
 support_status = "supported"
 stability_class = "stable"
-required_evidence_layers = ["decode"]
-parse_evidence = [{ kind = "not_applicable", reason = "context behavior proven at decode" }]
-layout_evidence = [{ kind = "not_applicable", reason = "context behavior proven at decode" }]
-decode_evidence = [
+required_evidence_layers = ["parse", "decode"]
+parse_evidence = [
   { ref = "crates/copybook-core/tests/golden_fixtures_ac2_level88_after_odo.rs::test_ac2_basic_level88_after_odo_pass", kind = "direct" },
   { ref = "crates/copybook-core/tests/golden_fixtures_ac5_redefines_level88_interactions.rs::test_ac5_basic_level88_with_redefines_pass", kind = "direct" },
+]
+layout_evidence = [{ kind = "not_applicable", reason = "context behavior proven at decode" }]
+decode_evidence = [
+  { ref = "crates/copybook-codec/tests/occurs_codec.rs::decode_occurs_with_level88", kind = "direct" },
+  { ref = "crates/copybook-codec/tests/redefines_codec.rs::test_decode_redefines_with_level88", kind = "direct" },
 ]
 encode_evidence = [{ kind = "not_applicable", reason = "condition names never encode to record bytes" }]
 round_trip_evidence = [{ kind = "not_applicable", reason = "condition names never round-trip through record bytes" }]
@@ -552,10 +555,10 @@ fixed_rdw_vb_applicability = ["fixed", "rdw"]
 codepage_applicability = ["all"]
 worker_applicability = "single"
 stable_error_or_rejection_identity = "none"
-known_limitations_or_remediation = "Parent-field value relationship asserted inside the golden anchors."
+known_limitations_or_remediation = "The parser preserves level-88 conditions with ODO and REDEFINES. Decode tests verify parent values in fixed arrays and redefined fields."
 shared_evidence_relationships = ["ledger:struct.level88.single_value", "fixed-rdw:format.fixed.basic", "fixed-rdw:format.rdw.basic"]
 
-last_verified_full_sha = "2cde1ed1aa699fca10c41ee6298670a5458e98f3"
+last_verified_full_sha = "25a7a3ecdf49917c17bcabfa4ae283350ffc11ee"
 
 [[scenarios]]
 scenario_id = "struct.level88.invalid_reference"
@@ -744,16 +747,19 @@ encode_evidence = [
 ]
 round_trip_evidence = [
   { ref = "crates/copybook-codec/tests/comp_binary_deep.rs::test_encode_decode_roundtrip_32bit_unsigned", kind = "direct" },
+  { ref = "crates/copybook-codec/tests/scaled_binary.rs::scaled_binary_matches_big_endian_storage", kind = "direct" },
 ]
-negative_or_rejection_evidence = [{ kind = "not_applicable", reason = "width mismatches surface as typed length errors, not row rejections; unseen-payload validity is out of scope (see limitations)" }]
+negative_or_rejection_evidence = [
+  { ref = "crates/copybook-codec/tests/scaled_binary.rs::scaled_binary_rejects_inexact_values", kind = "direct" },
+]
 cli_evidence = [{ kind = "not_applicable", reason = "CLI decode covered at the format plane by fixed-rdw:format.fixed.basic, fixed-rdw:format.rdw.basic" }]
 fixed_rdw_vb_applicability = ["fixed", "rdw"]
 codepage_applicability = ["all"]
 worker_applicability = "single"
 stable_error_or_rejection_identity = "none"
-known_limitations_or_remediation = "No support-matrix feature covers COMP binary fields, so feature_identity is none by rule. Big-endian byte order per mainframe convention; layout and representation only. This row never validates unseen record payloads."
+known_limitations_or_remediation = "No support-matrix feature covers COMP binary fields, so feature_identity is none by rule. Big-endian byte order per mainframe convention for integers and implied-decimal values. This row covers layout and representation only. It never validates unseen record payloads."
 shared_evidence_relationships = ["fixed-rdw:format.fixed.basic", "fixed-rdw:format.rdw.basic"]
-last_verified_full_sha = "c23495f45319e1ab66bb556aac040df5d1c546da"
+last_verified_full_sha = "25a7a3ecdf49917c17bcabfa4ae283350ffc11ee"
 
 [[scenarios]]
 scenario_id = "struct.field.packed_decimal"
@@ -782,9 +788,9 @@ fixed_rdw_vb_applicability = ["fixed", "rdw"]
 codepage_applicability = ["all"]
 worker_applicability = "single"
 stable_error_or_rejection_identity = "none"
-known_limitations_or_remediation = "No support-matrix feature covers COMP-3 packed fields, so feature_identity is none by rule. Covers signed, scaled, and unsigned packed layout and representation with mainframe sign-nibble conventions. This row never validates unseen record payloads."
+known_limitations_or_remediation = "No support-matrix feature covers COMP-3 packed fields, so feature_identity is none by rule. Covers signed, scaled, and unsigned packed values up to 18 digits including fractional digits, with mainframe sign-nibble conventions. This row never validates unseen record payloads."
 shared_evidence_relationships = ["fixed-rdw:format.fixed.basic", "fixed-rdw:format.rdw.basic"]
-last_verified_full_sha = "c23495f45319e1ab66bb556aac040df5d1c546da"
+last_verified_full_sha = "25a7a3ecdf49917c17bcabfa4ae283350ffc11ee"
 
 [[scenarios]]
 scenario_id = "struct.field.signed_zoned"

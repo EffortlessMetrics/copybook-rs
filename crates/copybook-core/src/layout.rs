@@ -8,29 +8,51 @@ use crate::dialect::{Dialect, effective_min_count};
 use crate::feature_flags::{Feature, FeatureFlags};
 use crate::internal::bounds;
 use crate::{Error, ErrorCode, Field, FieldKind, Occurs, Result, Schema, TailODO, error::error};
-use std::collections::{HashMap, HashSet};
 use tracing::debug;
 
 /// Maximum theoretical record size (16 MiB by default)
 const MAX_RECORD_SIZE: u64 = 16 * 1024 * 1024;
 
 /// Layout resolution context
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct LayoutContext {
-    /// Current byte offset (using u64 for overflow protection)
-    current_offset: u64,
-    /// REDEFINES clusters: `target_path` -> (`cluster_start_offset`, `cluster_max_size`)
-    redefines_clusters: HashMap<String, (u64, u64)>,
+    /// Every field placed so far, in declaration order.
+    placed: Vec<PlacedField>,
     /// Track ODO arrays for tail validation
     odo_arrays: Vec<OdoInfo>,
-    /// Track field paths for validation
-    field_paths: HashMap<String, u64>, // path -> offset
-    /// Cluster keys the current REDEFINES overlay chain is redefining *into*.
-    /// While laying out a redefining group's children, the "skip past completed
-    /// REDEFINES clusters" adjustment must ignore these outer target clusters
-    /// (the children overlay them), but must still honor clusters formed
-    /// *locally* by nested REDEFINES among the children.
-    overlay_targets: HashSet<String>,
+}
+
+/// A field whose offset has been resolved.
+#[derive(Debug)]
+struct PlacedField {
+    name: String,
+    path: String,
+    offset: u64,
+    /// Index of the enclosing group in [`LayoutContext::placed`].
+    parent: Option<usize>,
+}
+
+/// The list of siblings being laid out.
+#[derive(Debug, Clone, Copy)]
+struct Scope {
+    /// Index of the enclosing group in [`LayoutContext::placed`].
+    parent: Option<usize>,
+    /// Offset of the first byte of the scope.
+    start: u64,
+    /// Offset that SYNCHRONIZED boundaries are measured from: the start of the
+    /// enclosing level-01 record.
+    origin: u64,
+    /// Whether an enclosing level-01 item carries SYNCHRONIZED.
+    synchronized: bool,
+}
+
+/// Storage taken by a field or a list of siblings.
+#[derive(Debug, Clone, Copy)]
+struct Extent {
+    /// Offset of the first byte after the storage, occurrences included.
+    end: u64,
+    /// Largest SYNCHRONIZED boundary required by any elementary item inside.
+    alignment: u64,
 }
 
 /// Information about ODO arrays for validation
@@ -42,21 +64,80 @@ struct OdoInfo {
     counter_path: String,
     /// Byte offset of the array
     array_offset: u64,
+    /// Index of the array in [`LayoutContext::placed`]
+    placed_index: usize,
     /// Maximum count for space allocation
     max_count: u32,
     /// Minimum count
     min_count: u32,
 }
 
+impl PlacedField {
+    /// Whether a REDEFINES or DEPENDING ON reference can mean this field.
+    ///
+    /// Duplicate siblings are stored as `NAME__dupN`, but the copybook still
+    /// refers to them as `NAME`.
+    fn is_named(&self, reference: &str) -> bool {
+        self.name == reference
+            || self.path == reference
+            || self
+                .name
+                .strip_prefix(reference)
+                .and_then(|suffix| suffix.strip_prefix("__dup"))
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    }
+}
+
 impl LayoutContext {
-    fn new() -> Self {
-        Self {
-            current_offset: 0,
-            redefines_clusters: HashMap::new(),
-            odo_arrays: Vec::new(),
-            field_paths: HashMap::new(),
-            overlay_targets: HashSet::new(),
+    /// Find the offset that `field_name` redefines.
+    ///
+    /// COBOL requires the target to be a preceding item at the same level, so
+    /// the nearest preceding sibling wins. An enclosing group is accepted next,
+    /// then any other field, provided that only one matches.
+    fn redefines_target(&self, target: &str, field_name: &str, scope: Scope) -> Result<u64> {
+        let sibling = self
+            .placed
+            .iter()
+            .rev()
+            .find(|placed| placed.parent == scope.parent && placed.is_named(target));
+        let enclosing = || {
+            std::iter::successors(scope.parent, |&index| self.placed[index].parent)
+                .map(|index| &self.placed[index])
+                .find(|placed| placed.is_named(target))
+        };
+
+        let found = if let Some(placed) = sibling.or_else(enclosing) {
+            placed
+        } else {
+            let mut matches = self.placed.iter().filter(|placed| placed.is_named(target));
+            let first = matches.next().ok_or_else(|| {
+                error!(
+                    ErrorCode::CBKP001_SYNTAX,
+                    "REDEFINES target '{}' not found for field '{}'", target, field_name
+                )
+            })?;
+            if let Some(second) = matches.next() {
+                return Err(error!(
+                    ErrorCode::CBKP001_SYNTAX,
+                    "REDEFINES target '{}' for field '{}' is ambiguous: it matches '{}' and '{}', and neither is at the same level",
+                    target,
+                    field_name,
+                    first.path,
+                    second.path
+                ));
+            }
+            first
+        };
+
+        if found.offset < scope.start {
+            return Err(error!(
+                ErrorCode::CBKP001_SYNTAX,
+                "REDEFINES target '{}' for field '{}' starts before the group that contains the field",
+                target,
+                field_name
+            ));
         }
+        Ok(found.offset)
     }
 }
 
@@ -91,418 +172,197 @@ pub(crate) fn resolve_layout_with_feature_flags(
     dialect: Dialect,
     feature_flags: &FeatureFlags,
 ) -> Result<()> {
-    let mut context = LayoutContext::new();
+    let mut context = LayoutContext::default();
 
-    // First pass: collect all REDEFINES relationships
-    collect_redefines_info(&schema.fields, &mut context);
+    let scope = Scope {
+        parent: None,
+        start: 0,
+        origin: 0,
+        synchronized: false,
+    };
+    let record_size = layout_siblings(&mut schema.fields, &mut context, scope)?.end;
 
-    // Second pass: resolve all field layouts and collect information
-    for field in &mut schema.fields {
-        resolve_field_layout(field, &mut context, None)?;
+    // The end of the layout includes every REDEFINES view and maximum ODO count.
+    if record_size > MAX_RECORD_SIZE {
+        return Err(error!(
+            ErrorCode::CBKS141_RECORD_TOO_LARGE,
+            "Theoretical maximum record size {} bytes exceeds limit of {} bytes",
+            record_size,
+            MAX_RECORD_SIZE
+        ));
     }
 
     // Validate ODO constraints (counter existence, not tail position)
     validate_odo_constraints(&context)?;
 
-    // Calculate fixed record length if all fields are fixed
-    calculate_fixed_record_length(schema, &context)?;
+    // ODO arrays are allocated at their maximum count, so `--format fixed` works
+    // with ODO schemas using the max-count LRECL.
+    schema.lrecl_fixed = Some(bounds::u64_to_u32(
+        record_size,
+        "fixed record length calculation",
+    )?);
 
     // Detect and set tail ODO information (applying dialect to min_count)
     detect_tail_odo(schema, &context, dialect);
+    apply_dialect_to_odo_arrays(&mut schema.fields, dialect);
 
     // Resolve RENAMES (level-66) aliases
-    resolve_renames_aliases(&mut schema.fields, feature_flags)?;
-
-    // Check for record size overflow
-    if context.current_offset > MAX_RECORD_SIZE {
-        return Err(error!(
-            ErrorCode::CBKS141_RECORD_TOO_LARGE,
-            "Theoretical maximum record size {} bytes exceeds limit of {} bytes",
-            context.current_offset,
-            MAX_RECORD_SIZE
-        ));
-    }
-
-    Ok(())
+    resolve_renames_aliases(&mut schema.fields, feature_flags)
 }
 
-/// Collect information about REDEFINES relationships
-fn collect_redefines_info(fields: &[Field], context: &mut LayoutContext) {
+/// Lay out sibling fields from the start of their scope.
+///
+/// Each field starts at the first byte not used by the fields before it. A
+/// REDEFINES view starts at its target instead, and moves that byte forward only
+/// when it is longer than the storage it overlays.
+fn layout_siblings(
+    fields: &mut [Field],
+    context: &mut LayoutContext,
+    scope: Scope,
+) -> Result<Extent> {
+    let mut extent = Extent {
+        end: scope.start,
+        alignment: 1,
+    };
     for field in fields {
-        if let Some(target) = field.redefines_of.as_ref() {
-            // Initialize cluster for the target if not already present
-            if !context.redefines_clusters.contains_key(target) {
-                context.redefines_clusters.insert(target.clone(), (0, 0));
-            }
-        }
-
-        // Recursively process children
-        collect_redefines_info(&field.children, context);
+        let placed = layout_field(field, context, scope, extent.end)?;
+        extent.end = extent.end.max(placed.end);
+        extent.alignment = extent.alignment.max(placed.alignment);
     }
+    Ok(extent)
 }
 
 /// Resolve layout for a single field and its children
-fn resolve_field_layout(
+fn layout_field(
     field: &mut Field,
     context: &mut LayoutContext,
-    parent_path: Option<&str>,
-) -> Result<u64> {
-    // Build full field path
-    let field_path = if let Some(parent) = parent_path {
-        format!("{}.{}", parent, field.name)
-    } else {
-        field.name.clone()
+    scope: Scope,
+    next_free: u64,
+) -> Result<Extent> {
+    field.path = match scope.parent {
+        Some(parent) => format!("{}.{}", context.placed[parent].path, field.name),
+        None => field.name.clone(),
     };
-    field.path.clone_from(&field_path);
+    field.synchronized |= scope.synchronized;
+    // SYNCHRONIZED on a level-01 group applies to every elementary item in it.
+    let children_synchronized = field.synchronized && (field.level == 1 || scope.synchronized);
 
-    // Handle REDEFINES fields
-    if let Some(target) = field.redefines_of.clone() {
-        return resolve_redefines_field(field, context, &target, &field_path);
-    }
-
-    // Calculate field alignment and base size
-    let (alignment, base_size) =
-        calculate_field_size_and_alignment(&field.kind, field.synchronized);
-
-    // Before calculating offset, ensure current_offset accounts for any completed REDEFINES clusters.
-    // Outer target clusters that the current overlay chain is redefining *into*
-    // are excluded (a redefining group's children overlay them); clusters formed
-    // locally by nested REDEFINES among those children are still honored so a
-    // following sibling within the overlay is placed past them.
-    let mut floor = context.current_offset;
-    for (cluster_key, (cluster_start, cluster_size)) in &context.redefines_clusters {
-        if context.overlay_targets.contains(cluster_key) {
-            continue;
-        }
-        floor = floor.max(cluster_start + cluster_size);
-    }
-    context.current_offset = floor;
-
-    // Apply alignment padding if needed
-    let aligned_offset = apply_alignment(context.current_offset, alignment);
-    let padding_bytes = aligned_offset - context.current_offset;
-
-    // PERFORMANCE OPTIMIZATION: Common case optimization for small padding values
-    if padding_bytes > 0 {
-        // Most sync padding is small (≤16 bytes), so this is the fast path
-        field.sync_padding = Some(bounds::u64_to_u16(
-            padding_bytes,
-            "sync padding calculation",
-        )?);
-    }
-
-    // PERFORMANCE OPTIMIZATION: Most field offsets fit comfortably in u32
-    field.offset = bounds::u64_to_u32(aligned_offset, "field offset calculation")?;
-    context.current_offset = aligned_offset;
-
-    // Record field path and offset
-    context
-        .field_paths
-        .insert(field_path.clone(), aligned_offset);
-
-    // Handle COBOL REDEFINES clause processing
-    //
-    // In COBOL, REDEFINES allows multiple fields to occupy the same memory location,
-    // providing different interpretations of the same data. For example:
-    //
-    // ```cobol
-    // 01 DATE-FIELD      PIC X(8).
-    // 01 DATE-PARTS REDEFINES DATE-FIELD.
-    //    05 YEAR         PIC 9(4).
-    //    05 MONTH        PIC 9(2).
-    //    05 DAY          PIC 9(2).
-    // ```
-    //
-    // Both DATE-FIELD and DATE-PARTS occupy the same 8 bytes, but provide
-    // different access patterns to the same underlying data.
-    let cluster_key = field.name.clone();
-    if let Some((cluster_start, current_max)) =
-        context.redefines_clusters.get(&cluster_key).copied()
-    {
-        // This field is being redefined by other fields - update cluster metadata
-        let new_cluster_start = if cluster_start == 0 {
-            aligned_offset
-        } else {
-            cluster_start
-        };
-        let field_effective_size = match &field.occurs {
-            Some(Occurs::Fixed { count }) => u64::from(base_size) * u64::from(*count),
-            Some(Occurs::ODO { max, .. }) => u64::from(base_size) * u64::from(*max),
-            None => u64::from(base_size),
-        };
-        context.redefines_clusters.insert(
-            cluster_key,
-            (new_cluster_start, current_max.max(field_effective_size)),
+    let base = match &field.redefines_of {
+        Some(target) => context.redefines_target(target, &field.name, scope)?,
+        None => next_free,
+    };
+    // A level-01 or level-77 item is aligned storage of its own, so it takes no
+    // slack bytes and restarts the boundaries for the items inside it.
+    let origin = if matches!(field.level, 1 | 77) {
+        base
+    } else {
+        scope.origin
+    };
+    let offset = origin
+        + apply_alignment(
+            base - origin,
+            leading_alignment(field, children_synchronized),
         );
-    }
+    field.sync_padding = if offset > base {
+        Some(bounds::u64_to_u16(
+            offset - base,
+            "sync padding calculation",
+        )?)
+    } else {
+        None
+    };
+    field.offset = bounds::u64_to_u32(offset, "field offset calculation")?;
 
-    // Calculate effective field size including arrays
-    // PERFORMANCE OPTIMIZATION: Most fields are simple scalars (fast path)
-    let effective_size = match &field.occurs {
-        Some(Occurs::Fixed { count }) => {
-            // Fixed array: multiply base size by count
-            // PERFORMANCE OPTIMIZATION: Use widening multiplication for speed
-            let base_u64 = u64::from(base_size);
-            let count_u64 = u64::from(*count);
+    let placed_index = context.placed.len();
+    context.placed.push(PlacedField {
+        name: field.name.clone(),
+        path: field.path.clone(),
+        offset,
+        parent: scope.parent,
+    });
 
-            // Fast path for small arrays (most common case)
-            if count_u64 <= 1000 && base_u64 <= 1000 {
-                // Safe to multiply directly - common case optimization
-                base_u64 * count_u64
-            } else {
-                // Checked multiplication for large arrays
-                base_u64.checked_mul(count_u64).ok_or_else(|| {
-                    error!(
-                        ErrorCode::CBKS141_RECORD_TOO_LARGE,
-                        "Fixed array size overflow for field '{}'", field.name
-                    )
-                })?
-            }
-        }
+    let max_count = match &field.occurs {
+        Some(Occurs::Fixed { count }) => *count,
         Some(Occurs::ODO {
             min,
             max,
             counter_path,
         }) => {
-            // ODO array: use maximum count for space allocation
-            let base_u64 = u64::from(base_size);
-            let max_u64 = u64::from(*max);
-
-            // PERFORMANCE OPTIMIZATION: ODO arrays are typically small
-            let size = if max_u64 <= 1000 && base_u64 <= 1000 {
-                // Safe to multiply directly - common case optimization
-                base_u64 * max_u64
-            } else {
-                // Checked multiplication for large ODO arrays
-                base_u64.checked_mul(max_u64).ok_or_else(|| {
-                    error!(
-                        ErrorCode::CBKS141_RECORD_TOO_LARGE,
-                        "ODO array size overflow for field '{}'", field.name
-                    )
-                })?
-            };
-
-            // Record ODO information for validation
             context.odo_arrays.push(OdoInfo {
-                array_path: field_path.clone(),
+                array_path: field.path.clone(),
                 counter_path: counter_path.clone(),
-                array_offset: aligned_offset,
+                array_offset: offset,
+                placed_index,
                 max_count: *max,
                 min_count: *min,
             });
-
-            size
+            *max
         }
-        None => u64::from(base_size), // Most common case: simple scalar field
+        None => 1,
     };
 
-    // Handle group fields recursively
-    if matches!(field.kind, FieldKind::Group) {
-        let mut group_size = 0u64;
-        let group_start_offset = context.current_offset;
-
-        for child in &mut field.children {
-            let child_end_offset = resolve_field_layout(child, context, Some(&field_path))?;
-            group_size = group_size.max(child_end_offset - group_start_offset);
+    let (alignment, len) = if matches!(field.kind, FieldKind::Group) {
+        let children = layout_siblings(
+            &mut field.children,
+            context,
+            Scope {
+                parent: Some(placed_index),
+                start: offset,
+                origin,
+                synchronized: children_synchronized,
+            },
+        )?;
+        let mut size = children.end - offset;
+        if field.occurs.is_some() {
+            // Slack bytes end each occurrence, so that every occurrence has the
+            // same alignment as the first.
+            size = apply_alignment(size, children.alignment);
         }
-
-        field.len = bounds::u64_to_u32(group_size, "group field length calculation")?;
-
-        // Calculate effective size including OCCURS on the group
-        let group_effective_size = match &field.occurs {
-            Some(Occurs::Fixed { count }) => {
-                let count_u64 = u64::from(*count);
-                if count_u64 <= 1000 && group_size <= 1000 {
-                    group_size * count_u64
-                } else {
-                    group_size.checked_mul(count_u64).ok_or_else(|| {
-                        error!(
-                            ErrorCode::CBKS141_RECORD_TOO_LARGE,
-                            "Group OCCURS size overflow for field '{}'", field.name
-                        )
-                    })?
-                }
-            }
-            Some(Occurs::ODO { max, .. }) => {
-                let max_u64 = u64::from(*max);
-                if max_u64 <= 1000 && group_size <= 1000 {
-                    group_size * max_u64
-                } else {
-                    group_size.checked_mul(max_u64).ok_or_else(|| {
-                        error!(
-                            ErrorCode::CBKS141_RECORD_TOO_LARGE,
-                            "Group ODO size overflow for field '{}'", field.name
-                        )
-                    })?
-                }
-            }
-            None => group_size,
-        };
-
-        let final_offset = group_start_offset + group_effective_size;
-        context.current_offset = final_offset;
-
-        Ok(final_offset)
+        (
+            children.alignment,
+            bounds::u64_to_u32(size, "group field length calculation")?,
+        )
     } else {
-        // Scalar field
-        field.len = base_size;
-        let final_offset = context.current_offset + effective_size;
-        context.current_offset = final_offset;
+        calculate_field_size_and_alignment(&field.kind, field.synchronized)
+    };
+    field.len = len;
 
-        Ok(final_offset)
+    if field.occurs.is_some() && len == 0 {
+        return Err(error!(
+            ErrorCode::CBKP001_SYNTAX,
+            "OCCURS field '{}' has no storage: it needs a PIC, a USAGE, or subordinate fields",
+            field.path
+        ));
     }
+
+    // Two u32 factors cannot overflow u64, and `offset` fits in u32.
+    Ok(Extent {
+        end: offset + u64::from(len) * u64::from(max_count),
+        alignment,
+    })
 }
 
-/// Resolve REDEFINES field layout
-fn resolve_redefines_field(
-    field: &mut Field,
-    context: &mut LayoutContext,
-    target: &str,
-    field_path: &str,
-) -> Result<u64> {
-    // Find the target field offset
-    let target_offset = context
-        .field_paths
-        .get(target)
-        .or_else(|| {
-            // Try to find by field name if full path not found
-            context
-                .field_paths
-                .iter()
-                .find(|(path, _)| path.ends_with(&format!(".{}", target)) || path == &target)
-                .map(|(_, offset)| offset)
-        })
-        .copied()
-        .ok_or_else(|| {
-            error!(
-                ErrorCode::CBKP001_SYNTAX,
-                "REDEFINES target '{}' not found for field '{}'", target, field.name
-            )
-        })?;
-
-    // Calculate field size and alignment (NORMATIVE: alignment applied before cluster max selection)
-    let (alignment, base_size) =
-        calculate_field_size_and_alignment(&field.kind, field.synchronized);
-    let aligned_offset = apply_alignment(target_offset, alignment);
-    let padding_bytes = aligned_offset - target_offset;
-
-    if padding_bytes > 0 {
-        field.sync_padding = Some(bounds::u64_to_u16(
-            padding_bytes,
-            "redefines sync padding calculation",
-        )?);
-    }
-
-    field.offset = bounds::u64_to_u32(aligned_offset, "redefines field offset calculation")?;
-
-    // Calculate effective size including arrays
-    let effective_size = match &field.occurs {
-        Some(Occurs::Fixed { count }) => u64::from(base_size)
-            .checked_mul(u64::from(*count))
-            .ok_or_else(|| {
-                error!(
-                    ErrorCode::CBKS141_RECORD_TOO_LARGE,
-                    "REDEFINES array size overflow for field '{}'", field.name
-                )
-            })?,
-        Some(Occurs::ODO { max, .. }) => u64::from(base_size)
-            .checked_mul(u64::from(*max))
-            .ok_or_else(|| {
-                error!(
-                    ErrorCode::CBKS141_RECORD_TOO_LARGE,
-                    "REDEFINES ODO array size overflow for field '{}'", field.name
-                )
-            })?,
-        None => u64::from(base_size),
-    };
-
-    // Handle group fields recursively
+/// Boundary required by the first elementary item of a field.
+///
+/// IBM places the slack bytes for a synchronized item that starts a group before
+/// the group, not inside it.
+fn leading_alignment(field: &Field, synchronized: bool) -> u64 {
     if matches!(field.kind, FieldKind::Group) {
-        let mut group_size = 0u64;
-        let saved_offset = context.current_offset;
-        context.current_offset = aligned_offset;
-
-        // Children overlay the redefined region: exclude this group's target
-        // cluster from the completed-cluster skip so the children are placed
-        // relative to the redefined offset, while clusters they form locally are
-        // still honored. `inserted` guards against removing a key an outer
-        // overlay already owns.
-        let inserted = context.overlay_targets.insert(target.to_string());
-        for child in &mut field.children {
-            let child_end_offset = resolve_field_layout(child, context, Some(field_path))?;
-            group_size = group_size.max(child_end_offset - aligned_offset);
-        }
-        if inserted {
-            context.overlay_targets.remove(target);
-        }
-
-        field.len = bounds::u64_to_u32(group_size, "redefines group field length calculation")?;
-        context.current_offset = saved_offset; // Restore offset (REDEFINES doesn't advance)
-
-        // Calculate effective size including OCCURS on the group
-        let group_effective_size = match &field.occurs {
-            Some(Occurs::Fixed { count }) => {
-                let count_u64 = u64::from(*count);
-                group_size.checked_mul(count_u64).ok_or_else(|| {
-                    error!(
-                        ErrorCode::CBKS141_RECORD_TOO_LARGE,
-                        "REDEFINES group OCCURS size overflow for field '{}'", field.name
-                    )
-                })?
-            }
-            Some(Occurs::ODO { max, .. }) => {
-                let max_u64 = u64::from(*max);
-                group_size.checked_mul(max_u64).ok_or_else(|| {
-                    error!(
-                        ErrorCode::CBKS141_RECORD_TOO_LARGE,
-                        "REDEFINES group ODO size overflow for field '{}'", field.name
-                    )
-                })?
-            }
-            None => group_size,
-        };
-
-        // Update cluster size
-        let cluster_key = target.to_string();
-        let (cluster_start, current_max) = context
-            .redefines_clusters
-            .get(&cluster_key)
-            .copied()
-            .unwrap_or((target_offset, 0));
-
-        let new_max = current_max.max(group_effective_size);
-        context
-            .redefines_clusters
-            .insert(cluster_key, (cluster_start, new_max));
-
-        Ok(aligned_offset + group_effective_size)
+        field
+            .children
+            .iter()
+            .find(|child| !matches!(child.level, 66 | 88))
+            .map_or(1, |child| leading_alignment(child, synchronized))
     } else {
-        // Scalar field
-        field.len = base_size;
-
-        // Update cluster size (NORMATIVE: deterministic max selection)
-        let cluster_key = target.to_string();
-        let (cluster_start, current_max) = context
-            .redefines_clusters
-            .get(&cluster_key)
-            .copied()
-            .unwrap_or((target_offset, 0u64));
-
-        let new_max = current_max.max(effective_size);
-        context
-            .redefines_clusters
-            .insert(cluster_key, (cluster_start, new_max));
-
-        // Record field path
-        context
-            .field_paths
-            .insert(field_path.to_string(), aligned_offset);
-
-        Ok(aligned_offset + effective_size)
+        calculate_field_size_and_alignment(&field.kind, field.synchronized || synchronized).0
     }
 }
 
 /// Calculate field size and alignment requirements
+///
+/// Boundaries follow the IBM Enterprise COBOL SYNCHRONIZED rules: a halfword for
+/// 2-byte binary items, a fullword for longer binary items (including 8-byte
+/// ones) and COMP-1, and a doubleword for COMP-2.
 fn calculate_field_size_and_alignment(kind: &FieldKind, synchronized: bool) -> (u64, u32) {
     let (size, natural_alignment) = match kind {
         FieldKind::Alphanum { len } => (*len, 1u64),
@@ -520,9 +380,13 @@ fn calculate_field_size_and_alignment(kind: &FieldKind, synchronized: bool) -> (
             };
             (size, 1u64)
         }
-        FieldKind::BinaryInt { bits, .. } => {
+        FieldKind::BinaryInt { bits, .. } | FieldKind::BinaryDecimal { bits, .. } => {
             let bytes = u32::from(*bits) / 8;
-            let alignment = if synchronized { u64::from(bytes) } else { 1u64 };
+            let alignment = if synchronized {
+                u64::from(bytes.min(4))
+            } else {
+                1u64
+            };
             (bytes, alignment)
         }
         FieldKind::PackedDecimal { digits, .. } => {
@@ -560,22 +424,15 @@ fn apply_alignment(offset: u64, alignment: u64) -> u64 {
 /// Validate ODO constraints with comprehensive error handling
 fn validate_odo_constraints(context: &LayoutContext) -> Result<()> {
     for odo in &context.odo_arrays {
-        // Find counter field offset
-        let counter_offset = context
-            .field_paths
-            .get(&odo.counter_path)
-            .or_else(|| {
-                // Try to find by field name if full path not found
-                context
-                    .field_paths
-                    .iter()
-                    .find(|(path, _)| {
-                        path.ends_with(&format!(".{}", odo.counter_path))
-                            || path == &&odo.counter_path
-                    })
-                    .map(|(_, offset)| offset)
-            })
-            .copied()
+        // The nearest match declared before the array is the counter. A match
+        // after the array is kept only to report the ordering problem below.
+        let (before, after) = context.placed.split_at(odo.placed_index);
+        let counter_offset = before
+            .iter()
+            .rev()
+            .chain(after)
+            .find(|placed| placed.is_named(&odo.counter_path))
+            .map(|placed| placed.offset)
             .ok_or_else(|| {
                 // Create comprehensive error for missing counter field
                 Error::new(
@@ -594,9 +451,9 @@ fn validate_odo_constraints(context: &LayoutContext) -> Result<()> {
                         "counter_field={}, searched_paths=[{}]",
                         odo.counter_path,
                         context
-                            .field_paths
-                            .keys()
-                            .map(std::string::String::as_str)
+                            .placed
+                            .iter()
+                            .map(|placed| placed.path.as_str())
                             .collect::<Vec<_>>()
                             .join(", ")
                     )),
@@ -626,29 +483,6 @@ fn validate_odo_constraints(context: &LayoutContext) -> Result<()> {
             odo.array_path, odo.counter_path, odo.array_offset, counter_offset
         );
     }
-
-    Ok(())
-}
-
-/// Calculate fixed record length if applicable.
-///
-/// ODO arrays are allocated at `max_count` during layout, so `current_offset`
-/// already reflects the maximum possible record size. This allows `--format fixed`
-/// to work with ODO schemas using the max-count LRECL.
-fn calculate_fixed_record_length(schema: &mut Schema, context: &LayoutContext) -> Result<()> {
-    // Calculate total size including REDEFINES clusters
-    let mut total_size = context.current_offset;
-
-    // Add the size of REDEFINES clusters (they don't advance current_offset)
-    for (cluster_start, cluster_size) in context.redefines_clusters.values() {
-        let cluster_end = cluster_start + cluster_size;
-        total_size = total_size.max(cluster_end);
-    }
-
-    schema.lrecl_fixed = Some(bounds::u64_to_u32(
-        total_size,
-        "fixed record length calculation",
-    )?);
 
     Ok(())
 }
@@ -685,6 +519,19 @@ fn detect_tail_odo(schema: &mut Schema, context: &LayoutContext, dialect: Dialec
             max_count: tail_odo.max_count,
             array_path: array_field_name,
         });
+    }
+}
+
+/// Store the minimum in effect under `dialect` on every ODO array.
+///
+/// Each array carries its own minimum, so that it still applies when a
+/// projection drops the other arrays.
+fn apply_dialect_to_odo_arrays(fields: &mut [Field], dialect: Dialect) {
+    for field in fields {
+        if let Some(Occurs::ODO { min, .. }) = &mut field.occurs {
+            *min = effective_min_count(dialect, *min);
+        }
+        apply_dialect_to_odo_arrays(&mut field.children, dialect);
     }
 }
 
@@ -735,26 +582,73 @@ fn find_sibling_index_by_qname(siblings: &[crate::schema::Field], qname: &str) -
 }
 
 /// Find a field anywhere in the tree by name (for RENAMES R2/R3 support).
-/// Returns the field reference if found.
-fn find_field_by_name<'a>(
-    fields: &'a [crate::schema::Field],
-    name: &str,
-) -> Option<&'a crate::schema::Field> {
+/// Returns the enclosing groups from the outermost inwards, then the field.
+fn find_field_chain<'a>(fields: &'a [Field], name: &str) -> Option<Vec<&'a Field>> {
     for field in fields {
         // Check current field (exclude non-storage: 66, 88)
         if field.level != 66 && field.level != 88 && qname_matches_field(name, field) {
-            return Some(field);
+            return Some(vec![field]);
         }
 
-        // Recurse into children
-        if !field.children.is_empty()
-            && let Some(found) = find_field_by_name(&field.children, name)
-        {
-            return Some(found);
+        if let Some(mut chain) = find_field_chain(&field.children, name) {
+            chain.insert(0, field);
+            return Some(chain);
         }
     }
 
     None
+}
+
+/// Apply the R4/R5 checks to a RENAMES target nested inside other groups.
+///
+/// An enclosing table matters because it repeats the target. An enclosing
+/// REDEFINES view does not: the alias covers only the target's own storage.
+fn validate_nested_renames_target(
+    alias: &Field,
+    target: &Field,
+    enclosing: &[&Field],
+    r4_r6_enabled: bool,
+) -> Result<()> {
+    if let Some(array) = enclosing
+        .iter()
+        .copied()
+        .chain([target])
+        .find(|field| field_is_occurs(field))
+    {
+        if field_is_odo(array) {
+            return Err(error!(
+                ErrorCode::CBKS612_RENAME_ODO_NOT_SUPPORTED,
+                "RENAMES alias '{}' spans ODO array '{}'. This pattern is not supported.",
+                alias.name,
+                array.name
+            ));
+        }
+        if !r4_r6_enabled {
+            return Err(error!(
+                ErrorCode::CBKS607_RENAME_CROSSES_OCCURS,
+                "RENAMES alias '{}' crosses OCCURS boundary at field '{}'. Enable RenamesR4R6 feature flag to support this pattern.",
+                alias.name,
+                array.name
+            ));
+        }
+        if !std::ptr::eq(array, target) {
+            return Err(error!(
+                ErrorCode::CBKS611_RENAME_PARTIAL_OCCURS,
+                "RENAMES alias '{}' spans partial array elements. Only single-array RENAMES (FROM==THRU pointing to OCCURS field) is supported.",
+                alias.name
+            ));
+        }
+    }
+
+    if !r4_r6_enabled && field_has_redefines(target) {
+        return Err(error!(
+            ErrorCode::CBKS609_RENAME_OVER_REDEFINES,
+            "RENAMES alias '{}' spans REDEFINES field(s). Enable RenamesR4R6 feature flag to support this pattern.",
+            alias.name
+        ));
+    }
+
+    Ok(())
 }
 
 /// Collect all storage-bearing field paths from a group (recursive).
@@ -865,7 +759,8 @@ fn resolve_renames_aliases(
 
             if is_nested_single_group {
                 // R3: Nested group RENAMES - find target anywhere in subtree
-                let target_field = find_field_by_name(fields, from_field).ok_or_else(|| {
+                let chain = find_field_chain(fields, from_field).unwrap_or_default();
+                let (target_field, enclosing) = chain.split_last().ok_or_else(|| {
                     let code = if is_qualified_qname(from_field) {
                         ErrorCode::CBKS608_RENAME_QUALIFIED_NAME_NOT_FOUND
                     } else {
@@ -877,12 +772,14 @@ fn resolve_renames_aliases(
                     )
                 })?;
 
+                validate_nested_renames_target(field, target_field, enclosing, r4_r6_enabled)?;
+
                 // R6 check: Level-88 fields are naturally excluded (non-storage)
                 // No special handling needed - Level-88 is already excluded in collect_storage_paths
 
                 // Compute offset, length, and members from target group
                 let offset = target_field.offset;
-                let length = target_field.len;
+                let length = target_field.effective_length();
                 let mut members = Vec::new();
                 collect_storage_paths(target_field, &mut members);
 
@@ -1054,13 +951,21 @@ fn resolve_renames_aliases(
 
             // Compute (offset, length) and members (storage-bearing only).
             let offset = fields[from_i].offset;
-            let end_offset_u64 = (fields[thru_i].offset as u64) + (fields[thru_i].len as u64);
-            let length: u32 = (end_offset_u64 - (offset as u64)).try_into().map_err(|_| {
-                error!(
-                    ErrorCode::CBKS141_RECORD_TOO_LARGE,
-                    "RENAMES alias '{}' exceeds maximum size", field.name
-                )
-            })?;
+            let end_offset_u64 =
+                u64::from(fields[thru_i].offset) + u64::from(fields[thru_i].effective_length());
+            let length = end_offset_u64
+                .checked_sub(u64::from(offset))
+                .ok_or_else(|| {
+                    // A REDEFINES view can end before the FROM field starts.
+                    error!(
+                        ErrorCode::CBKS604_RENAME_REVERSED_RANGE,
+                        "RENAMES alias '{}': thru '{}' ends before from '{}' starts",
+                        field.name,
+                        thru_field,
+                        from_field
+                    )
+                })?;
+            let length = bounds::u64_to_u32(length, "RENAMES alias length calculation")?;
 
             // Collect members based on whether this is a single-group RENAMES (R2/R3) or range (R1)
             let mut members = Vec::new();
@@ -1125,12 +1030,13 @@ mod tests {
 
         // Add a char field first to create misalignment
         let char_field =
-            Field::with_kind(1, "CHAR-FIELD".to_string(), FieldKind::Alphanum { len: 1 });
-        schema.fields.push(char_field);
+            Field::with_kind(5, "CHAR-FIELD".to_string(), FieldKind::Alphanum { len: 1 });
+        let mut record = Field::with_kind(1, "RECORD".to_string(), FieldKind::Group);
+        record.children.push(char_field);
 
         // Add synchronized binary field
         let mut binary_field = Field::with_kind(
-            1,
+            5,
             "BINARY-FIELD".to_string(),
             FieldKind::BinaryInt {
                 bits: 32,
@@ -1138,15 +1044,16 @@ mod tests {
             },
         );
         binary_field.synchronized = true;
-        schema.fields.push(binary_field);
+        record.children.push(binary_field);
+        schema.fields.push(record);
 
         resolve_layout(&mut schema, TEST_DIALECT).unwrap();
 
-        let char_field = &schema.fields[0];
+        let char_field = &schema.fields[0].children[0];
         assert_eq!(char_field.offset, 0);
         assert_eq!(char_field.len, 1);
 
-        let binary_field = &schema.fields[1];
+        let binary_field = &schema.fields[0].children[1];
         assert_eq!(binary_field.offset, 4); // Aligned to 4-byte boundary
         assert_eq!(binary_field.len, 4);
         assert_eq!(binary_field.sync_padding, Some(3)); // 3 padding bytes

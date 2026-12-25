@@ -166,10 +166,11 @@ fn rdw_empty_input_returns_none() {
 }
 
 #[test]
-fn rdw_one_byte_header_lenient_returns_none() {
+fn rdw_one_byte_header_lenient_returns_underflow() {
     let data = vec![0x00];
     let mut reader = RDWRecordReader::new(Cursor::new(data), false);
-    assert!(reader.read_record().unwrap().is_none());
+    let err = reader.read_record().unwrap_err();
+    assert_eq!(err.code, ErrorCode::CBKF221_RDW_UNDERFLOW);
 }
 
 #[test]
@@ -181,10 +182,11 @@ fn rdw_one_byte_header_strict_returns_underflow() {
 }
 
 #[test]
-fn rdw_two_byte_header_lenient_returns_none() {
+fn rdw_two_byte_header_lenient_returns_underflow() {
     let data = vec![0x00, 0x05];
     let mut reader = RDWRecordReader::new(Cursor::new(data), false);
-    assert!(reader.read_record().unwrap().is_none());
+    let err = reader.read_record().unwrap_err();
+    assert_eq!(err.code, ErrorCode::CBKF221_RDW_UNDERFLOW);
 }
 
 #[test]
@@ -196,10 +198,11 @@ fn rdw_two_byte_header_strict_returns_underflow() {
 }
 
 #[test]
-fn rdw_three_byte_header_lenient_returns_none() {
+fn rdw_three_byte_header_lenient_returns_underflow() {
     let data = vec![0x00, 0x05, 0x00];
     let mut reader = RDWRecordReader::new(Cursor::new(data), false);
-    assert!(reader.read_record().unwrap().is_none());
+    let err = reader.read_record().unwrap_err();
+    assert_eq!(err.code, ErrorCode::CBKF221_RDW_UNDERFLOW);
 }
 
 #[test]

@@ -14,8 +14,8 @@ use copybook::codec::diagnose::DiagnosisEvidence;
 #[cfg(test)]
 use copybook::codec::options::profile::ReservedPolicy;
 use copybook::codec::options::profile::{
-    DEFAULT_PROFILE_ERRORS, FramingKind, InterpretationProfile, MAX_PROFILE_RECORD_LENGTH,
-    SourceDialect,
+    DEFAULT_PROFILE_ERRORS, DEFAULT_PROFILE_RECORD_LENGTH, FramingKind, InterpretationProfile,
+    MAX_PROFILE_RECORD_LENGTH, SourceDialect,
 };
 use copybook::codec::{Codepage, RecordFormat};
 use copybook::core::dialect::Dialect;
@@ -144,16 +144,24 @@ impl Drafter<'_> {
 
     fn resolve_record_length(&mut self) -> u64 {
         match self.evidence.record_length {
-            Some(established) if established <= MAX_PROFILE_RECORD_LENGTH => {
-                if self.evidence.record_length_exact {
-                    self.pin(&format!(
-                        "limits.maximum_record_length={established} (exact fixed LRECL)"
-                    ));
+            // A sampled maximum bounds only the sample: later records may be
+            // longer, so it informs the review but never becomes the cap.
+            Some(observed) if !self.evidence.record_length_exact => {
+                let cap = if observed <= DEFAULT_PROFILE_RECORD_LENGTH {
+                    DEFAULT_PROFILE_RECORD_LENGTH
                 } else {
-                    self.pin(&format!(
-                        "limits.maximum_record_length={established} (largest observed RDW wire record)"
-                    ));
-                }
+                    // The largest payload a 2-byte RDW length can declare.
+                    u64::from(u16::MAX)
+                };
+                self.review(&format!(
+                    "limits.maximum_record_length={cap} is a default: the largest sampled record was {observed} bytes including its RDW header, but later records may be longer; set the feed's cap"
+                ));
+                cap
+            }
+            Some(established) if established <= MAX_PROFILE_RECORD_LENGTH => {
+                self.pin(&format!(
+                    "limits.maximum_record_length={established} (exact fixed LRECL)"
+                ));
                 established
             }
             Some(oversize) => {
@@ -364,6 +372,22 @@ mod tests {
         let mut evidence = healthy_fixed();
         evidence.format = None;
         assert!(assemble(&evidence, None).is_none());
+    }
+
+    #[test]
+    fn sampled_record_length_never_becomes_the_cap() {
+        let mut evidence = healthy_fixed();
+        evidence.format = Some(RecordFormat::RDW);
+        evidence.record_length_exact = false;
+        for (observed, cap) in [(18, 32_760), (32_760, 32_760), (40_004, 65_535)] {
+            evidence.record_length = Some(observed);
+            let drafted = assemble(&evidence, None).expect("sampled length assembles");
+            assert_eq!(drafted.profile.limits.maximum_record_length, cap);
+            assert!(drafted.notes.iter().any(|note| {
+                note.starts_with("REVIEW limits.maximum_record_length")
+                    && note.contains(&format!("sampled record was {observed} bytes"))
+            }));
+        }
     }
 
     #[test]

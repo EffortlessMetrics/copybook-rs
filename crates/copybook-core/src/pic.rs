@@ -153,12 +153,15 @@ impl PicClause {
                             format!("Multiple V positions not allowed: {}", pic_str),
                         ));
                     }
-                    if kind != Some(PicKind::NumericDisplay) {
+                    if kind == Some(PicKind::Alphanumeric) {
                         return Err(Error::new(
                             ErrorCode::CBKP001_SYNTAX,
                             format!("V only allowed in numeric PIC: {}", pic_str),
                         ));
                     }
+                    // A leading V means every digit is fractional. Establish
+                    // the numeric kind now so VX and V alone still fail.
+                    kind = Some(PicKind::NumericDisplay);
                     found_v = true;
                     repetition_eligible = false;
                 }
@@ -261,7 +264,9 @@ impl fmt::Display for PicClause {
                     }
                 } else {
                     let integer_digits = self.digits - self.scale as u16;
-                    if integer_digits == 1 && self.scale == 1 {
+                    if integer_digits == 0 {
+                        write!(f, "{sign_prefix}V9({})", self.scale)
+                    } else if integer_digits == 1 && self.scale == 1 {
                         write!(f, "{sign_prefix}9V9")
                     } else if integer_digits == 1 {
                         write!(f, "{}9V9({})", sign_prefix, self.scale)
@@ -282,7 +287,7 @@ fn is_edited_pic(pic_str: &str) -> bool {
     // Edited PIC characters: Z, /, comma, $, +, -, *
     // Note: '0' (zero insertion) is handled separately to avoid false positives
     // from count specifiers like 9(10) which contain '0' inside parentheses
-    let edited_chars = ['Z', 'z', '/', ',', '$', '+', '-', '*'];
+    let edited_chars = ['Z', 'z', '/', ',', '.', '$', '+', '-', '*'];
 
     // B (blank insertion) is edited only in a numeric picture. Alphanumeric
     // pictures such as XBXX stay invalid rather than becoming edited.

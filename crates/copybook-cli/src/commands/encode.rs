@@ -8,7 +8,7 @@ use crate::utils::{
     run_with_output,
 };
 use crate::{write_stderr_all, write_stdout_all};
-use anyhow::bail;
+use anyhow::{Context as _, bail};
 use copybook::codec::{Codepage, EncodeOptions, FloatFormat, RecordFormat, TextTerminator};
 use std::fmt::Write as _;
 use std::path::Path;
@@ -79,8 +79,19 @@ pub fn run(
         .with_float_format(options.float_format)
         .with_text_terminator(options.text_terminator);
 
-    let (summary, write_to_stdout) =
-        run_with_output(input, output, |input_file, output_writer| {
+    // A stopped run holds only a prefix of the data. Never publish it over
+    // an earlier complete file, even when the error limit exceeds one.
+    let stopped = |summary: &copybook::codec::RunSummary| {
+        summary.has_errors()
+            && (error_policy.strict_mode
+                || error_policy
+                    .max_errors
+                    .is_some_and(|limit| summary.records_with_errors >= limit))
+    };
+    let Some((summary, write_to_stdout)) = run_with_output(
+        input,
+        output,
+        |input_file, output_writer| {
             Ok(copybook::codec::encode_jsonl_to_file_with_policy(
                 &working_schema,
                 input_file,
@@ -88,7 +99,12 @@ pub fn run(
                 &encode_options,
                 options.execution_policy,
             )?)
-        })?;
+        },
+        |summary| !stopped(summary),
+    )?
+    else {
+        return Ok(ExitCode::Ok);
+    };
 
     // Print comprehensive summary (only when not writing to stdout)
     if !write_to_stdout {
@@ -118,6 +134,9 @@ pub fn run(
             first.error.code(),
         );
     }
+    if stopped(&summary) && !write_to_stdout {
+        failure_output.push_str("No output file was written.\n");
+    }
     if !failure_output.is_empty() {
         write_stderr_all(failure_output.as_bytes())?;
     }
@@ -135,7 +154,7 @@ pub fn run(
             "Consider checking your input data format and copybook compatibility."
         )?;
         write_stderr_all(err_output.as_bytes())?;
-    } else if summary.records_with_errors > 0 && !options.fail_fast {
+    } else if summary.records_with_errors > 0 && !stopped(&summary) {
         let mut err_output = String::new();
         err_output.push('\n');
         writeln!(
@@ -146,21 +165,23 @@ pub fn run(
         write_stderr_all(err_output.as_bytes())?;
     }
 
-    // Check for fatal errors when fail-fast is enabled.
+    // The first bad record is fatal when the run stops there. Nothing was published.
     //
     // `map_error_to_exit_code` derives the process exit code from the CBK* prefix it
     // finds in the error chain, and `parse_prefix_from_str` only inspects the message's
     // *first* whitespace-delimited token. A message that opens with prose therefore
     // carries no recoverable family and falls through to `ExitCode::Internal`, telling
     // the user their bad input was a bug in copybook-rs. Lead with the stable code.
-    if options.fail_fast && summary.has_errors() {
+    if error_policy.strict_mode && summary.has_errors() {
         if let Some(first) = summary.failures.first() {
-            bail!(
-                "{} (record {})\n  Explain a failure: copybook explain {}",
-                first.error,
-                first.record_index,
-                first.error.code()
-            );
+            return Err(first.error.clone()).with_context(|| {
+                format!(
+                    "{} (record {})\n  Explain a failure: copybook explain {}",
+                    first.error,
+                    first.record_index,
+                    first.error.code()
+                )
+            });
         }
         bail!(
             "{}: encoding failed with {} error(s)",
@@ -169,13 +190,12 @@ pub fn run(
         );
     }
 
-    info!("Encode completed successfully");
+    if stopped(&summary) {
+        write_stderr_all(b"Encoding stopped at the configured error limit.\n")?;
+    } else {
+        info!("Encode completed");
+    }
 
     // Return appropriate exit code based on normative specification
-    let exit_code = determine_exit_code(
-        summary.has_warnings(),
-        summary.has_errors(),
-        ExitCode::Encode,
-    );
-    Ok(exit_code)
+    Ok(determine_exit_code(&summary, ExitCode::Encode))
 }

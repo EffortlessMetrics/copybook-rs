@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+use crate::buffer::read_available;
 use copybook_error::{Error, ErrorCode, ErrorContext, Result};
 use std::io::{BufReader, Read, Write};
 use tracing::{debug, warn};
@@ -158,7 +159,8 @@ impl<R: Read> VbBlockReader<R> {
     /// Read the next framed record, or `None` on clean EOF.
     ///
     /// # Errors
-    /// Returns `CBKF222`/`CBKF223`/`CBKF224`/`CBKF225` framing failures with
+    /// Returns `CBKF222`/`CBKF223`/`CBKF224`/`CBKF225` framing failures, or
+    /// `CBKR211` for non-zero nested RDW reserved bytes in strict mode, with
     /// block index, physical offsets, and claimed versus available lengths.
     #[inline]
     #[must_use = "Handle the Result or propagate the error"]
@@ -181,36 +183,20 @@ impl<R: Read> VbBlockReader<R> {
 
     /// Open the next block; `Ok(false)` means clean EOF before any header byte.
     ///
-    /// The first byte is read alone so a short `fill_buf` result from a
-    /// streaming source is never mistaken for EOF: only zero bytes means
-    /// clean EOF, 1-3 trailing bytes are truncated input.
+    /// Only zero bytes at true end of input mean clean EOF; 1-3 trailing
+    /// bytes are truncated input.
     fn open_block(&mut self) -> Result<bool> {
-        let mut first = [0u8; 1];
-        let read = self.input.read(&mut first).map_err(|error| {
+        let mut header = [0u8; BDW_HEADER_LEN];
+        let have = read_available(&mut self.input, &mut header).map_err(|error| {
             Error::new(
                 ErrorCode::CBKR201_RDW_READ_ERROR,
-                format!("I/O error probing VB input: {error}"),
+                format!("I/O error reading BDW header: {error}"),
             )
+            .with_context(self.block_context("Unable to read BDW header"))
         })?;
-        if read == 0 {
+        if have == 0 {
             debug!("Reached EOF after {} VB blocks", self.block_index);
             return Ok(false);
-        }
-        let mut header = [0u8; BDW_HEADER_LEN];
-        header[0] = first[0];
-        let mut have = 1usize;
-        while have < BDW_HEADER_LEN {
-            match self.input.read(&mut header[have..]) {
-                Ok(0) => break,
-                Ok(read_now) => have += read_now,
-                Err(error) => {
-                    return Err(Error::new(
-                        ErrorCode::CBKR201_RDW_READ_ERROR,
-                        format!("I/O error reading BDW header: {error}"),
-                    )
-                    .with_context(self.block_context("Unable to read BDW header")));
-                }
-            }
         }
         if have < BDW_HEADER_LEN {
             return self.short_block_header(have);
@@ -275,6 +261,33 @@ impl<R: Read> VbBlockReader<R> {
         Ok(())
     }
 
+    /// Non-zero nested RDW control bytes usually mark a spanned-record
+    /// segment, which is not a complete record.
+    fn check_rdw_reserved(&self, reserved: u16) -> Result<()> {
+        if reserved == 0 {
+            return Ok(());
+        }
+        if self.strict_mode {
+            return Err(Error::new(
+                ErrorCode::CBKR211_RDW_RESERVED_NONZERO,
+                format!("RDW reserved bytes are non-zero inside VB block: {reserved:04X}"),
+            )
+            .with_context(ErrorContext {
+                record_index: Some(self.record_count + 1),
+                field_path: None,
+                byte_offset: Some(self.physical_offset + 2),
+                line_number: None,
+                details: Some(format!("Expected 0000, got {reserved:04X}")),
+            }));
+        }
+        warn!(
+            "RDW reserved bytes non-zero inside VB block (record {}): {:04X}",
+            self.record_count + 1,
+            reserved
+        );
+        Ok(())
+    }
+
     fn read_block_record(&mut self) -> Result<VbRecord> {
         let rdw_offset = self.physical_offset;
         // A declared block that ends with 1-3 stray bytes holds no RDW
@@ -319,6 +332,7 @@ impl<R: Read> VbBlockReader<R> {
             )
             .with_context(self.record_context("Nested RDW beyond block end")));
         }
+        self.check_rdw_reserved(u16::from_be_bytes([rdw[2], rdw[3]]))?;
         let payload_len = record_len - 4;
         if let Some(cap) = self.max_record_length
             && u64::try_from(payload_len).is_ok_and(|declared| declared > cap)

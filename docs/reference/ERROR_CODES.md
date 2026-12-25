@@ -375,16 +375,13 @@ I/O Error: No space left on device (os error 28)
 ```
 
 #### CBKC301_INVALID_EBCDIC_BYTE
-**Description**: Invalid EBCDIC byte encountered during conversion
-**Severity**: Warning (replace mode), Fatal (error mode)
-**Context**: Record number, field path, byte offset, hex value
+**Description**: Unmappable EBCDIC character or malformed UTF-8 in an ASCII field
+**Severity**: Warning on replacement or skip. Unrecovered conversion errors stop strict processing and count as errors in lenient mode.
+**Context**: ASCII errors include the byte offset within the field. Verify also reports the record and field path when available.
 **Resolution**: Fix data corruption or use replacement mode
 
 ```
-Warning: CBKC301_INVALID_EBCDIC_BYTE at record 300
-Field: ROOT.CUSTOMER.NAME
-Offset: 15, byte: 0xFF (unmappable in CP037)
-Replaced with: U+FFFD
+Record 1: CBKC301_INVALID_EBCDIC_BYTE - Invalid UTF-8 in ASCII field at byte offset 3 [field R.NAME] [record byte offset 0]
 ```
 
 ### Data Decoding Errors (CBKD*)
@@ -562,7 +559,7 @@ Found: number
 ```
 
 #### CBKE505_SCALE_MISMATCH
-**Description**: Decimal scale mismatch during packed or zoned field encoding. The JSON fraction must match the field scale exactly and bare non-zero integers are only valid at scale 0; bare `"0"` (including `"-0"`) is accepted at any in-range scale, including negative scales. Edited-numeric encoding pads or truncates fractional digits instead and does not return this error.
+**Description**: Decimal scale mismatch during packed, zoned or edited-numeric field encoding. For packed and zoned fields, the JSON fraction must match the field scale exactly and bare non-zero integers are only valid at scale 0; bare `"0"` (including `"-0"`) is accepted at any in-range scale, including negative scales. Edited-numeric encoding pads missing decimals and accepts excess zeros, but returns this error for non-zero decimals beyond the picture's scale.
 **Severity**: Fatal
 **Context**: Field path, PIC scale, provided value scale
 **Resolution**: Round or reformat the JSON value to match the field's implied decimal scale (V position).
@@ -574,7 +571,7 @@ Value: "123.456" has scale 3, field allows scale 2
 ```
 
 #### CBKE510_NUMERIC_OVERFLOW
-**Description**: Numeric value exceeds the field's digit capacity during encoding. Also returned by packed or zoned decimal parsing/encoding when the decimal scale magnitude exceeds the supported precision (`|scale| > 18`, since `10^18 < i64::MAX < 10^19`) or when a whole-value/padding scale multiplication would overflow the `i64` mantissa. All power-of-ten steps use checked arithmetic; edited-numeric encoding pads or truncates fractional digits and does not return this error.
+**Description**: Numeric value exceeds the field's digit capacity during encoding. Also returned by packed or zoned decimal parsing/encoding when the decimal scale magnitude exceeds the supported precision (`|scale| > 18`, since `10^18 < i64::MAX < 10^19`) or when a whole-value/padding scale multiplication would overflow the `i64` mantissa. All power-of-ten steps use checked arithmetic; edited-numeric encoding does not return this error and reports a value too long for the picture as `CBKD421_EDITED_PIC_INVALID_FORMAT`.
 **Severity**: Fatal
 **Context**: Field path, digit capacity, provided value
 **Resolution**: Reduce the value or widen the PIC clause digit count. For scale-magnitude failures, keep `|scale| <= 18` (see `docs/migration/0.9.md`).
@@ -920,7 +917,7 @@ The complete command-level table, including `CBK?` and command-specific
 - Use `--emit-raw` to inspect raw bytes
 
 #### "CBKC301_INVALID_EBCDIC_BYTE"
-**Problem**: Invalid EBCDIC characters
+**Problem**: Unmappable EBCDIC characters or malformed UTF-8 in ASCII mode
 **Solutions**:
 - Verify correct codepage (`--codepage`)
 - Use `--on-decode-unmappable replace` for tolerance
@@ -1048,7 +1045,7 @@ All 72 stable error codes across 10 families:
 | CBKR202 | Record | Fatal | RDW write error |
 | CBKR211 | Record | Warning/Fatal | RDW reserved non-zero |
 | CBKC201 | Charset | Fatal | JSON write error |
-| CBKC301 | Charset | Warning/Fatal | Invalid EBCDIC byte |
+| CBKC301 | Charset | Warning/Error/Fatal | Unmappable text or malformed UTF-8 in ASCII mode |
 | CBKD101 | Decode | Fatal | Invalid field type |
 | CBKD301 | Decode | Fatal | Record too short |
 | CBKD302 | Decode | Error | Edited PIC not implemented (legacy identifier, not emitted) |

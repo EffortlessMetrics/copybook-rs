@@ -146,7 +146,7 @@ fn test_redefines_encode_error_context() {
 }
 
 #[test]
-fn test_missing_counter_field_error() {
+fn test_missing_counter_field_error() -> anyhow::Result<()> {
     // Test error when ODO counter field is missing from data
     let copybook = r"
 01 RECORD-LAYOUT.
@@ -154,11 +154,11 @@ fn test_missing_counter_field_error() {
    05 ITEMS OCCURS 1 TO 5 TIMES DEPENDING ON COUNTER PIC X(4).
 ";
 
-    let schema = parse_copybook(copybook).unwrap();
+    let schema = parse_copybook(copybook)?;
 
     // JSON missing the counter field
     let json_data = json!({
-        "ITEMS": ["ITEM1", "ITEM2", "ITEM3"]
+        "ITEMS": ["IT01", "IT02", "IT03"]
     });
 
     let formatted_json = format!("{json_data}\n");
@@ -172,11 +172,21 @@ fn test_missing_counter_field_error() {
     let input = Cursor::new(formatted_json.as_bytes());
     let mut output = Vec::new();
 
-    let result = copybook_codec::encode_jsonl_to_file(&schema, input, &mut output, &options);
-    assert!(result.is_err());
-
-    match result {
-        Err(error) => assert_eq!(error.code, ErrorCode::CBKS121_COUNTER_NOT_FOUND),
-        Ok(_) => panic!("expected error CBKS121_COUNTER_NOT_FOUND"),
-    }
+    // The single-record API surfaces the error directly. The file API
+    // accounts for it against the input row and must emit no partial output.
+    let error = copybook_codec::encode_record(&schema, &json_data, &options)
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("accepted a missing ODO counter"))?;
+    anyhow::ensure!(
+        error.code == ErrorCode::CBKS121_COUNTER_NOT_FOUND,
+        "{error}"
+    );
+    let summary = copybook_codec::encode_jsonl_to_file(&schema, input, &mut output, &options)?;
+    anyhow::ensure!(summary.records_with_errors == 1 && summary.records_processed == 0);
+    let [failure] = summary.failures.as_slice() else {
+        anyhow::bail!("expected one failed input row");
+    };
+    anyhow::ensure!(failure.record_index == 1 && failure.error.code == error.code);
+    anyhow::ensure!(output.is_empty());
+    Ok(())
 }

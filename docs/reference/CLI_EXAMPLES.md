@@ -327,8 +327,8 @@ copybook decode customer.cpy original.bin \
   --emit-raw record \
   --output original.jsonl
 
-# Transform data (example with jq)
-jq '.CUSTOMER_NAME = (.CUSTOMER_NAME | ascii_upcase)' \
+# Keep one record per line. Match the name and path in the fields object.
+jq -c '.fields["CUSTOMER-NAME"] |= ascii_upcase' \
   original.jsonl > modified.jsonl
 
 # Encode modified (without raw to allow changes)
@@ -392,11 +392,10 @@ copybook decode mainframe-schema.cpy mainframe-data.bin \
 ### Transform Phase
 
 ```bash
-# Transform with external tools
+# For a layout with CUSTOMER-NAME and a ten-character PROCESSED-DATE.
 jq -c '
-  .customer_name = (.customer_name | ascii_upcase) |
-  .balance = (.balance | tonumber | . / 100) |
-  .processed_date = now | strftime("%Y-%m-%d")
+  .fields["CUSTOMER-NAME"] |= ascii_upcase |
+  .fields["PROCESSED-DATE"] = (now | strftime("%Y-%m-%d"))
 ' extracted.jsonl > transformed.jsonl
 ```
 
@@ -464,20 +463,20 @@ copybook parse problematic.cpy \
 ### Data Debugging
 
 ```bash
-# Decode small sample with all options
+# Choose a whole number of records (here ten 100-byte records).
 head -c 1000 data.bin > sample.bin
-copybook decode schema.cpy sample.bin \
+copybook -v decode schema.cpy sample.bin \
   --format fixed \
   --emit-raw field \
   --emit-filler \
   --emit-meta \
-  --verbose \
   --output debug.jsonl
 
-# Examine raw bytes
-jq -r '.[0] | to_entries[] | select(.key | endswith("__raw_b64")) | 
-  "\(.key): \(.value)"' debug.jsonl | 
-  while read field b64; do
+# Inspect scalar field sidecars in the first decoded record.
+head -n 1 debug.jsonl |
+  jq -r '.fields | to_entries[] | select(.key | endswith("_raw_b64")) |
+    select(.value | type == "string") | "\(.key) \(.value)"' |
+  while read -r field b64; do
     echo "$field:"
     echo "$b64" | base64 -d | hexdump -C
   done
@@ -594,8 +593,8 @@ copybook decode schema.cpy data.bin \
   exit 1
 }
 
-# Transform
-jq -c '.processed = true' stage1.jsonl > stage2.jsonl
+# This schema has a one-character PROCESSED field.
+jq -c '.fields["PROCESSED"] = "Y"' stage1.jsonl > stage2.jsonl || exit 1
 
 # Encode
 copybook encode schema.cpy stage2.jsonl \
@@ -809,8 +808,8 @@ copybook decode customer.cpy data.bin --format fixed --output data.jsonl
 
 **Round-trip processing:**
 ```
-copybook decode schema.cpy data.bin --emit-raw record --output temp.jsonl
-copybook encode schema.cpy temp.jsonl --use-raw --output roundtrip.bin
+copybook decode schema.cpy data.bin --format fixed --emit-raw record --output temp.jsonl
+copybook encode schema.cpy temp.jsonl --format fixed --use-raw --output roundtrip.bin
 ```
 
 ### SEE ALSO

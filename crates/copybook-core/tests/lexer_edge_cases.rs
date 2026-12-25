@@ -80,12 +80,13 @@ fn edge_fixed_form_comment_only() {
 
 #[test]
 fn edge_fixed_form_comment_col7_asterisk() {
-    // Fixed-form with sequence area: '*' at column 7 (index 6) is an indicator.
-    // The lexer extracts columns 8-72 as content; the indicator area content
-    // ends up tokenized (this is a known limitation – comments with sequence
-    // numbers need the content check). Verify no panic.
+    // '*' in column 7 makes the whole line a comment, numbered or not.
     let input = "000100*This is a full-line comment.\n000200*Another comment line.\n";
-    let _toks = payload(input); // Must not panic
+    let toks = payload(input);
+    assert!(
+        toks.is_empty(),
+        "column-7 comments should produce no payload: {toks:?}"
+    );
 }
 
 #[test]

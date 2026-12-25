@@ -62,19 +62,30 @@ fn test_enable_features_cli() {
 
 #[test]
 fn test_feature_flags_config_toml() {
-    let _config = r#"
+    let copybook = fixture_path("copybooks/simple.cpy").expect("fixture should exist");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = dir.path().join("flags.toml");
+    std::fs::write(
+        &config,
+        r#"
 [feature_flags]
 enabled = ["verbose_logging", "diagnostic_output"]
 disabled = ["lru_cache"]
-"#;
+"#,
+    )
+    .expect("write config");
 
-    let mut cmd = cargo_bin_cmd!("copybook");
-    cmd.arg("--version");
-    cmd.env("COPYBOOK_FF_VERBOSE_LOGGING", "0"); // Override with config
-
-    // This test just verifies the CLI accepts the config option
-    // Actual config parsing is tested in integration tests
-    cmd.assert().success();
+    // The config file takes precedence over the environment.
+    cargo_bin_cmd!("copybook")
+        .env("COPYBOOK_FF_VERBOSE_LOGGING", "0")
+        .arg("--feature-flags-config")
+        .arg(&config)
+        .args(["--list-features", "parse"])
+        .arg(copybook)
+        .assert()
+        .success()
+        .stdout(predicate::str::is_match(r"verbose_logging[^\n]*\(enabled").expect("regex"))
+        .stdout(predicate::str::is_match(r"lru_cache[^\n]*\(disabled").expect("regex"));
 }
 
 #[test]

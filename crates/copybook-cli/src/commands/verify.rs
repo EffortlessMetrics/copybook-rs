@@ -3,6 +3,7 @@
 //!
 //! The verify command validates data file structure against copybook schema without output generation
 
+use super::explain::{ExplainReplay, explain_command};
 use super::verify_report::{VerifyCliEcho, VerifyError, VerifyReport, VerifySample};
 use crate::exit_codes::ExitCode;
 use crate::utils::{
@@ -10,8 +11,7 @@ use crate::utils::{
     read_input_or_stdin,
 };
 use crate::write_stdout_all;
-use copybook::codec::diagnose::shell_quote;
-use copybook::codec::file::fixed as fixed_file;
+use copybook::codec::file::{fixed as fixed_file, rdw::validate_payload_length};
 use copybook::codec::lib_api::decode_record_with_raw_data;
 use copybook::codec::{
     Codepage, DecodeOptions, ExecutionPolicy, JsonNumberMode, RawMode, RecordFormat,
@@ -41,8 +41,12 @@ fn hex_bytes(bytes: &[u8], max: usize) -> String {
 }
 
 /// Helper function to create centered hex window around error offset
+///
+/// A short record can fail at a field that starts past its last byte; the
+/// window then shows the tail of the bytes that exist.
 #[allow(clippy::format_collect)]
 fn hex_window(bytes: &[u8], offset: usize, ctx: usize) -> String {
+    let offset = offset.min(bytes.len());
     let start = offset.saturating_sub(ctx);
     let end = (offset + ctx).min(bytes.len());
     bytes[start..end]
@@ -91,7 +95,9 @@ fn record_verification_error(
 
     error!(
         "Record {}: {} - {}",
-        record_index, error.code, error.message
+        record_index + 1,
+        error.code,
+        error.message
     );
 }
 
@@ -104,6 +110,7 @@ pub struct VerifyOptions<'a> {
     pub sample: u32,
     pub strict_comments: bool,
     pub execution_policy: ExecutionPolicy,
+    pub on_decode_unmappable: UnmappablePolicy,
     pub dialect: copybook::core::dialect::Dialect,
     pub select: &'a [String],
 }
@@ -158,7 +165,7 @@ pub fn run(
         .with_emit_raw(RawMode::Off)
         .with_strict_mode(opts.strict)
         .with_max_errors(Some(u64::from(opts.max_errors)))
-        .with_unmappable_policy(UnmappablePolicy::Error)
+        .with_unmappable_policy(opts.on_decode_unmappable)
         .with_threads(1) // Single-threaded for deterministic error reporting
         .with_preserve_zoned_encoding(false)
         .with_preferred_zoned_encoding(copybook::codec::ZonedEncodingFormat::Auto);
@@ -234,20 +241,28 @@ pub fn run(
         opts.execution_policy,
     )?;
 
-    // Let the codec own fixed/RDW framing so diagnostics use the exact
-    // payload that failed decoding rather than a second schema-based read.
+    // A well-framed RDW or VB payload can still fall short of the schema.
+    // Keep those bytes for the report and continue at the next boundary.
     loop {
         match record_iter.read_raw_record() {
             Ok(Some(record_bytes)) => {
                 records_total += 1;
                 let codec_record_index = record_iter.current_record_index();
-                if let Err(error) = decode_record_with_raw_data(
+                let decoded = validate_payload_length(
                     &working_schema,
-                    &record_bytes,
-                    &decode_options,
-                    None,
                     codec_record_index,
-                ) {
+                    record_bytes.len(),
+                )
+                .and_then(|()| {
+                    decode_record_with_raw_data(
+                        &working_schema,
+                        &record_bytes,
+                        &decode_options,
+                        None,
+                        codec_record_index,
+                    )
+                });
+                if let Err(error) = decoded {
                     record_verification_error(
                         &mut verify_report,
                         records_total - 1,
@@ -296,11 +311,15 @@ pub fn run(
                 verify_report.cli_opts.max_errors
             )?;
         }
+        // The report indexes records from 0. Text output counts from 1, like
+        // `decode` and `explain`.
         for error in &verify_report.errors {
             write!(
                 &mut summary_output,
                 "    Record {}: {} - {}",
-                error.index, error.code, error.msg
+                error.index + 1,
+                error.code,
+                error.msg
             )?;
             if let Some(field) = error.field.as_deref() {
                 write!(&mut summary_output, " [field {field}]")?;
@@ -311,15 +330,20 @@ pub fn run(
             writeln!(&mut summary_output)?;
         }
         if let Some(first) = verify_report.errors.first() {
-            writeln!(
-                &mut summary_output,
-                "  Explain a failure: copybook explain {} --copybook {} --input {} --record-format {} --codepage {}",
-                first.code,
-                shell_quote(copybook_path),
-                shell_quote(input),
-                format!("{:?}", opts.format).to_lowercase(),
-                opts.codepage,
-            )?;
+            let command = explain_command(
+                &first.code,
+                &ExplainReplay {
+                    copybook: copybook_path,
+                    input,
+                    record: Some(first.index + 1),
+                    format: opts.format,
+                    codepage: opts.codepage,
+                    strict: opts.strict,
+                    strict_comments: opts.strict_comments,
+                    dialect: opts.dialect,
+                },
+            );
+            writeln!(&mut summary_output, "  Explain a failure: {command}")?;
         }
     } else {
         writeln!(&mut summary_output, "  Status: PASS - No validation errors")?;

@@ -43,13 +43,14 @@ fn test_zoned_preservation_metadata_and_values() -> TestResult {
         .context("failed to parse performance regression copybook fixture")?;
 
     // Test data: 5 fields × 9 bytes each = 45 bytes total. Each field holds
-    // EBCDIC digits F0-F7 followed by F0, i.e. the value 012345670.
+    // EBCDIC digits F0-F7 followed by C0 (0 with the positive sign zone that
+    // signed fields use for non-zero values), i.e. the value 012345670.
     let mut zoned_data = Vec::new();
     for _field in 0..5 {
         for i in 0..8 {
             zoned_data.push(0xF0 + (i % 10) as u8);
         }
-        zoned_data.push(0xF0);
+        zoned_data.push(0xC0);
     }
 
     let options_default = DecodeOptions::default();

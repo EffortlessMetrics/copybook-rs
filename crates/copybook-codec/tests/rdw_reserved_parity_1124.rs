@@ -19,6 +19,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use copybook_codec::determinism::DEFAULT_MAX_DIFFS;
 use copybook_codec::{
     Codepage, DecodeOptions, ExecutionPolicy, RecordFormat, RecordIterator,
     check_decode_determinism_with_policy, decode_file_to_jsonl, decode_file_to_jsonl_with_policy,
@@ -176,6 +177,7 @@ fn strict_determinism_gate_names_reserved_identity() {
         &reserved_nonzero_frame(),
         &rdw_options(false),
         strict_policy(),
+        DEFAULT_MAX_DIFFS,
     )
     .expect_err("strict determinism gate must fail");
     assert_reserved_identity(&error);
@@ -232,6 +234,7 @@ fn lenient_mode_continues_on_every_library_path() {
         &reserved_nonzero_frame(),
         &rdw_options(false),
         lenient_policy(),
+        DEFAULT_MAX_DIFFS,
     )
     .expect("lenient determinism gate passes");
     assert!(result.is_deterministic);

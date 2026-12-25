@@ -6,9 +6,10 @@
 //! across repeated runs with the same schema, data, and options.
 
 use crate::lib_api::{decode_record, encode_record_with_policy};
-use crate::options::{DecodeOptions, EncodeOptions, ExecutionPolicy};
+use crate::options::{DecodeOptions, EncodeOptions, ExecutionPolicy, RecordFormat};
 use copybook_core::{Error, ErrorCode, ErrorContext, Result, Schema};
-use copybook_rdw::RdwHeader;
+use copybook_rdw::{RdwHeader, VbBlockReader};
+use std::borrow::Cow;
 
 /// Default cap used when collecting byte-level differences.
 pub const DEFAULT_MAX_DIFFS: usize = 100;
@@ -50,7 +51,8 @@ pub struct DeterminismResult {
     pub round2_hash: String,
     /// Whether the two runs produced identical outputs.
     pub is_deterministic: bool,
-    /// If non-deterministic, details of the byte differences.
+    /// If non-deterministic, details of the byte differences, up to the
+    /// comparison's diff limit.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub byte_differences: Option<Vec<ByteDiff>>,
 }
@@ -63,7 +65,8 @@ impl DeterminismResult {
         self.is_deterministic
     }
 
-    /// Returns the number of byte differences found (0 if deterministic).
+    /// Returns the number of byte differences recorded (0 if deterministic),
+    /// which never exceeds the comparison's diff limit.
     #[must_use]
     #[inline]
     pub fn diff_count(&self) -> usize {
@@ -188,7 +191,13 @@ pub fn check_decode_determinism(
     data: &[u8],
     options: &DecodeOptions,
 ) -> Result<DeterminismResult> {
-    check_decode_determinism_with_policy(schema, data, options, ExecutionPolicy::direct(false))
+    check_decode_determinism_with_policy(
+        schema,
+        data,
+        options,
+        ExecutionPolicy::direct(false),
+        DEFAULT_MAX_DIFFS,
+    )
 }
 
 /// Check that decoding the same binary data twice produces identical JSON
@@ -201,9 +210,14 @@ pub fn check_decode_determinism(
 /// `CBKR211_RDW_RESERVED_NONZERO`. A comparison therefore never reports
 /// `DETERMINISTIC` for input the same profile would reject.
 ///
+/// The input must hold exactly one record in `options.format` framing; a
+/// verdict over a prefix would vouch for bytes nobody compared. At most
+/// `max_diffs` byte differences are recorded.
+///
 /// # Errors
 ///
-/// Returns the policy rejection, or an error if decoding or JSON
+/// Returns the policy rejection, a framing error when the input is not
+/// exactly one record, or an error if decoding or JSON
 /// serialization fails.
 #[inline]
 #[must_use = "Handle the Result or propagate the error"]
@@ -212,16 +226,21 @@ pub fn check_decode_determinism_with_policy(
     data: &[u8],
     options: &DecodeOptions,
     policy: ExecutionPolicy,
+    max_diffs: usize,
 ) -> Result<DeterminismResult> {
-    validate_decode_input(schema, data, options.format, policy, options.strict_mode)?;
-    let payload = payload_for_format(data, options.format)?;
-    let value1 = decode_record(schema, payload, options)?;
-    let value2 = decode_record(schema, payload, options)?;
+    let payload = single_record_payload(schema, data, options, policy)?;
+    let value1 = decode_record(schema, &payload, options)?;
+    let value2 = decode_record(schema, &payload, options)?;
 
     let json1 = serialize_json(&value1, "first decode result")?;
     let json2 = serialize_json(&value2, "second decode result")?;
 
-    Ok(compare_outputs(DeterminismMode::DecodeOnly, &json1, &json2))
+    Ok(compare_outputs_with_limit(
+        DeterminismMode::DecodeOnly,
+        &json1,
+        &json2,
+        max_diffs,
+    ))
 }
 
 /// Check that encoding the same JSON twice produces identical binary output.
@@ -236,7 +255,13 @@ pub fn check_encode_determinism(
     json_data: &serde_json::Value,
     options: &EncodeOptions,
 ) -> Result<DeterminismResult> {
-    check_encode_determinism_with_policy(schema, json_data, options, ExecutionPolicy::direct(false))
+    check_encode_determinism_with_policy(
+        schema,
+        json_data,
+        options,
+        ExecutionPolicy::direct(false),
+        DEFAULT_MAX_DIFFS,
+    )
 }
 
 /// Check that encoding the same JSON twice produces identical binary output
@@ -244,7 +269,8 @@ pub fn check_encode_determinism(
 ///
 /// Both compared encodings run through [`encode_record_with_policy`], so an
 /// over-cap payload fails with `CBKF226_RECORD_BOUND_EXCEEDED` exactly as
-/// the operating `encode` path fails it.
+/// the operating `encode` path fails it. At most `max_diffs` byte
+/// differences are recorded.
 ///
 /// # Errors
 ///
@@ -256,14 +282,16 @@ pub fn check_encode_determinism_with_policy(
     json_data: &serde_json::Value,
     options: &EncodeOptions,
     policy: ExecutionPolicy,
+    max_diffs: usize,
 ) -> Result<DeterminismResult> {
     let binary1 = encode_record_with_policy(schema, json_data, options, policy)?;
     let binary2 = encode_record_with_policy(schema, json_data, options, policy)?;
 
-    Ok(compare_outputs(
+    Ok(compare_outputs_with_limit(
         DeterminismMode::EncodeOnly,
         &binary1,
         &binary2,
+        max_diffs,
     ))
 }
 
@@ -286,6 +314,7 @@ pub fn check_round_trip_determinism(
         decode_opts,
         encode_opts,
         ExecutionPolicy::direct(false),
+        DEFAULT_MAX_DIFFS,
     )
 }
 
@@ -294,11 +323,13 @@ pub fn check_round_trip_determinism(
 ///
 /// The input record and the re-encoded payload are both gated by the
 /// policy, so the comparison proves the round trip the operating commands
-/// would actually run.
+/// would actually run. The input must hold exactly one record. At most
+/// `max_diffs` byte differences are recorded.
 ///
 /// # Errors
 ///
-/// Returns the policy rejection, or an error if any decode/encode or JSON
+/// Returns the policy rejection, a framing error when the input is not
+/// exactly one record, or an error if any decode/encode or JSON
 /// serialization step fails.
 #[inline]
 #[must_use = "Handle the Result or propagate the error"]
@@ -308,62 +339,95 @@ pub fn check_round_trip_determinism_with_policy(
     decode_opts: &DecodeOptions,
     encode_opts: &EncodeOptions,
     policy: ExecutionPolicy,
+    max_diffs: usize,
 ) -> Result<DeterminismResult> {
-    validate_decode_input(
-        schema,
-        data,
-        decode_opts.format,
-        policy,
-        decode_opts.strict_mode,
-    )?;
-    let decoded_payload = payload_for_format(data, decode_opts.format)?;
-    let json1 = decode_record(schema, decoded_payload, decode_opts)?;
+    let decoded_payload = single_record_payload(schema, data, decode_opts, policy)?;
+    let json1 = decode_record(schema, &decoded_payload, decode_opts)?;
     let binary = encode_record_with_policy(schema, &json1, encode_opts, policy)?;
-    let encoded_payload = payload_for_format(&binary, decode_opts.format)?;
-    let json2 = decode_record(schema, encoded_payload, decode_opts)?;
+    let encoded_payload = single_record_payload(schema, &binary, decode_opts, policy)?;
+    let json2 = decode_record(schema, &encoded_payload, decode_opts)?;
 
     let serialized1 = serialize_json(&json1, "first round-trip decode result")?;
     let serialized2 = serialize_json(&json2, "second round-trip decode result")?;
 
-    Ok(compare_outputs(
+    Ok(compare_outputs_with_limit(
         DeterminismMode::RoundTrip,
         &serialized1,
         &serialized2,
+        max_diffs,
     ))
 }
 
-/// Gate one compared input record on the reviewed execution policy.
+/// Unframe the one compared record, gated on the reviewed execution policy.
 ///
-/// Fixed layouts reuse [`ExecutionPolicy::check_fixed_lrecl`], the same
-/// call the operating paths make before consuming input. RDW inputs mirror
+/// Fixed layouts reuse [`ExecutionPolicy::check_fixed_lrecl`], the same call
+/// the operating paths make before consuming input. RDW inputs mirror
 /// the record-iterator contract byte for byte: non-zero reserved bytes fail
 /// with `CBKR211_RDW_RESERVED_NONZERO` under strict framing, and a declared
 /// payload over the reviewed bound fails with
-/// `CBKF226_RECORD_BOUND_EXCEEDED`. VB block structure and per-record
-/// bounds stay with the operating decode path, which parses blocks the
-/// single-record comparison never sees.
+/// `CBKF226_RECORD_BOUND_EXCEEDED`. VB inputs run through the operating
+/// [`VbBlockReader`] under the same policy.
 ///
 /// # Errors
 ///
-/// Returns `CBKF226_RECORD_BOUND_EXCEEDED` or
-/// `CBKR211_RDW_RESERVED_NONZERO` when the policy rejects the input.
-fn validate_decode_input(
+/// Returns the policy rejection, or a framing error when the input does not
+/// hold exactly one record.
+fn single_record_payload<'a>(
     schema: &Schema,
-    data: &[u8],
-    format: crate::options::RecordFormat,
+    data: &'a [u8],
+    options: &DecodeOptions,
     policy: ExecutionPolicy,
-    strict_mode: bool,
-) -> Result<()> {
-    match format {
-        crate::options::RecordFormat::Fixed | crate::options::RecordFormat::Text => {
+) -> Result<Cow<'a, [u8]>> {
+    match options.format {
+        RecordFormat::Fixed => {
+            if let Some(lrecl) = schema.lrecl_fixed {
+                policy.check_fixed_lrecl(lrecl)?;
+                if u64::try_from(data.len()) != Ok(u64::from(lrecl)) {
+                    return Err(Error::new(
+                        ErrorCode::CBKR101_FIXED_RECORD_ERROR,
+                        format!(
+                            "Determinism compares one fixed record of {lrecl} bytes; input holds {} bytes",
+                            data.len()
+                        ),
+                    ));
+                }
+            }
+            Ok(Cow::Borrowed(data))
+        }
+        RecordFormat::Text => {
             if let Some(lrecl) = schema.lrecl_fixed {
                 policy.check_fixed_lrecl(lrecl)?;
             }
-            Ok(())
+            payload_for_text(data).map(Cow::Borrowed)
         }
-        crate::options::RecordFormat::RDW => validate_rdw_input(data, policy, strict_mode),
-        crate::options::RecordFormat::Vb => Ok(()),
+        RecordFormat::RDW => {
+            validate_rdw_input(data, policy, options.strict_mode)?;
+            payload_for_rdw(data).map(Cow::Borrowed)
+        }
+        RecordFormat::Vb => {
+            payload_for_vb(data, policy, policy.framing_strict(options.strict_mode)).map(Cow::Owned)
+        }
     }
+}
+
+/// Unframe the single record of a VB input: every block and record header is
+/// validated and stripped, and a second record is refused.
+fn payload_for_vb(data: &[u8], policy: ExecutionPolicy, strict: bool) -> Result<Vec<u8>> {
+    let mut reader =
+        VbBlockReader::new(data, strict).with_max_record_length(policy.maximum_record_length());
+    let record = reader.read_record()?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::CBKF223_BDW_UNDERFLOW,
+            "Determinism compares one VB record; input holds none",
+        )
+    })?;
+    if reader.read_record()?.is_some() {
+        return Err(Error::new(
+            ErrorCode::CBKR101_FIXED_RECORD_ERROR,
+            "Determinism compares one VB record; input holds more than one",
+        ));
+    }
+    Ok(record.payload)
 }
 
 /// Mirror the record-iterator RDW contract for one compared input.
@@ -371,7 +435,7 @@ fn validate_decode_input(
 /// Reserved-byte and bound checks run in iterator order (reserved first,
 /// then bound) with identical codes, messages, and diagnostic context, so
 /// a rejection names the same identity the operating path would name.
-/// Payload integrity stays with [`payload_for_format`], which runs next.
+/// Payload integrity stays with [`payload_for_rdw`], which runs next.
 fn validate_rdw_input(data: &[u8], policy: ExecutionPolicy, strict_mode: bool) -> Result<()> {
     let header_bytes: [u8; copybook_rdw::RDW_HEADER_LEN] = data
         .get(..copybook_rdw::RDW_HEADER_LEN)
@@ -419,14 +483,7 @@ fn validate_rdw_input(data: &[u8], policy: ExecutionPolicy, strict_mode: bool) -
 }
 
 #[inline]
-fn payload_for_format(data: &[u8], format: crate::options::RecordFormat) -> Result<&[u8]> {
-    if format == crate::options::RecordFormat::Text {
-        return payload_for_text(data);
-    }
-    if format != crate::options::RecordFormat::RDW {
-        return Ok(data);
-    }
-
+fn payload_for_rdw(data: &[u8]) -> Result<&[u8]> {
     if data.len() < copybook_rdw::RDW_HEADER_LEN {
         return Err(Error::new(
             ErrorCode::CBKF221_RDW_UNDERFLOW,
@@ -489,7 +546,7 @@ fn payload_for_text(data: &[u8]) -> Result<&[u8]> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::options::{Codepage, RecordFormat};
+    use crate::options::Codepage;
     use copybook_core::parse_copybook;
 
     fn decode_opts() -> DecodeOptions {
@@ -564,6 +621,7 @@ mod tests {
             &data,
             &decode_opts(),
             reviewed_policy(false, 5),
+            DEFAULT_MAX_DIFFS,
         )
         .expect_err("over-cap layout must fail");
         assert_eq!(
@@ -581,6 +639,7 @@ mod tests {
             &data,
             &decode_opts(),
             reviewed_policy(false, 10),
+            DEFAULT_MAX_DIFFS,
         )
         .expect("at-cap layout must pass");
         assert!(result.is_deterministic);
@@ -597,6 +656,7 @@ mod tests {
             &data,
             &rdw_decode_opts(),
             reviewed_policy(true, 32760),
+            DEFAULT_MAX_DIFFS,
         )
         .expect_err("strict reserved policy must fail");
         assert_eq!(
@@ -616,6 +676,7 @@ mod tests {
             &data,
             &rdw_decode_opts(),
             reviewed_policy(false, 32760),
+            DEFAULT_MAX_DIFFS,
         )
         .expect("lenient reserved policy must pass");
         assert!(result.is_deterministic);
@@ -632,6 +693,7 @@ mod tests {
             &data,
             &rdw_decode_opts(),
             reviewed_policy(false, 5),
+            DEFAULT_MAX_DIFFS,
         )
         .expect_err("over-cap declared payload must fail");
         assert_eq!(
@@ -649,6 +711,7 @@ mod tests {
             &json,
             &encode_opts(),
             reviewed_policy(false, 4),
+            DEFAULT_MAX_DIFFS,
         )
         .expect_err("over-cap payload must fail");
         assert_eq!(
@@ -666,6 +729,7 @@ mod tests {
             &json,
             &encode_opts(),
             reviewed_policy(false, 5),
+            DEFAULT_MAX_DIFFS,
         )
         .expect("at-cap payload must pass");
         assert!(result.is_deterministic);
@@ -681,6 +745,7 @@ mod tests {
             &decode_opts(),
             &encode_opts(),
             reviewed_policy(false, 5),
+            DEFAULT_MAX_DIFFS,
         )
         .expect_err("over-cap layout must fail");
         assert_eq!(

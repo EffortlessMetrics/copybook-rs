@@ -59,12 +59,15 @@ fi
 echo
 
 echo "[3/3] Running determinism smoke: COMP-3-heavy (comp3_test.cpy)"
+# A determinism comparison takes exactly one record; the fixture holds two of
+# 37 bytes (LRECL), so compare its first record.
+head -c 37 "${DATA_COMP3}" > target/determinism-comp3.bin
 ./target/release/copybook determinism decode \
   --format fixed \
   --codepage cp037 \
   --output json \
   "${COPYBOOK_COMP3}" \
-  "${DATA_COMP3}" \
+  "target/determinism-comp3.bin" \
   > target/determinism-comp3.json
 
 COMP3_STATUS=$?

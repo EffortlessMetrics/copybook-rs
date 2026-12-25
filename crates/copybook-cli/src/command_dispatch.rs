@@ -5,11 +5,11 @@
 //! feature setup independent from per-command argument adaptation.
 
 use crate::cli_config::effective_dialect;
-use crate::exit_codes::ExitCode;
-use crate::utils::effective_error_policy;
+use crate::exit_codes::{ExitCode, ExitCodeContext};
+use crate::utils::{effective_error_policy, same_file};
 use crate::{Commands, commands};
 use anyhow::anyhow;
-use copybook::core::FeatureFlags;
+use copybook::core::{ErrorCode, FeatureFlags};
 use std::convert::TryFrom;
 
 type CommandOutcome = (anyhow::Result<ExitCode>, &'static str);
@@ -29,17 +29,120 @@ fn profile_failure(
         }
         _ => error.to_string(),
     };
+    refuse(op, error.subcode(), &message)
+}
+
+/// Refuse a run whose inputs, flags, or environment cannot be honoured: a
+/// validation exit, never a silent default or an internal error.
+///
+/// The message goes to stderr directly as well as through tracing, because
+/// `RUST_LOG` can filter the diagnostic out and must not leave a silent exit 3.
+fn refuse(op: &'static str, subcode: u16, message: &str) -> CommandOutcome {
+    let _ = crate::write_stderr_all(format!("{message}\n").as_bytes());
     let diagnostics = crate::ExitDiagnostics::new(
         ExitCode::Encode,
-        &message,
+        message,
         op,
         "", // op_stage will be overridden by emit_exit_diagnostics_stage
         tracing::Level::ERROR,
         ExitCode::Encode.as_i32(),
     )
-    .with_subcode(Some(error.subcode()));
+    .with_subcode(Some(subcode));
     crate::emit_exit_diagnostics_stage(&diagnostics, crate::Stage::Execute);
     (Ok(ExitCode::Encode), op)
+}
+
+/// Refuse a command whose output path is one of the files it reads:
+/// publishing the output would destroy the only copy of the source.
+fn refuse_overwriting_input(command: &Commands) -> Option<CommandOutcome> {
+    let (op, output, inputs) = match command {
+        Commands::Parse {
+            copybook, output, ..
+        } => ("parse", output.as_ref(), [Some(copybook), None, None]),
+        Commands::Inspect {
+            copybook,
+            emit_manifest,
+            profile,
+            ..
+        } => (
+            "inspect",
+            emit_manifest.as_ref(),
+            [copybook.as_ref(), None, profile.as_ref()],
+        ),
+        Commands::Decode {
+            copybook,
+            input,
+            output,
+            profile,
+            ..
+        } => (
+            "decode",
+            Some(output),
+            [Some(copybook), Some(input), profile.as_ref()],
+        ),
+        Commands::Encode {
+            copybook,
+            input,
+            output,
+            profile,
+            ..
+        } => (
+            "encode",
+            Some(output),
+            [Some(copybook), Some(input), profile.as_ref()],
+        ),
+        Commands::Verify {
+            copybook,
+            input,
+            report,
+            profile,
+            ..
+        } => (
+            "verify",
+            report.as_ref(),
+            [Some(copybook), Some(input), profile.as_ref()],
+        ),
+        Commands::Doctor {
+            copybook,
+            input,
+            emit_profile,
+            ..
+        } => (
+            "doctor",
+            emit_profile.as_ref(),
+            [Some(copybook), input.as_ref(), None],
+        ),
+        _ => return None,
+    };
+    let output = output?;
+    let role = ["copybook", "input file", "profile"]
+        .into_iter()
+        .zip(inputs)
+        .find_map(|(role, input)| same_file(output, input?).then_some(role))?;
+    Some(refuse(
+        op,
+        crate::subcode::EMIT_TARGET_REFUSED,
+        &format!(
+            "refusing to write {}: it is the {role} this run reads",
+            output.display()
+        ),
+    ))
+}
+
+/// Give a character-conversion failure (`CBKC301`) the exit code the command
+/// uses for bad records. The same code marks bad data on decode and bad input
+/// on encode, so its family has no exit code of its own.
+fn classify_unmappable(error: anyhow::Error, exit: ExitCode) -> anyhow::Error {
+    let unmappable = error.chain().any(|cause| {
+        cause
+            .downcast_ref::<copybook::core::Error>()
+            .is_some_and(|core| core.code() == ErrorCode::CBKC301_INVALID_EBCDIC_BYTE)
+    });
+    if unmappable {
+        ExitCodeContext::attach(error, exit)
+    } else {
+        error
+    }
 }
 
 pub(crate) fn run_command(
@@ -48,6 +151,9 @@ pub(crate) fn run_command(
     feature_flags: &FeatureFlags,
     verbose: bool,
 ) -> CommandOutcome {
+    if let Some(outcome) = refuse_overwriting_input(&command) {
+        return outcome;
+    }
     match command {
         command @ Commands::Parse { .. } => run_parse_command(command, feature_flags),
         command @ Commands::Inspect { .. } => run_inspect_command(command, feature_flags),
@@ -58,7 +164,18 @@ pub(crate) fn run_command(
         #[cfg(feature = "audit")]
         command @ Commands::Audit { .. } => run_audit_command(command, feature_flags),
         command @ Commands::Verify { .. } => run_verify_command(command, feature_flags),
-        Commands::Support { args } => (commands::support::run(&args, feature_flags), "support"),
+        Commands::Support { mut args } => {
+            // Only advice evaluates a dialect; the matrix has none to resolve.
+            if args.advise.is_some() {
+                match effective_dialect(args.dialect) {
+                    Ok(dialect) => args.dialect = Some(dialect),
+                    Err(error) => {
+                        return refuse("support", crate::subcode::ENV_INVALID, &error.to_string());
+                    }
+                }
+            }
+            (commands::support::run(&args, feature_flags), "support")
+        }
         Commands::Determinism { command } => run_determinism_command(&command, feature_flags),
         command @ Commands::Doctor { .. } => run_doctor_command(command, verbose),
         command @ Commands::Explain { .. } => run_explain_command(command, feature_flags),
@@ -70,18 +187,27 @@ pub(crate) fn run_command(
             dialect,
             fail_on,
             format,
-        } => (
-            commands::compat::run(
-                &base,
-                &head,
-                &record_format.to_string(),
-                &codepage.to_string(),
-                dialect,
-                fail_on,
-                format,
-            ),
-            "compat",
-        ),
+        } => {
+            let dialect = match effective_dialect(dialect) {
+                Ok(dialect) => dialect,
+                Err(error) => {
+                    return refuse("compat", crate::subcode::ENV_INVALID, &error.to_string());
+                }
+            };
+            (
+                commands::compat::run(
+                    &base,
+                    &head,
+                    &record_format.to_string(),
+                    &codepage.to_string(),
+                    dialect.into(),
+                    fail_on,
+                    format,
+                    feature_flags,
+                ),
+                "compat",
+            )
+        }
     }
 }
 
@@ -110,7 +236,6 @@ fn run_doctor_command(command: Commands, verbose: bool) -> CommandOutcome {
     else {
         return dispatch_mismatch("doctor");
     };
-
     // A drafted profile is hand-reviewed afterwards, so rerunning doctor must
     // not replace that review. Refuse before diagnosing; publication itself
     // is no-clobber too.
@@ -118,8 +243,9 @@ fn run_doctor_command(command: Commands, verbose: bool) -> CommandOutcome {
         && !overwrite_profile
         && std::fs::symlink_metadata(path).is_ok()
     {
-        return emit_target_failure(
+        return refuse(
             "doctor",
+            crate::subcode::EMIT_TARGET_REFUSED,
             &format!(
                 "refusing to overwrite existing profile {}; pass --overwrite-profile to replace it",
                 path.display()
@@ -129,7 +255,7 @@ fn run_doctor_command(command: Commands, verbose: bool) -> CommandOutcome {
 
     let resolved = match crate::cli_config::effective_dialect(dialect) {
         Ok(dialect) => dialect,
-        Err(error) => return dialect_env_failure("doctor", &error),
+        Err(error) => return refuse("doctor", crate::subcode::ENV_INVALID, &error.to_string()),
     };
     (
         commands::doctor::run(
@@ -171,7 +297,7 @@ fn run_explain_command(command: Commands, feature_flags: &FeatureFlags) -> Comma
 
     let resolved = match crate::cli_config::effective_dialect(dialect) {
         Ok(dialect) => dialect,
-        Err(error) => return dialect_env_failure("explain", &error),
+        Err(error) => return refuse("explain", crate::subcode::ENV_INVALID, &error.to_string()),
     };
     (
         commands::explain::run(&commands::explain::ExplainArgs {
@@ -205,7 +331,7 @@ fn run_parse_command(command: Commands, feature_flags: &FeatureFlags) -> Command
 
     let effective_dialect = match effective_dialect(dialect) {
         Ok(dialect) => dialect,
-        Err(error) => return dialect_env_failure("parse", &error),
+        Err(error) => return refuse("parse", crate::subcode::ENV_INVALID, &error.to_string()),
     };
     (
         commands::parse::run(
@@ -279,7 +405,7 @@ fn run_inspect_command(command: Commands, feature_flags: &FeatureFlags) -> Comma
     // emission have no machine rendering, so a non-default value without a
     // selector is a contradiction, never a silent default.
     if output != commands::inspect::InspectQueryFormat::Human {
-        return query_failure(
+        return refuse(
             "inspect",
             crate::subcode::QUERY_CONTRADICTION,
             "--output json needs an ownership query: pass --payload-byte <N> or --field <PATH>",
@@ -287,7 +413,7 @@ fn run_inspect_command(command: Commands, feature_flags: &FeatureFlags) -> Comma
     }
 
     let Some(copybook) = copybook else {
-        return query_failure(
+        return refuse(
             "inspect",
             crate::subcode::QUERY_CONTRADICTION,
             "inspect needs COPYBOOK; ownership queries take --manifest instead",
@@ -406,7 +532,7 @@ fn run_inspect_query_command(
         Err(outcome) => return outcome,
     };
     if emit_manifest.is_some() {
-        return query_failure(
+        return refuse(
             "inspect",
             crate::subcode::QUERY_CONTRADICTION,
             "--emit-manifest and ownership queries are separate runs: emit first, then query the file",
@@ -451,7 +577,7 @@ fn run_inspect_query_command(
             }
         }
         (QueryInput::Manifest(_), Some(_)) => {
-            return query_failure(
+            return refuse(
                 "inspect",
                 crate::subcode::QUERY_CONTRADICTION,
                 "--manifest contradicts --input/--record: record queries decode through COPYBOOK",
@@ -514,12 +640,12 @@ fn answer_selected_record(
                 note,
             ) {
                 Ok(report) => {
-                    let hint = commands::inspect::explain_hint(
+                    let command = commands::explain::explain_command(
                         &code,
-                        &commands::inspect::ExplainReplay {
+                        &commands::explain::ExplainReplay {
                             copybook: &built.copybook,
                             input: input_path,
-                            index,
+                            record: Some(index),
                             format: built.options.format,
                             codepage: built.options.codepage,
                             strict: built.options.strict_mode,
@@ -527,7 +653,7 @@ fn answer_selected_record(
                             dialect: built.dialect,
                         },
                     );
-                    Ok((report, Some(hint)))
+                    Ok((report, Some(format!("See: {command}"))))
                 }
                 Err(refusal) => Err(query_refusal("inspect", refusal)),
             }
@@ -553,19 +679,19 @@ fn resolve_query_input(
     feature_flags: &FeatureFlags,
 ) -> Result<QueryInput, CommandOutcome> {
     match (manifest_path, copybook) {
-        (Some(_), Some(_)) => Err(query_failure(
+        (Some(_), Some(_)) => Err(refuse(
             "inspect",
             crate::subcode::QUERY_CONTRADICTION,
             "--manifest reads no copybook: pass exactly one query input",
         )),
-        (None, None) => Err(query_failure(
+        (None, None) => Err(refuse(
             "inspect",
             crate::subcode::QUERY_CONTRADICTION,
             "inspect query needs --manifest or COPYBOOK",
         )),
         (Some(path), None) => {
             if profile.is_some() {
-                return Err(query_failure(
+                return Err(refuse(
                     "inspect",
                     crate::subcode::QUERY_CONTRADICTION,
                     "--profile contradicts --manifest: the manifest already binds its reviewed inputs",
@@ -581,7 +707,7 @@ fn resolve_query_input(
             .into_iter()
             .find_map(|(flag, given)| given.then_some(flag));
             if let Some(flag) = bound_flag {
-                return Err(query_failure(
+                return Err(refuse(
                     "inspect",
                     crate::subcode::QUERY_CONTRADICTION,
                     &format!(
@@ -596,7 +722,7 @@ fn resolve_query_input(
         }
         (None, Some(path)) => {
             if path.as_os_str() == "-" {
-                return Err(query_failure(
+                return Err(refuse(
                     "inspect",
                     crate::subcode::QUERY_CONTRADICTION,
                     "inspect query needs a copybook file; stdin has no stable source identity",
@@ -631,24 +757,24 @@ fn check_record_selection<'a>(
 ) -> Result<Option<(&'a std::path::PathBuf, u64)>, CommandOutcome> {
     match (input, record) {
         (None, None) => Ok(None),
-        (Some(_), Some(0)) => Err(query_failure(
+        (Some(_), Some(0)) => Err(refuse(
             "inspect",
             crate::subcode::QUERY_CONTRADICTION,
             "--record needs a 1-based record number within --input",
         )),
-        (Some(_), None) => Err(query_failure(
+        (Some(_), None) => Err(refuse(
             "inspect",
             crate::subcode::QUERY_CONTRADICTION,
             "--input needs --record <N>: record queries answer inside one selected record",
         )),
-        (None, Some(_)) => Err(query_failure(
+        (None, Some(_)) => Err(refuse(
             "inspect",
             crate::subcode::QUERY_CONTRADICTION,
             "--record needs --input <FILE>: record queries answer inside one selected record",
         )),
         (Some(path), Some(index)) => {
             if manifest_path.is_some() {
-                return Err(query_failure(
+                return Err(refuse(
                     "inspect",
                     crate::subcode::QUERY_CONTRADICTION,
                     "--manifest contradicts --input/--record: record queries decode through COPYBOOK",
@@ -699,14 +825,14 @@ fn select_ownership_query(
 ) -> Result<commands::inspect::OwnershipSelector, CommandOutcome> {
     use commands::inspect::OwnershipSelector;
     match (payload_byte, field) {
-        (Some(_), Some(_)) => Err(query_failure(
+        (Some(_), Some(_)) => Err(refuse(
             "inspect",
             crate::subcode::QUERY_CONTRADICTION,
             "inspect query needs exactly one of --payload-byte <N> or --field <PATH>",
         )),
         (Some(byte), None) => Ok(OwnershipSelector::PayloadByte(byte)),
         (None, Some(path)) => Ok(OwnershipSelector::FieldPath(path)),
-        (None, None) => Err(query_failure(
+        (None, None) => Err(refuse(
             "inspect",
             crate::subcode::QUERY_CONTRADICTION,
             "inspect query needs --payload-byte <N> or --field <PATH>",
@@ -767,7 +893,7 @@ fn build_query_manifest(
     feature_flags: &FeatureFlags,
 ) -> Result<SourceManifest, CommandOutcome> {
     if source.copybook.as_os_str() == "-" {
-        return Err(query_failure(
+        return Err(refuse(
             "inspect",
             crate::subcode::QUERY_CONTRADICTION,
             "inspect query needs a copybook file; stdin has no stable source identity",
@@ -848,7 +974,7 @@ fn build_query_manifest(
 fn query_refusal(op: &'static str, refusal: commands::inspect::QueryRefusal) -> CommandOutcome {
     use commands::inspect::QueryRefusal as Refusal;
     match refusal {
-        Refusal::UnknownField { query } => query_failure(
+        Refusal::UnknownField { query } => refuse(
             op,
             crate::subcode::QUERY_UNANSWERABLE,
             &format!(
@@ -856,7 +982,7 @@ fn query_refusal(op: &'static str, refusal: commands::inspect::QueryRefusal) -> 
                  (short names must name exactly one entry)"
             ),
         ),
-        Refusal::AmbiguousField { query, candidates } => query_failure(
+        Refusal::AmbiguousField { query, candidates } => refuse(
             op,
             crate::subcode::QUERY_UNANSWERABLE,
             &format!(
@@ -864,7 +990,7 @@ fn query_refusal(op: &'static str, refusal: commands::inspect::QueryRefusal) -> 
                 candidates.join(", ")
             ),
         ),
-        Refusal::MissingRecordCount { table } => query_failure(
+        Refusal::MissingRecordCount { table } => refuse(
             op,
             crate::subcode::QUERY_UNANSWERABLE,
             &format!(
@@ -872,7 +998,7 @@ fn query_refusal(op: &'static str, refusal: commands::inspect::QueryRefusal) -> 
                  record, never from guessing"
             ),
         ),
-        Refusal::NestedOdoTable { table } => query_failure(
+        Refusal::NestedOdoTable { table } => refuse(
             op,
             crate::subcode::QUERY_UNANSWERABLE,
             &format!(
@@ -896,9 +1022,9 @@ fn record_selection_failure(
     use commands::inspect::RecordSelectionFailure as Failure;
     match failure {
         Failure::Unreadable { detail } => {
-            query_failure(op, crate::subcode::QUERY_INPUT_UNREADABLE, &detail)
+            refuse(op, crate::subcode::QUERY_INPUT_UNREADABLE, &detail)
         }
-        Failure::NoSuchRecord { index, available } => query_failure(
+        Failure::NoSuchRecord { index, available } => refuse(
             op,
             crate::subcode::QUERY_UNANSWERABLE,
             &format!("record {index}: input holds only {available} records"),
@@ -919,7 +1045,7 @@ fn load_query_manifest(
     if path.metadata().is_ok_and(|meta| {
         meta.len() > copybook::codec::resolved_manifest::MAX_MANIFEST_BYTES as u64
     }) {
-        return Err(query_failure(
+        return Err(refuse(
             "inspect",
             crate::subcode::MANIFEST_INVALID,
             &format!(
@@ -930,7 +1056,7 @@ fn load_query_manifest(
         ));
     }
     let Ok(bytes) = std::fs::read(path) else {
-        return Err(query_failure(
+        return Err(refuse(
             "inspect",
             crate::subcode::MANIFEST_UNREADABLE,
             &format!("cannot read manifest {}", path.display()),
@@ -938,68 +1064,12 @@ fn load_query_manifest(
     };
     match copybook::codec::resolved_manifest::ResolvedManifest::from_json(&bytes) {
         Ok(manifest) => Ok(manifest),
-        Err(error) => Err(query_failure(
+        Err(error) => Err(refuse(
             "inspect",
             crate::subcode::MANIFEST_INVALID,
             &format!("cannot parse manifest {}: {error}", path.display()),
         )),
     }
-}
-
-/// A refused inspect ownership query. Dispatch renders this as structured
-/// diagnostics with an `Encode` (validation) exit, never as a silent
-/// default or an internal error.
-fn query_failure(op: &'static str, subcode: u16, message: &str) -> CommandOutcome {
-    let diagnostics = crate::ExitDiagnostics::new(
-        crate::ExitCode::Encode,
-        message,
-        op,
-        "", // op_stage will be overridden by emit_exit_diagnostics_stage
-        tracing::Level::ERROR,
-        crate::ExitCode::Encode.as_i32(),
-    )
-    .with_subcode(Some(subcode));
-    crate::emit_exit_diagnostics_stage(&diagnostics, crate::Stage::Execute);
-    (Ok(crate::ExitCode::Encode), op)
-}
-
-/// An environment input naming no known value. Dispatch renders this as
-/// structured diagnostics with an `Encode` (validation) exit, never as a
-/// silent default or an internal error.
-fn dialect_env_failure(
-    op: &'static str,
-    error: &crate::cli_config::DialectEnvError,
-) -> CommandOutcome {
-    let message = error.to_string();
-    let diagnostics = crate::ExitDiagnostics::new(
-        crate::ExitCode::Encode,
-        &message,
-        op,
-        "", // op_stage will be overridden by emit_exit_diagnostics_stage
-        tracing::Level::ERROR,
-        crate::ExitCode::Encode.as_i32(),
-    )
-    .with_subcode(Some(crate::subcode::ENV_INVALID));
-    crate::emit_exit_diagnostics_stage(&diagnostics, crate::Stage::Execute);
-    (Ok(crate::ExitCode::Encode), op)
-}
-
-/// A refused `--emit-manifest` or `--emit-profile` target: an existing file
-/// without the matching overwrite flag, or a non-file target. Dispatch
-/// renders this as structured diagnostics with an `Encode` (validation)
-/// exit, never as an internal error.
-fn emit_target_failure(op: &'static str, message: &str) -> CommandOutcome {
-    let diagnostics = crate::ExitDiagnostics::new(
-        crate::ExitCode::Encode,
-        message,
-        op,
-        "", // op_stage will be overridden by emit_exit_diagnostics_stage
-        tracing::Level::ERROR,
-        crate::ExitCode::Encode.as_i32(),
-    )
-    .with_subcode(Some(crate::subcode::EMIT_TARGET_REFUSED));
-    crate::emit_exit_diagnostics_stage(&diagnostics, crate::Stage::Execute);
-    (Ok(crate::ExitCode::Encode), op)
 }
 
 /// Inspect with manifest emission: resolve the reviewed inputs with provenance
@@ -1032,17 +1102,18 @@ fn run_inspect_emit_manifest(
         );
     }
     if manifest_path.as_os_str() == "-" {
-        return emit_target_failure(
+        return refuse(
             "inspect",
+            crate::subcode::EMIT_TARGET_REFUSED,
             "--emit-manifest requires a file path; '-' would mix the manifest with the layout report on stdout",
         );
-    }
-    // symlink_metadata (not exists) so a dangling symlink target also refuses
+    } // symlink_metadata (not exists) so a dangling symlink target also refuses
     // cleanly here; anything appearing afterwards still cannot be replaced
     // because publication itself is no-clobber.
     if !overwrite && std::fs::symlink_metadata(manifest_path).is_ok() {
-        return emit_target_failure(
+        return refuse(
             "inspect",
+            crate::subcode::EMIT_TARGET_REFUSED,
             &format!(
                 "refusing to overwrite existing manifest {}; pass --overwrite-manifest to replace it",
                 manifest_path.display()
@@ -1276,7 +1347,8 @@ fn run_decode_command(
             dialect: common.dialect,
             select: &select,
             feature_flags,
-        }),
+        })
+        .map_err(|error| classify_unmappable(error, ExitCode::Data)),
         "decode",
     )
 }
@@ -1373,7 +1445,8 @@ fn run_encode_command(command: Commands, feature_flags: &FeatureFlags) -> Comman
                 on_encode_unmappable: encode_only.unmappable,
             },
             feature_flags,
-        ),
+        )
+        .map_err(|error| classify_unmappable(error, ExitCode::Encode)),
         "encode",
     )
 }

@@ -8,6 +8,7 @@ use anyhow::anyhow;
 use clap::{Args, ValueEnum};
 use copybook::charset::{Codepage, UnmappablePolicy};
 use copybook::core::{Feature, FeatureCategory, FeatureFlags};
+use serde::Deserialize;
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -159,14 +160,22 @@ pub(crate) fn initialize_feature_flags(opts: &FeatureFlagOpts) -> anyhow::Result
     // Load from config file if specified
     if let Some(config_path) = &opts.feature_flags_config {
         let mut content = String::new();
-        let mut file = fs::File::open(config_path)
-            .map_err(|e| anyhow!("Failed to open feature flags config: {e}"))?;
-        file.read_to_string(&mut content)
-            .map_err(|e| anyhow!("Failed to read feature flags config: {e}"))?;
+        let mut file = fs::File::open(config_path).map_err(|e| {
+            anyhow!(
+                "Failed to open feature flags config {}: {e}",
+                config_path.display()
+            )
+        })?;
+        file.read_to_string(&mut content).map_err(|e| {
+            anyhow!(
+                "Failed to read feature flags config {}: {e}",
+                config_path.display()
+            )
+        })?;
 
         // Try JSON format first. TOML must go through `toml::from_str`:
         // `str::parse::<toml::Value>` reads a single value, not a document.
-        let config: serde_json::Value = serde_json::from_str(&content).or_else(|json_error| {
+        let config: FeatureFlagsConfig = serde_json::from_str(&content).or_else(|json_error| {
             toml::from_str(&content).map_err(|toml_error| {
                 anyhow!(
                     "Failed to parse feature flags config: expected JSON or TOML format \
@@ -174,7 +183,9 @@ pub(crate) fn initialize_feature_flags(opts: &FeatureFlagOpts) -> anyhow::Result
                 )
             })
         })?;
-        apply_config_feature_flags(&mut flags, &config);
+        let section = config.feature_flags;
+        apply_named_flags(&mut flags, &section.enabled, FeatureFlagAction::Enable)?;
+        apply_named_flags(&mut flags, &section.disabled, FeatureFlagAction::Disable)?;
     }
 
     apply_category_flags(&mut flags, &opts.enable_category, FeatureFlagAction::Enable)?;
@@ -193,27 +204,20 @@ pub(crate) fn initialize_feature_flags(opts: &FeatureFlagOpts) -> anyhow::Result
     Ok(flags)
 }
 
-fn apply_config_feature_flags(flags: &mut FeatureFlags, config: &serde_json::Value) {
-    if let Some(feature_flags) = config.get("feature_flags") {
-        if let Some(enabled) = feature_flags.get("enabled").and_then(|v| v.as_array()) {
-            for feature_name in enabled {
-                if let Some(name) = feature_name.as_str()
-                    && let Ok(feature) = Feature::from_str(name)
-                {
-                    flags.enable(feature);
-                }
-            }
-        }
-        if let Some(disabled) = feature_flags.get("disabled").and_then(|v| v.as_array()) {
-            for feature_name in disabled {
-                if let Some(name) = feature_name.as_str()
-                    && let Ok(feature) = Feature::from_str(name)
-                {
-                    flags.disable(feature);
-                }
-            }
-        }
-    }
+/// A `--feature-flags-config` document. Other top-level tables are allowed, so
+/// the flags can share a file with unrelated settings.
+#[derive(Deserialize)]
+struct FeatureFlagsConfig {
+    #[serde(default)]
+    feature_flags: FeatureFlagsSection,
+}
+
+/// The `feature_flags` table. A misspelled key must not silently do nothing.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct FeatureFlagsSection {
+    enabled: Vec<String>,
+    disabled: Vec<String>,
 }
 
 #[derive(Copy, Clone)]
@@ -272,13 +276,12 @@ fn apply_named_flags(
 
 /// List all available feature flags and their status
 pub(crate) fn list_all_features(flags: &FeatureFlags) -> anyhow::Result<()> {
-    use std::io::Write;
+    use std::fmt::Write;
 
-    let stdout = std::io::stdout();
-    let mut stdout = stdout.lock();
+    let mut listing = String::new();
 
-    writeln!(stdout, "Available Feature Flags:")?;
-    writeln!(stdout)?;
+    writeln!(listing, "Available Feature Flags:")?;
+    writeln!(listing)?;
 
     for category in [
         FeatureCategory::Experimental,
@@ -286,7 +289,7 @@ pub(crate) fn list_all_features(flags: &FeatureFlags) -> anyhow::Result<()> {
         FeatureCategory::Performance,
         FeatureCategory::Debug,
     ] {
-        writeln!(stdout, "{}:", category.to_string().to_uppercase())?;
+        writeln!(listing, "{}:", category.to_string().to_uppercase())?;
         for feature in FeatureFlags::features_in_category(category) {
             let status = if flags.is_enabled(feature) {
                 "enabled"
@@ -294,20 +297,21 @@ pub(crate) fn list_all_features(flags: &FeatureFlags) -> anyhow::Result<()> {
                 "disabled"
             };
             writeln!(
-                stdout,
+                listing,
                 "  {:20} ({:8}) - {}",
                 feature.to_string(),
                 status,
                 feature.description()
             )?;
         }
-        writeln!(stdout)?;
+        writeln!(listing)?;
     }
 
     writeln!(
-        stdout,
+        listing,
         "Environment variables: COPYBOOK_FF_<FEATURE_NAME>=1 to enable"
     )?;
+    crate::write_stdout_all(listing.as_bytes())?;
     Ok(())
 }
 

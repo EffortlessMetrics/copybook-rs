@@ -3,6 +3,7 @@
 //!
 //! The verify command validates data file structure against copybook schema without output generation
 
+use super::explain::{ExplainReplay, explain_command};
 use super::verify_report::{VerifyCliEcho, VerifyError, VerifyReport, VerifySample};
 use crate::exit_codes::ExitCode;
 use crate::utils::{
@@ -10,7 +11,6 @@ use crate::utils::{
     read_input_or_stdin,
 };
 use crate::write_stdout_all;
-use copybook::codec::diagnose::shell_quote;
 use copybook::codec::file::fixed as fixed_file;
 use copybook::codec::lib_api::decode_record_with_raw_data;
 use copybook::codec::{
@@ -95,7 +95,9 @@ fn record_verification_error(
 
     error!(
         "Record {}: {} - {}",
-        record_index, error.code, error.message
+        record_index + 1,
+        error.code,
+        error.message
     );
 }
 
@@ -301,11 +303,15 @@ pub fn run(
                 verify_report.cli_opts.max_errors
             )?;
         }
+        // The report indexes records from 0. Text output counts from 1, like
+        // `decode` and `explain`.
         for error in &verify_report.errors {
             write!(
                 &mut summary_output,
                 "    Record {}: {} - {}",
-                error.index, error.code, error.msg
+                error.index + 1,
+                error.code,
+                error.msg
             )?;
             if let Some(field) = error.field.as_deref() {
                 write!(&mut summary_output, " [field {field}]")?;
@@ -316,15 +322,20 @@ pub fn run(
             writeln!(&mut summary_output)?;
         }
         if let Some(first) = verify_report.errors.first() {
-            writeln!(
-                &mut summary_output,
-                "  Explain a failure: copybook explain {} --copybook {} --input {} --record-format {} --codepage {}",
-                first.code,
-                shell_quote(copybook_path),
-                shell_quote(input),
-                format!("{:?}", opts.format).to_lowercase(),
-                opts.codepage,
-            )?;
+            let command = explain_command(
+                &first.code,
+                &ExplainReplay {
+                    copybook: copybook_path,
+                    input,
+                    record: Some(first.index + 1),
+                    format: opts.format,
+                    codepage: opts.codepage,
+                    strict: opts.strict,
+                    strict_comments: opts.strict_comments,
+                    dialect: opts.dialect,
+                },
+            );
+            writeln!(&mut summary_output, "  Explain a failure: {command}")?;
         }
     } else {
         writeln!(&mut summary_output, "  Status: PASS - No validation errors")?;

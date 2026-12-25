@@ -252,10 +252,10 @@ fn feature_flags_config_json_accepted() {
 }
 
 #[test]
-fn feature_flags_config_with_stale_phase_c_names_is_tolerated() {
-    // #656 Phase C: config files ignore unknown flag names (pre-existing
-    // lenient behavior); the COMP-1 copybook must still parse because
-    // COMP-1 is stable behavior, not a toggle.
+fn feature_flags_config_with_stale_phase_c_names_is_refused() {
+    // docs/FEATURE_FLAGS.md: a stale configuration naming a removed flag
+    // fails loudly, exactly as `--disable-features comp_1` does. Ignoring the
+    // name would leave the operator believing COMP-1 is off.
     let dir = TempDir::new().unwrap();
     let cpy = write_comp1_copybook(&dir);
     let config = dir.path().join("flags.json");
@@ -268,7 +268,8 @@ fn feature_flags_config_with_stale_phase_c_names_is_tolerated() {
         .args(["--feature-flags-config", config.to_str().unwrap()])
         .args(["parse", cpy.to_str().unwrap()])
         .assert()
-        .success();
+        .code(3)
+        .stderr("Invalid feature flag 'comp_1'\n");
 }
 
 #[test]

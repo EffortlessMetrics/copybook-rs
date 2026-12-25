@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Decode command implementation
 
+use crate::commands::explain::{ExplainReplay, explain_command};
 use crate::exit_codes::ExitCode;
 use crate::subcode;
 use crate::utils::{
@@ -11,12 +12,11 @@ use crate::utils::{
 use crate::{
     ExitDiagnostics, Stage, emit_exit_diagnostics_stage, write_stderr_all, write_stdout_all,
 };
-use copybook::codec::diagnose::shell_quote;
 use copybook::codec::{
     Codepage, DecodeOptions, ExecutionPolicy, FloatFormat, JsonNumberMode, RawMode, RecordFormat,
     UnmappablePolicy,
 };
-use std::fmt::Write as _;
+use copybook::core::ErrorCode;
 use std::path::PathBuf;
 use tracing::{Level, info};
 
@@ -60,9 +60,11 @@ pub fn run(args: &DecodeArgs) -> anyhow::Result<ExitCode> {
         let subcode = Some(subcode::POLICY_PREFERRED_WITHOUT_PRESERVE);
         let op_path = Some(args.input.as_path());
         if args.strict_policy {
+            let message =
+                "--preferred-zoned-encoding requires --preserve-zoned-encoding in strict mode";
             let diagnostics = ExitDiagnostics::new(
                 ExitCode::Encode,
-                "--preferred-zoned-encoding requires --preserve-zoned-encoding in strict mode",
+                message,
                 "decode",
                 "", // op_stage will be overridden by emit_exit_diagnostics_stage
                 Level::ERROR,
@@ -70,6 +72,7 @@ pub fn run(args: &DecodeArgs) -> anyhow::Result<ExitCode> {
             )
             .with_path(op_path)
             .with_subcode(subcode);
+            write_stderr_all(format!("{message}\n").as_bytes())?;
             emit_exit_diagnostics_stage(&diagnostics, Stage::Execute);
             return Ok(ExitCode::Encode);
         }
@@ -123,8 +126,27 @@ pub fn run(args: &DecodeArgs) -> anyhow::Result<ExitCode> {
         .with_preferred_zoned_encoding(args.preferred_zoned_encoding)
         .with_float_format(args.float_format);
 
-    let (summary, write_to_stdout) =
-        run_with_output(args.input, args.output, |input_file, output_writer| {
+    let hint = |code: ErrorCode, record: Option<u64>| {
+        let command = explain_command(
+            &code.to_string(),
+            &ExplainReplay {
+                copybook: args.copybook,
+                input: args.input,
+                record,
+                format: args.format,
+                codepage: args.codepage,
+                strict: error_policy.strict_mode,
+                strict_comments: args.strict_comments,
+                dialect: args.dialect,
+            },
+        );
+        format!("  Explain a failure: {command}\n")
+    };
+
+    let Some((summary, write_to_stdout)) = run_with_output(
+        args.input,
+        args.output,
+        |input_file, output_writer| {
             copybook::codec::decode_file_to_jsonl_with_policy(
                 &working_schema,
                 input_file,
@@ -135,11 +157,19 @@ pub fn run(args: &DecodeArgs) -> anyhow::Result<ExitCode> {
             .map_err(|error| {
                 // Fatal read failures never reach the summary below, so the
                 // next step goes out with the error instead of after it.
-                let hint = explain_hint(&error.code().to_string(), args);
-                let _ = crate::write_stderr_all(format!("{hint}\n").as_bytes());
+                // Rerunning the input explains nothing about a failed write.
+                if error.code() != ErrorCode::CBKC201_JSON_WRITE_ERROR {
+                    let record = error.context.as_ref().and_then(|c| c.record_index);
+                    let _ = write_stderr_all(hint(error.code(), record).as_bytes());
+                }
                 anyhow::Error::from(error)
             })
-        })?;
+        },
+        |_| true,
+    )?
+    else {
+        return Ok(ExitCode::Ok);
+    };
 
     // Print comprehensive summary (only when not writing to stdout)
     if !write_to_stdout {
@@ -161,11 +191,7 @@ pub fn run(args: &DecodeArgs) -> anyhow::Result<ExitCode> {
     let mut failure_output = String::new();
     append_record_failures(&mut failure_output, &summary)?;
     if let Some(first) = summary.failures.first() {
-        let _ = writeln!(
-            failure_output,
-            "{}",
-            explain_hint(&first.error.code().to_string(), args)
-        );
+        failure_output.push_str(&hint(first.error.code(), Some(first.record_index)));
     }
     if !failure_output.is_empty() {
         write_stderr_all(failure_output.as_bytes())?;
@@ -174,20 +200,5 @@ pub fn run(args: &DecodeArgs) -> anyhow::Result<ExitCode> {
     info!("Decode completed successfully");
 
     // Return appropriate exit code based on normative specification
-    let exit_code =
-        determine_exit_code(summary.has_warnings(), summary.has_errors(), ExitCode::Data);
-    Ok(exit_code)
-}
-
-/// Pasteable next step for a decode failure: the exact `explain` command
-/// that re-runs decoding to the failing record. Shared by the per-record
-/// summary and the fatal read path so both point at the same command.
-fn explain_hint(code: &str, args: &DecodeArgs) -> String {
-    format!(
-        "  Explain a failure: copybook explain {code} --copybook {} --input {} --record-format {} --codepage {}",
-        shell_quote(args.copybook),
-        shell_quote(args.input),
-        format!("{:?}", args.format).to_lowercase(),
-        args.codepage,
-    )
+    Ok(determine_exit_code(&summary, ExitCode::Data))
 }

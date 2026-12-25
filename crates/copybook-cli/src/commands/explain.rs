@@ -58,6 +58,65 @@ pub struct ExplainArgs<'a> {
     pub feature_flags: &'a copybook::core::FeatureFlags,
 }
 
+/// Resolved interpretation a failure pointer replays: everything the
+/// `explain` occurrence mode accepts, so the reproduces the failure instead of decoding
+/// clean under defaults.
+pub struct ExplainReplay<'a> {
+    /// Copybook file the interpretation resolves from.
+    pub copybook: &'a std::path::Path,
+    /// Record data file holding the failing record.
+    pub input: &'a std::path::Path,
+    /// 1-based failing record number within the input, when known.
+    pub record: Option<u64>,
+    /// Resolved framing for record iteration.
+    pub format: copybook::codec::RecordFormat,
+    /// Resolved character encoding.
+    pub codepage: Codepage,
+    /// Effective strict mode.
+    pub strict: bool,
+    /// Whether inline comments were disabled for the run.
+    pub strict_comments: bool,
+    /// Resolved ODO `min_count` interpretation.
+    pub dialect: copybook::core::dialect::Dialect,
+}
+
+/// Command that shows a failing record in depth: the `explain` occurrence mode
+/// replays this record under the resolved interpretation.
+///
+/// Strict mode, comment policy, and dialect ride along because `explain`
+/// defaults them independently: without them a strict-only failure would
+/// replay clean. Paths render shell-quoted for paste safety. Human output
+/// only: machine answers carry the note's code and message, never local
+/// paths.
+#[must_use]
+pub fn explain_command(code: &str, replay: &ExplainReplay<'_>) -> String {
+    let dialect_flag = match replay.dialect {
+        copybook::core::dialect::Dialect::Normative => "n",
+        copybook::core::dialect::Dialect::ZeroTolerant => "0",
+        copybook::core::dialect::Dialect::OneTolerant => "1",
+    };
+    let mut command = format!(
+        "copybook explain {code} --copybook {} --input {}",
+        shell_quote(replay.copybook),
+        shell_quote(replay.input),
+    );
+    if let Some(record) = replay.record {
+        let _ = write!(command, " --record {record}");
+    }
+    let _ = write!(
+        command,
+        " --record-format {} --codepage {} --dialect {dialect_flag}",
+        replay.format, replay.codepage,
+    );
+    if replay.strict {
+        command.push_str(" --strict");
+    }
+    if replay.strict_comments {
+        command.push_str(" --strict-comments");
+    }
+    command
+}
+
 /// Explain one stable error identity, or one failure occurrence.
 ///
 /// `code` accepts the full identity (`CBKE501_JSON_TYPE_MISMATCH`) or the
@@ -373,4 +432,55 @@ fn render_absence(
     } else {
         ExitCode::Ok
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn explain_command_names_runnable_occurrence() {
+        let command = explain_command(
+            "CBKD411_ZONED_BAD_SIGN",
+            &ExplainReplay {
+                copybook: Path::new("a.cpy"),
+                input: Path::new("b.bin"),
+                record: Some(2),
+                format: copybook::codec::RecordFormat::Fixed,
+                codepage: Codepage::CP037,
+                strict: false,
+                strict_comments: false,
+                dialect: copybook::core::dialect::Dialect::Normative,
+            },
+        );
+        assert_eq!(
+            command,
+            "copybook explain CBKD411_ZONED_BAD_SIGN --copybook a.cpy \
+             --input b.bin --record 2 --record-format fixed --codepage cp037 --dialect n"
+        );
+    }
+
+    #[test]
+    fn explain_command_replays_strict_quotes_paths() {
+        let command = explain_command(
+            "CBKD411_ZONED_BAD_SIGN",
+            &ExplainReplay {
+                copybook: Path::new("my dir/a.cpy"),
+                input: Path::new("b$(x).bin"),
+                record: Some(2),
+                format: copybook::codec::RecordFormat::Fixed,
+                codepage: Codepage::CP037,
+                strict: true,
+                strict_comments: true,
+                dialect: copybook::core::dialect::Dialect::ZeroTolerant,
+            },
+        );
+        assert_eq!(
+            command,
+            "copybook explain CBKD411_ZONED_BAD_SIGN --copybook 'my dir/a.cpy' \
+             --input 'b$(x).bin' --record 2 --record-format fixed --codepage cp037 \
+             --dialect 0 --strict --strict-comments"
+        );
+    }
 }

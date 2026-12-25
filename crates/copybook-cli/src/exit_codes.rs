@@ -32,6 +32,32 @@ pub enum ExitCode {
     Internal = 5,
 }
 
+/// Error context that fixes the process exit code where the error family alone
+/// does not determine it. It displays the message of the error it wraps.
+#[derive(Debug)]
+pub struct ExitCodeContext {
+    /// Exit code the process must report.
+    pub exit: ExitCode,
+    message: String,
+}
+
+impl ExitCodeContext {
+    /// Wrap `error` so that the process exits with `exit`.
+    #[must_use]
+    pub fn attach(error: anyhow::Error, exit: ExitCode) -> anyhow::Error {
+        let message = error.to_string();
+        error.context(Self { exit, message })
+    }
+}
+
+impl fmt::Display for ExitCodeContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ExitCodeContext {}
+
 /// Lightweight metadata used for documentation and job summaries.
 pub struct ExitCodeDetails {
     pub code: ExitCode,

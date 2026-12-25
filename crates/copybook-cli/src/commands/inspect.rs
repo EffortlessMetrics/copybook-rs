@@ -629,62 +629,6 @@ fn render_decode_note(output: &mut String, note: &DecodeNote) {
     );
 }
 
-/// Resolved interpretation a failure pointer replays: everything the
-/// `explain` occurrence mode accepts that `inspect` also resolves, so the
-/// replay reproduces the failure instead of decoding clean under defaults.
-pub struct ExplainReplay<'a> {
-    /// Copybook file the interpretation resolves from.
-    pub copybook: &'a Path,
-    /// Record data file holding the failing record.
-    pub input: &'a Path,
-    /// 1-based failing record number within the input.
-    pub index: u64,
-    /// Resolved framing for record iteration.
-    pub format: copybook::codec::RecordFormat,
-    /// Resolved character encoding.
-    pub codepage: Codepage,
-    /// Effective strict mode.
-    pub strict: bool,
-    /// Whether inline comments were disabled for the run.
-    pub strict_comments: bool,
-    /// Resolved ODO `min_count` interpretation.
-    pub dialect: copybook::core::dialect::Dialect,
-}
-
-/// Point a failing record at its deep dive: the `explain` occurrence mode
-/// replays this record under the resolved interpretation.
-///
-/// Strict mode, comment policy, and dialect ride the hint because `explain`
-/// defaults them independently: without them a strict-only failure would
-/// replay clean. Paths render shell-quoted for paste safety. Human output
-/// only: machine answers carry the note's code and message, never local
-/// paths.
-#[must_use]
-pub fn explain_hint(code: &str, replay: &ExplainReplay<'_>) -> String {
-    use copybook::codec::diagnose::shell_quote;
-    let dialect_flag = match replay.dialect {
-        copybook::core::dialect::Dialect::Normative => "n",
-        copybook::core::dialect::Dialect::ZeroTolerant => "0",
-        copybook::core::dialect::Dialect::OneTolerant => "1",
-    };
-    let mut hint = format!(
-        "See: copybook explain {code} --copybook {} --input {} --record {} \
-         --record-format {} --codepage {} --dialect {dialect_flag}",
-        shell_quote(replay.copybook),
-        shell_quote(replay.input),
-        replay.index,
-        replay.format,
-        replay.codepage,
-    );
-    if replay.strict {
-        hint.push_str(" --strict");
-    }
-    if replay.strict_comments {
-        hint.push_str(" --strict-comments");
-    }
-    hint
-}
-
 /// One-line role label for the human table.
 fn role_label(role: MatchRole) -> &'static str {
     match role {
@@ -1149,50 +1093,5 @@ mod tests {
         assert!(rendered.contains("CBKR211_RDW_RESERVED_NONZERO"));
         assert!(!rendered.contains("field "), "no field to name");
         assert!(!rendered.contains("byte offset"), "no offset to name");
-    }
-
-    #[test]
-    fn explain_hint_names_runnable_occurrence() {
-        let hint = explain_hint(
-            "CBKD411_ZONED_BAD_SIGN",
-            &ExplainReplay {
-                copybook: Path::new("a.cpy"),
-                input: Path::new("b.bin"),
-                index: 2,
-                format: copybook::codec::RecordFormat::Fixed,
-                codepage: Codepage::CP037,
-                strict: false,
-                strict_comments: false,
-                dialect: copybook::core::dialect::Dialect::Normative,
-            },
-        );
-        assert_eq!(
-            hint,
-            "See: copybook explain CBKD411_ZONED_BAD_SIGN --copybook a.cpy \
-             --input b.bin --record 2 --record-format fixed --codepage cp037 --dialect n"
-        );
-    }
-
-    #[test]
-    fn explain_hint_replays_strict_quotes_paths() {
-        let hint = explain_hint(
-            "CBKD411_ZONED_BAD_SIGN",
-            &ExplainReplay {
-                copybook: Path::new("my dir/a.cpy"),
-                input: Path::new("b$(x).bin"),
-                index: 2,
-                format: copybook::codec::RecordFormat::Fixed,
-                codepage: Codepage::CP037,
-                strict: true,
-                strict_comments: true,
-                dialect: copybook::core::dialect::Dialect::ZeroTolerant,
-            },
-        );
-        assert_eq!(
-            hint,
-            "See: copybook explain CBKD411_ZONED_BAD_SIGN --copybook 'my dir/a.cpy' \
-             --input 'b$(x).bin' --record 2 --record-format fixed --codepage cp037 \
-             --dialect 0 --strict --strict-comments"
-        );
     }
 }

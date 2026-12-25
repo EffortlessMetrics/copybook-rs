@@ -232,6 +232,76 @@ fn emit_profile_keeps_an_existing_file_unless_told_to_replace_it() {
     assert!(drafted.contains("maximum_record_length = 5"), "{drafted}");
 }
 
+/// Run a healthy fixed-length `doctor --emit-profile <target>`.
+fn emit_profile(dir: &Scratch, target: &str, extra: &[&str]) -> Assert {
+    dir.file("t.cpy", TEXT_CPY);
+    dir.file("t.bin", b"HELLOWORLD");
+    let mut args = vec![
+        "doctor",
+        "t.cpy",
+        "t.bin",
+        "--format",
+        "fixed",
+        "--codepage",
+        "ascii",
+        "--emit-profile",
+        target,
+    ];
+    args.extend_from_slice(extra);
+    copybook(dir, &args)
+}
+
+#[test]
+fn overwriting_a_profile_updates_the_file_in_place() {
+    let dir = Scratch::new();
+    let target = dir.file("t.toml", "# old\n".repeat(1000));
+    std::fs::hard_link(&target, dir.path("alias.toml")).expect("hard link");
+
+    emit_profile(&dir, "t.toml", &["--overwrite-profile"]).code(0);
+
+    let drafted = std::fs::read_to_string(&target).unwrap();
+    assert!(!drafted.contains("# old"), "{drafted}");
+    // A rename would have left the other name on the old contents.
+    assert_eq!(
+        std::fs::read_to_string(dir.path("alias.toml")).unwrap(),
+        drafted
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn emitted_profile_permissions_follow_the_umask_and_the_target() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let dir = Scratch::new();
+    let ordinary = dir.file("ordinary.txt", "x");
+
+    emit_profile(&dir, "t.toml", &[]).code(0);
+    assert_eq!(mode(&dir.path("t.toml")), mode(&ordinary));
+
+    let shared = dir.file("shared.toml", "# old\n");
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o664)).unwrap();
+    std::os::unix::fs::symlink("shared.toml", dir.path("link.toml")).unwrap();
+    emit_profile(&dir, "link.toml", &["--overwrite-profile"]).code(0);
+    assert_eq!(mode(&shared), 0o664);
+    assert!(dir.path("link.toml").is_symlink());
+    assert!(
+        std::fs::read_to_string(&shared)
+            .unwrap()
+            .contains("maximum_record_length = 5")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn emit_profile_does_not_write_through_a_dangling_symlink() {
+    let dir = Scratch::new();
+    std::os::unix::fs::symlink("absent.toml", dir.path("link.toml")).unwrap();
+    emit_profile(&dir, "link.toml", &[]).code(3);
+    assert!(!dir.path("absent.toml").exists());
+}
+
 #[test]
 fn inspect_layout_report_resolves_its_profile() {
     let dir = Scratch::new();

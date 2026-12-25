@@ -8,7 +8,6 @@
 //! JSON render the same typed result.
 
 use crate::exit_codes::ExitCode;
-use crate::utils::{atomic_write, atomic_write_new};
 use crate::write_stdout_all;
 use copybook::codec::diagnose::{
     DiagnoseOptions, Diagnosis, DiagnosisEvidence, DiagnosisFinding, DiagnosisInput,
@@ -193,8 +192,10 @@ fn run_inner(
 /// return `false`; the diagnosis exit code is left to [`finish`], except
 /// that a failed write escalates a healthy verdict (see [`run_inner`]).
 ///
-/// Publication is atomic and, unless overwrite is set, no-clobber: a target
-/// that appears after dispatch's pre-check still cannot be replaced.
+/// The draft is a small text file for people to review and share, so it is
+/// written directly rather than through a private temporary file: a new file
+/// gets the usual umask permissions, and an overwrite keeps the target's mode
+/// and follows symlinks.
 fn emit_drafted_profile(
     diagnosis: &Diagnosis,
     dialect_flag: Option<crate::DialectPreference>,
@@ -210,11 +211,10 @@ fn emit_drafted_profile(
         return false;
     };
     let rendered = crate::profile_generate::render(&drafted);
-    let write = |writer: &mut dyn std::io::Write| writer.write_all(rendered.as_bytes());
     let written = if emission.overwrite {
-        atomic_write(path, write)
+        std::fs::write(path, &rendered)
     } else {
-        atomic_write_new(path, write)
+        write_new_file(path, rendered.as_bytes())
     };
     match written {
         Ok(()) => {
@@ -241,6 +241,25 @@ fn emit_drafted_profile(
             false
         }
     }
+}
+
+/// Create `path` with `contents`, failing if anything already exists there.
+///
+/// `create_new` keeps the no-clobber promise for dangling symlinks and for a
+/// target that appears after dispatch's pre-check. A file this call created
+/// but could not fill is removed, so a retry is not refused.
+fn write_new_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    let written = std::io::Write::write_all(&mut file, contents);
+    drop(file);
+    if written.is_err() {
+        // Best effort: the write error is the one worth reporting.
+        let _ = std::fs::remove_file(path);
+    }
+    written
 }
 
 /// Read file metadata plus a bounded leading prefix: diagnosis probes the
@@ -320,4 +339,24 @@ fn finish(findings: &[DiagnosisFinding], json: bool) -> anyhow::Result<ExitCode>
         write_stdout_all(out.as_bytes())?;
     }
     Ok(exit)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::write_new_file;
+
+    /// The race dispatch's pre-check cannot see: the target already exists by
+    /// the time the draft is written.
+    #[test]
+    fn write_new_file_never_replaces_an_existing_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.toml");
+
+        write_new_file(&path, b"first").unwrap();
+        let error = write_new_file(&path, b"second").unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+    }
 }

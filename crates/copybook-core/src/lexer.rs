@@ -484,41 +484,63 @@ fn is_indicator_comment(line: &str) -> bool {
     matches!(line.as_bytes().get(6), Some(b'*' | b'/'))
 }
 
-/// Whether columns 1-6 hold a full sequence number followed by a column-7 indicator
+/// Whether columns 1-6 hold a sequence number rather than source text
+///
+/// Six digits need only a valid indicator in column 7. A shorter, blank-padded
+/// number could be a free-form level number, so it counts only when the code
+/// area behind it starts with a data description entry of its own.
 fn has_sequence_number(line: &str) -> bool {
-    line.as_bytes()
-        .split_at_checked(6)
-        .is_some_and(|(sequence, rest)| {
-            sequence.iter().all(u8::is_ascii_digit)
-                && matches!(rest.first(), Some(b' ' | b'*' | b'-' | b'/'))
-        })
+    let (Some(sequence), Some(rest)) = (line.get(..6), line.get(6..)) else {
+        return false;
+    };
+
+    if sequence.bytes().all(|b| b.is_ascii_digit()) {
+        return rest.starts_with([' ', '*', '-', '/']);
+    }
+
+    !sequence.trim().is_empty()
+        && sequence.bytes().all(|b| b.is_ascii_digit() || b == b' ')
+        && rest.strip_prefix(' ').is_some_and(starts_with_level_entry)
+}
+
+/// Whether the text starts with a level number followed by a word
+fn starts_with_level_entry(text: &str) -> bool {
+    let mut words = text.split_whitespace();
+
+    words.next().is_some_and(|word| {
+        word.len() <= 2
+            && word.bytes().all(|b| b.is_ascii_digit())
+            && matches!(word.parse::<u8>(), Ok(1..=49 | 66 | 77 | 88))
+    }) && words
+        .next()
+        .is_some_and(|name| name.starts_with(|c: char| c.is_ascii_alphabetic()))
 }
 
 /// Whether a data description entry starts left of the fixed-form code area
 ///
 /// Fixed-form processing would discard its level number, so such a line can
-/// only be free-form. A tag in the sequence area (`10 MAR  05 FIELD ...`) is
-/// not an entry: the code area behind it starts with its own level number.
+/// only be free-form. A tag in the sequence area is not an entry: the code area
+/// behind it starts with its own level number (`10 MAR  05 FIELD ...`), or
+/// column 7 holds a continuation hyphen, which cannot end a data name.
 fn has_level_before_code_area(line: &str) -> bool {
-    if line.len() - line.trim_start().len() >= 7 {
+    if line.len() - line.trim_start().len() >= 7 || !starts_with_level_entry(line) {
         return false;
     }
 
-    let mut words = line.split_whitespace();
-    let is_level = words.next().is_some_and(|word| {
-        word.len() <= 2
-            && word.bytes().all(|b| b.is_ascii_digit())
-            && matches!(word.parse::<u8>(), Ok(1..=49 | 66 | 77 | 88))
-    });
+    !line.get(6..).is_some_and(|rest| {
+        rest.starts_with("- ")
+            || rest
+                .strip_prefix(' ')
+                .is_some_and(|code| code.trim_start().starts_with(|c: char| c.is_ascii_digit()))
+    })
+}
 
-    is_level
-        && words
-            .next()
-            .is_some_and(|name| name.starts_with(|c: char| c.is_ascii_alphabetic()))
-        && !line
-            .get(6..)
-            .and_then(|rest| rest.strip_prefix(' '))
-            .is_some_and(|code| code.trim_start().starts_with(|c: char| c.is_ascii_digit()))
+/// Whether column 7 starts a free-form inline comment behind short source text
+///
+/// `01 R. *> note` is source, while `10 MAR*> note` is a tagged comment line.
+fn is_inline_comment_at_indicator(line: &str) -> bool {
+    line.get(5..)
+        .is_some_and(|rest| rest.starts_with(" *>") || rest.starts_with(".*>"))
 }
 
 /// Detect whether the input is fixed-form or free-form COBOL
@@ -534,15 +556,23 @@ fn detect_format(input: &str) -> CobolFormat {
             continue;
         }
 
-        total_content_lines += 1;
         sequence_numbered |= has_sequence_number(line);
-        level_before_code_area |= has_level_before_code_area(line);
 
-        if has_sequence_number(line) && is_indicator_comment(line) {
-            // Counted here because the comment text may be blank or missing.
-            fixed_form_indicators += 1;
+        if is_indicator_comment(line) && !is_inline_comment_at_indicator(line) {
+            // A comment is never evidence of free-form source: its sequence area
+            // may hold a change tag, and its text may be blank or missing.
+            let sequence = &line.as_bytes()[..6];
+            if sequence.iter().all(u8::is_ascii_alphanumeric)
+                || sequence.iter().all(|b| b.is_ascii_digit() || *b == b' ')
+            {
+                total_content_lines += 1;
+                fixed_form_indicators += 1;
+            }
             continue;
         }
+
+        total_content_lines += 1;
+        level_before_code_area |= has_level_before_code_area(line);
 
         if line.len() >= 8 && line.is_char_boundary(6) && line.is_char_boundary(7) {
             let first_six = &line[0..6];

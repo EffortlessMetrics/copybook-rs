@@ -183,6 +183,128 @@ fn sequence_area_content_is_not_a_level_number() {
     assert_layout(copybook, &[("R.A", 0, 3), ("R.B", 3, 4), ("R.D", 7, 6)]);
 }
 
+#[test]
+fn change_tagged_comments_do_not_turn_the_source_free_form() {
+    // Four of seven lines are commented out and carry a change tag.
+    for tag in ["CR0012", "CR 12 ", "10 MAR"] {
+        for indicator in ['*', '/'] {
+            let comment = format!("{tag}{indicator}    05  OLD PIC X(4).\n").repeat(4);
+            let copybook = format!(
+                "       01  R.\n\
+                 \x20          05  A PIC X(3).\n\
+                 {comment}\
+                 \x20          05  B PIC X.\n"
+            );
+            assert_eq!(Lexer::new(&copybook).format(), CobolFormat::Fixed);
+            assert_layout(&copybook, &[("R.A", 0, 3), ("R.B", 3, 1)]);
+        }
+    }
+}
+
+#[test]
+fn level_like_change_tag_is_not_a_level_number() {
+    let copybook = "
+       01  R.
+           05  A PIC X(3).
+10 MAR*    05  OLD-B PIC X(9).
+10 MAR/    05  OLDER-B PIC X(8).
+10 MAR*> WAS NINE BYTES
+10 MAR     05  B PIC X(4).
+           05  C
+10 MAR-        PIC X(5).
+";
+    assert_eq!(Lexer::new(copybook).format(), CobolFormat::Fixed);
+    assert_layout(copybook, &[("R.A", 0, 3), ("R.B", 3, 4), ("R.C", 7, 5)]);
+}
+
+#[test]
+fn free_form_text_that_reaches_column_seven_stays_free_form() {
+    // Column 7 holds the start of an inline comment or a hyphen in a name.
+    for (first_line, group) in [
+        ("01 R. *> root", "R"),
+        ("01 R1.*> root", "R1"),
+        ("01 TAX-REC.", "TAX-REC"),
+    ] {
+        let copybook = format!(
+            "{first_line}\n\
+             \x20         05 A PIC X(3).\n\
+             \x20         05 B PIC X(4).\n"
+        );
+        assert_eq!(Lexer::new(&copybook).format(), CobolFormat::Free);
+        assert_eq!(
+            layout(&parse_copybook(&copybook).unwrap()),
+            [(format!("{group}.A"), 0, 3), (format!("{group}.B"), 3, 4)]
+        );
+    }
+}
+
+#[test]
+fn padded_line_numbers_before_a_clause_are_not_level_numbers() {
+    let by_one = "
+     1 01  R.
+     2     05  A PIC X(3).
+     3     05  B PIC X(5)
+     4         VALUE 'HELLO'.
+     5     05  C PIC X(4)
+     6         OCCURS 3 TIMES.
+     7     05  D PIC X(2).
+";
+    let by_ten = "
+    10 01  R.
+    20     05  A PIC X(3).
+    30     05  B
+    40         PIC X(5).
+    50     05  C OCCURS 3 TIMES
+    66         PIC X(4).
+    70     05  D PIC X(2).
+";
+    let left_aligned = "
+1      01  R.
+2          05  A PIC X(3).
+3          05  B
+4              PIC X(5).
+5          05  C PIC X(4)
+6              OCCURS 3 TIMES.
+7          05  D PIC X(2).
+";
+    for copybook in [by_one, by_ten, left_aligned] {
+        assert_eq!(Lexer::new(copybook).format(), CobolFormat::Fixed);
+        assert_layout(
+            copybook,
+            &[("R.A", 0, 3), ("R.B", 3, 5), ("R.C", 8, 4), ("R.D", 20, 2)],
+        );
+    }
+}
+
+#[test]
+fn numeric_value_list_is_not_a_sequence_number() {
+    // `10 20 30` has digits in columns 5-6 and a number in the code area.
+    let copybook = "
+01 R.
+    05 A PIC 9(2).
+       88 A-SET VALUES
+    10 20 30.
+          05 B PIC X(4).
+          05 C PIC X(5).
+          05 D PIC X(6).
+";
+    assert_eq!(Lexer::new(copybook).format(), CobolFormat::Free);
+}
+
+#[test]
+fn sequence_numbers_outweigh_a_level_like_tag() {
+    // Without the numbered lines, `01 AB          PIC` would be a free-form entry.
+    let copybook = "
+000100 01  R.
+000200     05  A PIC X(3).
+000300     05  B
+01 AB          PIC X(4).
+000500     05  C PIC X(5).
+";
+    assert_eq!(Lexer::new(copybook).format(), CobolFormat::Fixed);
+    assert_layout(copybook, &[("R.A", 0, 3), ("R.B", 3, 4), ("R.C", 7, 5)]);
+}
+
 // ── Underscores in data names ───────────────────────────────────────
 
 #[test]

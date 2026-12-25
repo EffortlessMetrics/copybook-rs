@@ -214,7 +214,7 @@ fn decode_record_with_scratch_and_raw(
 
     process_fields_recursive_with_scratch(
         &schema.fields,
-        &schema.fields,
+        schema,
         data,
         &mut fields_map,
         options,
@@ -281,7 +281,7 @@ fn decode_record_with_raw_data_at_offset(
 
     process_fields_recursive(
         &schema.fields,
-        &schema.fields,
+        schema,
         data,
         &mut fields_map,
         options,
@@ -311,7 +311,7 @@ fn decode_record_with_raw_data_at_offset(
 #[allow(clippy::too_many_arguments)]
 fn process_fields_recursive(
     fields: &[copybook_core::Field],
-    record_fields: &[copybook_core::Field],
+    schema: &Schema,
     data: &[u8],
     json_obj: &mut serde_json::Map<String, Value>,
     options: &DecodeOptions,
@@ -321,7 +321,7 @@ fn process_fields_recursive(
 ) -> Result<()> {
     let filler_groups = process_object_fields(
         fields,
-        record_fields,
+        schema,
         data,
         json_obj,
         options,
@@ -338,7 +338,7 @@ fn process_fields_recursive(
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn process_object_fields(
     fields: &[copybook_core::Field],
-    record_fields: &[copybook_core::Field],
+    schema: &Schema,
     data: &[u8],
     json_obj: &mut serde_json::Map<String, Value>,
     options: &DecodeOptions,
@@ -348,11 +348,10 @@ fn process_object_fields(
 ) -> Result<Vec<FillerGroupFields>> {
     use copybook_core::FieldKind;
 
-    let total_fields = fields.len();
     let mut deferred_group_views = Vec::new();
     let mut filler_groups = Vec::new();
 
-    for (field_index, field) in fields.iter().enumerate() {
+    for field in fields {
         if !options.emit_filler && is_omitted_filler(field, fields) {
             continue;
         }
@@ -366,7 +365,7 @@ fn process_object_fields(
                     json_obj,
                     options,
                     fields,
-                    record_fields,
+                    schema,
                     scratch_buffers,
                     record_index,
                     encoding_acc,
@@ -374,7 +373,7 @@ fn process_object_fields(
                 .map_err(|error| with_field_identity(error, field))?;
             }
             (FieldKind::Group, None) if field.level > 1 => {
-                let is_flattened_view = is_scalar_target_group_redefine(field, fields);
+                let is_flattened_view = is_flattened_group_view(field, fields);
                 if field.redefines_of.is_some() && !is_flattened_view {
                     // Group-over-group views are not emitted, so their bytes
                     // must not be able to fail the record either.
@@ -384,7 +383,7 @@ fn process_object_fields(
                 let metadata_start = encoding_acc.len();
                 process_fields_recursive(
                     &field.children,
-                    record_fields,
+                    schema,
                     data,
                     &mut group_obj,
                     options,
@@ -420,7 +419,7 @@ fn process_object_fields(
                 filler_groups.extend(
                     process_object_fields(
                         &field.children,
-                        record_fields,
+                        schema,
                         data,
                         json_obj,
                         options,
@@ -439,8 +438,6 @@ fn process_object_fields(
             _ => {
                 process_scalar_field_standard(
                     field,
-                    field_index,
-                    total_fields,
                     data,
                     json_obj,
                     options,
@@ -595,7 +592,7 @@ fn duplicate_name_base(name: &str) -> (&str, bool) {
 #[allow(clippy::too_many_arguments)]
 fn process_fields_recursive_with_scratch(
     fields: &[copybook_core::Field],
-    record_fields: &[copybook_core::Field],
+    schema: &Schema,
     data: &[u8],
     json_obj: &mut serde_json::Map<String, Value>,
     options: &DecodeOptions,
@@ -605,7 +602,7 @@ fn process_fields_recursive_with_scratch(
 ) -> Result<()> {
     let filler_groups = process_object_fields_with_scratch(
         fields,
-        record_fields,
+        schema,
         data,
         json_obj,
         options,
@@ -622,7 +619,7 @@ fn process_fields_recursive_with_scratch(
 #[allow(clippy::too_many_arguments)]
 fn process_object_fields_with_scratch(
     fields: &[copybook_core::Field],
-    record_fields: &[copybook_core::Field],
+    schema: &Schema,
     data: &[u8],
     json_obj: &mut serde_json::Map<String, Value>,
     options: &DecodeOptions,
@@ -649,14 +646,14 @@ fn process_object_fields_with_scratch(
                     json_obj,
                     options,
                     fields,
-                    record_fields,
+                    schema,
                     scratch,
                     record_index,
                     encoding_acc,
                 )?;
             }
             (FieldKind::Group, None) if field.level > 1 => {
-                let is_flattened_view = is_scalar_target_group_redefine(field, fields);
+                let is_flattened_view = is_flattened_group_view(field, fields);
                 if field.redefines_of.is_some() && !is_flattened_view {
                     // Group-over-group views are not emitted, so their bytes
                     // must not be able to fail the record either.
@@ -666,7 +663,7 @@ fn process_object_fields_with_scratch(
                 let metadata_start = encoding_acc.len();
                 process_fields_recursive_with_scratch(
                     &field.children,
-                    record_fields,
+                    schema,
                     data,
                     &mut group_obj,
                     options,
@@ -700,7 +697,7 @@ fn process_object_fields_with_scratch(
             (FieldKind::Group, None) => {
                 filler_groups.extend(process_object_fields_with_scratch(
                     &field.children,
-                    record_fields,
+                    schema,
                     data,
                     json_obj,
                     options,
@@ -738,8 +735,6 @@ fn process_object_fields_with_scratch(
 ///
 /// # Arguments
 /// * `field` - The scalar field metadata
-/// * `field_index` - Index of the current field in its parent group
-/// * `total_fields` - Total number of sibling fields
 /// * `data` - The raw record data bytes
 /// * `json_obj` - The JSON map to populate
 /// * `options` - Decoding configuration
@@ -747,8 +742,6 @@ fn process_object_fields_with_scratch(
 #[allow(clippy::too_many_arguments)]
 fn process_scalar_field_standard(
     field: &copybook_core::Field,
-    field_index: usize,
-    total_fields: usize,
     data: &[u8],
     json_obj: &mut serde_json::Map<String, Value>,
     options: &DecodeOptions,
@@ -757,15 +750,6 @@ fn process_scalar_field_standard(
     encoding_acc: &mut Vec<(String, ZonedEncodingFormat)>,
 ) -> Result<()> {
     let field_start = field.offset as usize;
-    let mut field_end = field_start + field.len as usize;
-
-    if options.format.is_variable()
-        && field_index + 1 == total_fields
-        && matches!(field.kind, copybook_core::FieldKind::Alphanum { .. })
-        && data.len() > field_end
-    {
-        field_end = data.len();
-    }
 
     if field_start > data.len() {
         return Err(Error::new(
@@ -777,7 +761,7 @@ fn process_scalar_field_standard(
         ));
     }
 
-    field_end = field_end.min(data.len());
+    let field_end = data.len().min(field_start + field.len as usize);
 
     if field_start >= field_end {
         return Ok(());
@@ -907,7 +891,7 @@ fn process_array_field(
     json_obj: &mut serde_json::Map<String, Value>,
     options: &DecodeOptions,
     siblings: &[copybook_core::Field],
-    record_fields: &[copybook_core::Field],
+    schema: &Schema,
     scratch_buffers: &mut Option<crate::memory::ScratchBuffers>,
     record_index: u64,
     encoding_acc: &mut Vec<(String, ZonedEncodingFormat)>,
@@ -920,7 +904,7 @@ fn process_array_field(
         data,
         options,
         siblings,
-        record_fields,
+        schema,
         &mut ArrayScratch::Optional(scratch_buffers),
         record_index,
     )?;
@@ -970,7 +954,7 @@ fn process_array_field(
                     adjust_field_offsets(&field.children, element_base_offset, field.offset);
                 process_fields_recursive(
                     &adjusted_children,
-                    record_fields,
+                    schema,
                     data,
                     &mut element_obj,
                     options,
@@ -1025,7 +1009,7 @@ fn process_array_field_with_scratch(
     json_obj: &mut serde_json::Map<String, Value>,
     options: &DecodeOptions,
     siblings: &[copybook_core::Field],
-    record_fields: &[copybook_core::Field],
+    schema: &Schema,
     scratch: &mut crate::memory::ScratchBuffers,
     record_index: u64,
     encoding_acc: &mut Vec<(String, ZonedEncodingFormat)>,
@@ -1039,7 +1023,7 @@ fn process_array_field_with_scratch(
         data,
         options,
         siblings,
-        record_fields,
+        schema,
         &mut ArrayScratch::Direct(scratch),
         record_index,
     )?;
@@ -1092,7 +1076,7 @@ fn process_array_field_with_scratch(
 
                 process_fields_recursive_with_scratch(
                     &adjusted_children,
-                    record_fields,
+                    schema,
                     data,
                     &mut group_obj,
                     options,
@@ -1146,7 +1130,7 @@ fn resolve_array_count(
     data: &[u8],
     options: &DecodeOptions,
     siblings: &[copybook_core::Field],
-    record_fields: &[copybook_core::Field],
+    schema: &Schema,
     scratch: &mut ArrayScratch<'_>,
     record_index: u64,
 ) -> Result<u32> {
@@ -1164,7 +1148,7 @@ fn resolve_array_count(
                 ArrayScratch::Direct(value) => value,
             };
             let counter_field =
-                find_counter_field(counter_path, &field.path, siblings, record_fields)?;
+                find_counter_field(counter_path, &field.path, siblings, &schema.fields)?;
             let counter_value = read_counter_field(
                 counter_field,
                 counter_path,
@@ -1179,9 +1163,15 @@ fn resolve_array_count(
                 record_index,
                 byte_offset: u64::from(counter_field.offset),
             };
+            // Layout resolution applies the dialect to the tail array's minimum.
+            let minimum = schema
+                .tail_odo
+                .as_ref()
+                .filter(|tail| is_tail_odo_array(field, tail, &schema.fields))
+                .map_or(*min, |tail| tail.min_count);
             let validation = crate::odo_redefines::validate_odo_decode(
                 counter_value,
-                *min,
+                minimum,
                 *max,
                 &validation_context,
                 options,
@@ -1193,6 +1183,28 @@ fn resolve_array_count(
             Ok(validation.actual_count)
         }
     }
+}
+
+/// Whether `array` is the ODO array that `tail` describes.
+///
+/// `tail` records a bare name, which arrays of several records can share. The
+/// last one in the layout is the tail.
+fn is_tail_odo_array(
+    array: &copybook_core::Field,
+    tail: &copybook_core::TailODO,
+    record_fields: &[copybook_core::Field],
+) -> bool {
+    fn has_later_namesake(fields: &[copybook_core::Field], array: &copybook_core::Field) -> bool {
+        fields.iter().any(|field| {
+            field.offset > array.offset
+                && field.name == array.name
+                && matches!(field.occurs, Some(copybook_core::Occurs::ODO { .. }))
+                || has_later_namesake(&field.children, array)
+        })
+    }
+
+    let tail_name = tail.array_path.rsplit('.').next();
+    tail_name == Some(array.name.as_str()) && !has_later_namesake(record_fields, array)
 }
 
 /// Find the counter of an ODO array in the group nearest to the array.
@@ -1531,32 +1543,40 @@ fn collect_zoned_encoding_info(
 /// Convert a numeric string to a JSON value respecting [`JsonNumberMode`].
 ///
 /// In `Lossless` mode the decimal string is returned as-is (`Value::String`).
-/// In `Native` mode the string is parsed to the narrowest JSON number type
-/// (i64 → u64 → f64), falling back to string if parsing fails.
+/// In `Native` mode the string becomes a JSON number when every JSON reader
+/// gets the exact value back from an IEEE 754 double. Otherwise it is kept.
 fn numeric_string_to_value(s: String, options: &DecodeOptions) -> Value {
     use crate::options::JsonNumberMode;
-    match options.json_number_mode {
-        JsonNumberMode::Lossless => Value::String(s),
-        JsonNumberMode::Native => {
-            // Try integer first (no decimal point and no exponent)
-            if !s.contains('.') && !s.contains('e') && !s.contains('E') {
-                if let Ok(n) = s.parse::<i64>() {
-                    return Value::Number(serde_json::Number::from(n));
-                }
-                if let Ok(n) = s.parse::<u64>() {
-                    return Value::Number(serde_json::Number::from(n));
-                }
-            }
-            // Fall back to f64
-            if let Ok(f) = s.parse::<f64>()
-                && let Some(n) = serde_json::Number::from_f64(f)
-            {
-                return Value::Number(n);
-            }
-            // Unparseable → keep as string
-            Value::String(s)
-        }
+
+    let number = match options.json_number_mode {
+        JsonNumberMode::Lossless => None,
+        JsonNumberMode::Native => exact_json_number(&s),
+    };
+    number.map_or_else(|| Value::String(s), Value::Number)
+}
+
+/// Convert a decimal string to a JSON number, or `None` when a double would
+/// round it or its magnitude is above 2^53.
+fn exact_json_number(decimal: &str) -> Option<serde_json::Number> {
+    /// Most digits that a double always preserves, plus the decimal point.
+    const EXACT_DECIMAL_LEN: usize = f64::DIGITS as usize + 1;
+    const MAX_EXACT_INTEGER: u64 = 1 << f64::MANTISSA_DIGITS;
+
+    if !decimal.contains('.') {
+        return decimal
+            .parse::<i64>()
+            .ok()
+            .filter(|integer| integer.unsigned_abs() <= MAX_EXACT_INTEGER)
+            .map(serde_json::Number::from);
     }
+
+    let float = decimal.parse::<f64>().ok()?;
+    #[allow(clippy::cast_precision_loss)] // 2^53 is exact
+    let in_range = float.abs() <= MAX_EXACT_INTEGER as f64;
+    // `f64` displays the shortest decimal that identifies it.
+    let is_exact = decimal.len() <= EXACT_DECIMAL_LEN
+        || float.to_string() == decimal.trim_end_matches('0').trim_end_matches('.');
+    serde_json::Number::from_f64(float).filter(|_| in_range && is_exact)
 }
 
 /// Decode a scalar field value from raw data (standard path)
@@ -1776,21 +1796,25 @@ fn decode_scalar_field_value_standard(
     }
 }
 
-/// Identify group views that redefine a scalar field.
+/// Whether a redefining group contributes its fields to the enclosing object.
 ///
-/// These views are emitted both as flattened child fields and as a named group
-/// object. Group-over-group redefines retain their existing skip behavior.
-fn is_scalar_target_group_redefine(
+/// A group view of another group is left out of the JSON, because the redefined
+/// group already carries its bytes. The parser requires the redefined item to be
+/// a sibling, so when it is missing a projection left it out and nothing else
+/// carries the bytes of the selected view.
+fn is_flattened_group_view(
     field: &copybook_core::Field,
     sibling_fields: &[copybook_core::Field],
 ) -> bool {
-    let Some(target_path) = field.redefines_of.as_deref() else {
+    let Some(target) = field.redefines_of.as_deref() else {
         return false;
     };
 
     matches!(field.kind, copybook_core::FieldKind::Group)
-        && find_field_by_path(sibling_fields, target_path)
-            .is_ok_and(|target| !matches!(target.kind, copybook_core::FieldKind::Group))
+        && !sibling_fields.iter().any(|sibling| {
+            (sibling.path == target || sibling.name == target)
+                && matches!(sibling.kind, copybook_core::FieldKind::Group)
+        })
 }
 
 /// Decode a scalar field value using shared scratch buffers
@@ -3077,7 +3101,7 @@ fn collect_key_claimants<'a>(
                 absent_groups,
                 claimants,
             ));
-        } else if is_scalar_target_group_redefine(field, fields) {
+        } else if is_flattened_group_view(field, fields) {
             let view_claim = claim.max(KeyClaim::FlattenedView);
             let view_filler_fields = collect_key_claimants(
                 &field.children,

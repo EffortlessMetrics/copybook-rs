@@ -17,9 +17,12 @@ fn schema_json(copybook: &str) -> serde_json::Value {
     serde_json::to_value(&schema).unwrap()
 }
 
-/// Return the top-level `fields` array from the schema JSON.
+/// Return the fields below the single 01-level record.
 fn fields(json: &serde_json::Value) -> &Vec<serde_json::Value> {
-    json["fields"].as_array().unwrap()
+    let roots = json["fields"].as_array().unwrap();
+    assert_eq!(roots.len(), 1, "expected one 01-level record");
+    assert_eq!(roots[0]["level"], 1);
+    roots[0]["children"].as_array().unwrap()
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -441,9 +444,9 @@ fn snapshot_group_with_children() {
     let children = grp["children"].as_array().unwrap();
     assert_eq!(children.len(), 2);
     assert_eq!(children[0]["name"], "ID");
-    assert_eq!(children[0]["path"], "HEADER.ID");
+    assert_eq!(children[0]["path"], "REC.HEADER.ID");
     assert_eq!(children[1]["name"], "DATE");
-    assert_eq!(children[1]["path"], "HEADER.DATE");
+    assert_eq!(children[1]["path"], "REC.HEADER.DATE");
 }
 
 #[test]
@@ -466,7 +469,7 @@ fn snapshot_nested_groups() {
     let leaf = &inner["children"].as_array().unwrap()[0];
     assert_eq!(leaf["name"], "LEAF");
     assert_eq!(leaf["kind"]["Alphanum"]["len"], 4);
-    assert_eq!(leaf["path"], "OUTER.INNER.LEAF");
+    assert_eq!(leaf["path"], "REC.OUTER.INNER.LEAF");
 }
 
 #[test]
@@ -973,9 +976,7 @@ fn snapshot_renames_basic() {
         Err(_) => return, // RENAMES may not be fully supported
     };
     let json = serde_json::to_value(&schema).unwrap();
-    let all_fields: Vec<&str> = json["fields"]
-        .as_array()
-        .unwrap()
+    let all_fields: Vec<&str> = fields(&json)
         .iter()
         .map(|f| f["name"].as_str().unwrap())
         .collect();

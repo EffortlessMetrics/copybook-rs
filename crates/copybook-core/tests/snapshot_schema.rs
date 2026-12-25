@@ -10,6 +10,14 @@
 
 use copybook_core::parse_copybook;
 
+/// Return the fields below the single 01-level record.
+fn fields(json: &serde_json::Value) -> &Vec<serde_json::Value> {
+    let roots = json["fields"].as_array().unwrap();
+    assert_eq!(roots.len(), 1, "expected one 01-level record");
+    assert_eq!(roots[0]["level"], 1);
+    roots[0]["children"].as_array().unwrap()
+}
+
 // ---------------------------------------------------------------------------
 // Simple copybook -> schema JSON stability
 // ---------------------------------------------------------------------------
@@ -17,7 +25,6 @@ use copybook_core::parse_copybook;
 #[test]
 fn snapshot_simple_copybook_schema_json() {
     // Validates that a basic copybook produces a stable JSON schema structure.
-    // The parser inlines children of the 01-level group directly into fields[].
     let copybook = "\
        01 CUSTOMER-RECORD.
           05 CUSTOMER-ID        PIC X(10).
@@ -33,13 +40,12 @@ fn snapshot_simple_copybook_schema_json() {
     assert!(json["tail_odo"].is_null());
     assert!(json["fingerprint"].is_string());
 
-    // Fields are inlined (01-level group children appear at top level)
-    let fields = json["fields"].as_array().unwrap();
+    let fields = fields(&json);
     assert_eq!(fields.len(), 3);
 
     // First field: CUSTOMER-ID (Alphanum)
     let id_field = &fields[0];
-    assert_eq!(id_field["path"], "CUSTOMER-ID");
+    assert_eq!(id_field["path"], "CUSTOMER-RECORD.CUSTOMER-ID");
     assert_eq!(id_field["name"], "CUSTOMER-ID");
     assert_eq!(id_field["level"], 5);
     assert_eq!(id_field["kind"]["Alphanum"]["len"], 10);
@@ -50,7 +56,7 @@ fn snapshot_simple_copybook_schema_json() {
 
     // Second field: CUSTOMER-NAME (Alphanum)
     let name_field = &fields[1];
-    assert_eq!(name_field["path"], "CUSTOMER-NAME");
+    assert_eq!(name_field["path"], "CUSTOMER-RECORD.CUSTOMER-NAME");
     assert_eq!(name_field["name"], "CUSTOMER-NAME");
     assert_eq!(name_field["kind"]["Alphanum"]["len"], 30);
     assert_eq!(name_field["offset"], 10);
@@ -58,7 +64,7 @@ fn snapshot_simple_copybook_schema_json() {
 
     // Third field: BALANCE (PackedDecimal)
     let balance = &fields[2];
-    assert_eq!(balance["path"], "BALANCE");
+    assert_eq!(balance["path"], "CUSTOMER-RECORD.BALANCE");
     assert_eq!(balance["name"], "BALANCE");
     assert_eq!(balance["kind"]["PackedDecimal"]["digits"], 9);
     assert_eq!(balance["kind"]["PackedDecimal"]["scale"], 2);
@@ -98,8 +104,7 @@ fn snapshot_odo_copybook_schema_json() {
     assert_eq!(tail_odo["max_count"], 10);
     assert_eq!(tail_odo["array_path"], "LINE-ITEMS");
 
-    // Fields are inlined (01-level group children at top level)
-    let fields = json["fields"].as_array().unwrap();
+    let fields = fields(&json);
     assert_eq!(fields.len(), 3);
 
     // ORDER-ID
@@ -126,7 +131,10 @@ fn snapshot_odo_copybook_schema_json() {
     // ODO array children: ITEM-CODE and QUANTITY
     assert_eq!(line_items["children"].as_array().unwrap().len(), 2);
     assert_eq!(line_items["children"][0]["name"], "ITEM-CODE");
-    assert_eq!(line_items["children"][0]["path"], "LINE-ITEMS.ITEM-CODE");
+    assert_eq!(
+        line_items["children"][0]["path"],
+        "ORDER-RECORD.LINE-ITEMS.ITEM-CODE"
+    );
     assert_eq!(line_items["children"][0]["kind"]["Alphanum"]["len"], 5);
     assert_eq!(line_items["children"][1]["name"], "QUANTITY");
     assert_eq!(
@@ -159,8 +167,7 @@ fn snapshot_redefines_copybook_schema_json() {
     assert_eq!(json["lrecl_fixed"], 11);
     assert!(json["tail_odo"].is_null());
 
-    // Fields are inlined (01-level group children at top level)
-    let fields = json["fields"].as_array().unwrap();
+    let fields = fields(&json);
     assert_eq!(fields.len(), 3);
 
     // PAYMENT-TYPE
@@ -175,7 +182,10 @@ fn snapshot_redefines_copybook_schema_json() {
     assert_eq!(data["len"], 10);
     assert!(data["redefines_of"].is_null());
     assert_eq!(data["children"][0]["name"], "CHECK-NUMBER");
-    assert_eq!(data["children"][0]["path"], "PAYMENT-DATA.CHECK-NUMBER");
+    assert_eq!(
+        data["children"][0]["path"],
+        "PAYMENT-RECORD.PAYMENT-DATA.CHECK-NUMBER"
+    );
 
     // PAYMENT-ALT: redefines PAYMENT-DATA
     let alt = &fields[2];
@@ -186,7 +196,10 @@ fn snapshot_redefines_copybook_schema_json() {
 
     // Children of PAYMENT-ALT
     assert_eq!(alt["children"][0]["name"], "CARD-NUMBER");
-    assert_eq!(alt["children"][0]["path"], "PAYMENT-ALT.CARD-NUMBER");
+    assert_eq!(
+        alt["children"][0]["path"],
+        "PAYMENT-RECORD.PAYMENT-ALT.CARD-NUMBER"
+    );
     assert_eq!(alt["children"][0]["kind"]["Alphanum"]["len"], 10);
 }
 
@@ -225,8 +238,7 @@ fn snapshot_schema_json_keys_for_leaf_field() {
     let schema = parse_copybook(copybook).unwrap();
     let json: serde_json::Value = serde_json::to_value(&schema).unwrap();
 
-    // Fields are inlined; AMOUNT is directly in fields[0]
-    let field = &json["fields"][0];
+    let field = &fields(&json)[0];
 
     // All expected keys must be present
     let expected_keys = [
@@ -273,7 +285,7 @@ fn snapshot_level88_condition_schema_json() {
     let schema = parse_copybook(copybook).unwrap();
     let json: serde_json::Value = serde_json::to_value(&schema).unwrap();
 
-    let status_code = &json["fields"][0];
+    let status_code = &fields(&json)[0];
     assert_eq!(status_code["name"], "STATUS-CODE");
 
     // Level-88 fields are children of STATUS-CODE
@@ -320,7 +332,7 @@ fn snapshot_sign_separate_schema_json() {
     };
     let json: serde_json::Value = serde_json::to_value(&schema).unwrap();
 
-    let field = &json["fields"][0];
+    let field = &fields(&json)[0];
     assert_eq!(field["name"], "AMOUNT");
 
     // Verify it's a ZonedDecimal with sign_separate information
@@ -357,7 +369,7 @@ fn snapshot_multiple_redefines_schema_json() {
     let schema = parse_copybook(copybook).unwrap();
     let json: serde_json::Value = serde_json::to_value(&schema).unwrap();
 
-    let fields = json["fields"].as_array().unwrap();
+    let fields = fields(&json);
     assert!(fields.len() >= 4, "should have at least 4 fields");
 
     // All REDEFINES fields share the same offset as the original
@@ -400,7 +412,7 @@ fn snapshot_comp3_fields_schema_json() {
     let schema = parse_copybook(copybook).unwrap();
     let json: serde_json::Value = serde_json::to_value(&schema).unwrap();
 
-    let fields = json["fields"].as_array().unwrap();
+    let fields = fields(&json);
     assert_eq!(fields.len(), 3);
 
     // AMOUNT-SIGNED: S9(7)V99 COMP-3 → 9 digits, scale 2, signed, 5 bytes
@@ -451,7 +463,7 @@ fn snapshot_edited_pic_schema_json() {
     };
     let json: serde_json::Value = serde_json::to_value(&schema).unwrap();
 
-    let field = &json["fields"][0];
+    let field = &fields(&json)[0];
     assert_eq!(field["name"], "FORMATTED-AMOUNT");
 
     let kind = &field["kind"]["EditedNumeric"];

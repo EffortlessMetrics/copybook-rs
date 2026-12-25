@@ -431,7 +431,13 @@ pub fn select_record(
                     continue;
                 }
                 let record_len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
-                match copybook::codec::decode_record(schema, &payload, options) {
+                let decoded = copybook::codec::file::rdw::validate_payload_length(
+                    schema,
+                    index,
+                    payload.len(),
+                )
+                .and_then(|()| copybook::codec::decode_record(schema, &payload, options));
+                match decoded {
                     Ok(decoded) => {
                         let presence = RecordPresence::from_decoded(manifest, &decoded, record_len)
                             .map_err(|error| Failure::Refused(map_ownership_error(error)))?;

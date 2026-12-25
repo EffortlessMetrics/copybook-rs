@@ -394,18 +394,11 @@ fn follow_links(path: &Path) -> PathBuf {
     target
 }
 
-/// Create a temporary file in the directory of `target`, so that publishing it
-/// never crosses filesystems. Keep replacements private until the existing
-/// file's permissions are applied. New outputs respect the process umask.
+/// Stage beside the target for same-filesystem publication. Keep the
+/// tempfile default (0600 or stricter on Unix), including for a new path.
+/// Conversion outputs may contain complete source records.
 fn temp_file_beside(target: &Path) -> io::Result<NamedTempFile> {
-    let directory = target.parent().unwrap_or(Path::new("."));
-    #[cfg(unix)]
-    if matches!(target.try_exists(), Ok(false)) {
-        return tempfile::Builder::new()
-            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666))
-            .tempfile_in(directory);
-    }
-    NamedTempFile::new_in(directory)
+    NamedTempFile::new_in(target.parent().unwrap_or(Path::new(".")))
 }
 
 /// Atomically write data to a file that must not already exist.
@@ -577,13 +570,25 @@ mod tests {
         let temp_dir = tempdir()?;
         let target_path = temp_dir.path().join("test.txt");
 
-        let result = atomic_write(&target_path, |writer| writer.write_all(b"Hello, world!"));
-
-        assert!(result.is_ok());
-        assert!(target_path.exists());
+        atomic_write(&target_path, |writer| {
+            writer.write_all(b"Hello, world!")?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let staged = fs::read_dir(temp_dir.path())?
+                    .next()
+                    .ok_or_else(|| io::Error::other("missing staged file"))??;
+                if staged.metadata()?.permissions().mode() & 0o077 != 0 {
+                    return Err(io::Error::other(
+                        "staged output grants group or other access",
+                    ));
+                }
+            }
+            Ok(())
+        })?;
 
         let content = fs::read_to_string(&target_path)?;
-        assert_eq!(content, "Hello, world!");
+        anyhow::ensure!(content == "Hello, world!");
         Ok(())
     }
 

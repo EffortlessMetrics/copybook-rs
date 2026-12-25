@@ -57,7 +57,8 @@ COBOL data structures distinguish between storage and non-storage elements, whic
       10 ITEM-COUNT   PIC 9(2).
       10 ITEMS OCCURS 1 TO 5 TIMES DEPENDING ON ITEM-COUNT.
          15 ITEM-ID   PIC 9(6).
-   05 OTHER-DATA      PIC X(10).  *> Valid: ODO ended at group level
+01 NEXT-RECORD.
+   05 OTHER-DATA      PIC X(10).  *> A separate record may follow the table
 ```
 
 **Invalid Examples**:
@@ -67,6 +68,12 @@ COBOL data structures distinguish between storage and non-storage elements, whic
    05 VARIABLE-ARRAY OCCURS 1 TO 10 TIMES DEPENDING ON COUNT-FIELD.
       10 ITEM-NAME    PIC X(20).
    05 TRAILER-FIELD   PIC X(1).    *> INVALID: Storage after ODO
+
+01 INVALID-NESTED.
+   05 OUTER-GROUP.
+      10 ITEM-COUNT   PIC 9(2).
+      10 ITEMS PIC X OCCURS 1 TO 5 TIMES DEPENDING ON ITEM-COUNT.
+   05 OTHER-DATA      PIC X(10).  *> INVALID: Still in the same record
 ```
 
 #### S1.2: ODO Counter Accessibility Rule

@@ -264,8 +264,8 @@ fn record_queries_find_the_odo_table_inside_a_later_filler_group() {
 /// N 0..1, then T X(3) one to three times at 1..10 and another T X(3) two to
 /// three times at 10..19, both at the path REC.FILLER.T.
 fn twin_odo_manifest(dialect: Dialect) -> anyhow::Result<ResolvedManifest> {
-    // The parser forbids new storage after an ODO. Exercise ambiguous paths
-    // via the programmatic schema API, starting with two equal-width tables.
+    // The parser forbids more storage in the same record after an ODO.
+    // Exercise ambiguous paths via the programmatic schema API.
     let source = r"
        01 REC.
           05 N PIC 9(1).

@@ -11,7 +11,7 @@ use crate::utils::{
     read_input_or_stdin,
 };
 use crate::write_stdout_all;
-use copybook::codec::file::fixed as fixed_file;
+use copybook::codec::file::{fixed as fixed_file, rdw::validate_payload_length};
 use copybook::codec::lib_api::decode_record_with_raw_data;
 use copybook::codec::{
     Codepage, DecodeOptions, ExecutionPolicy, JsonNumberMode, RawMode, RecordFormat,
@@ -241,20 +241,28 @@ pub fn run(
         opts.execution_policy,
     )?;
 
-    // Let the codec own fixed/RDW framing so diagnostics use the exact
-    // payload that failed decoding rather than a second schema-based read.
+    // A well-framed RDW or VB payload can still fall short of the schema.
+    // Keep those bytes for the report and continue at the next boundary.
     loop {
         match record_iter.read_raw_record() {
             Ok(Some(record_bytes)) => {
                 records_total += 1;
                 let codec_record_index = record_iter.current_record_index();
-                if let Err(error) = decode_record_with_raw_data(
+                let decoded = validate_payload_length(
                     &working_schema,
-                    &record_bytes,
-                    &decode_options,
-                    None,
                     codec_record_index,
-                ) {
+                    record_bytes.len(),
+                )
+                .and_then(|()| {
+                    decode_record_with_raw_data(
+                        &working_schema,
+                        &record_bytes,
+                        &decode_options,
+                        None,
+                        codec_record_index,
+                    )
+                });
+                if let Err(error) = decoded {
                     record_verification_error(
                         &mut verify_report,
                         records_total - 1,

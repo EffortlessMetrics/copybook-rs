@@ -289,13 +289,13 @@ fn symlink_between_output_and_input_is_refused_in_both_directions() -> anyhow::R
 
 #[cfg(unix)]
 #[test]
-fn output_keeps_ordinary_permissions_and_follows_symlinks() {
+fn new_output_is_private_and_replacements_preserve_target_mode() -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
 
     let dir = Workdir::new();
     dir.write("c.cpy", TWO_FIELDS);
     dir.write("data.bin", "001ABC");
-    let decode = |output: &str| {
+    let decode = |output: &str| -> anyhow::Result<()> {
         let run = dir.run(&[
             "decode",
             "c.cpy",
@@ -307,38 +307,34 @@ fn output_keeps_ordinary_permissions_and_follows_symlinks() {
             "--codepage",
             "ascii",
         ]);
-        assert_eq!(run.code, 0, "{}", run.stderr);
+        anyhow::ensure!(run.code == 0, "{}", run.stderr);
+        Ok(())
     };
-    let mode = |name: &str| {
-        let metadata = std::fs::metadata(dir.path(name)).expect("metadata");
-        metadata.permissions().mode() & 0o777
+    let mode = |name: &str| -> std::io::Result<u32> {
+        Ok(std::fs::metadata(dir.path(name))?.permissions().mode() & 0o777)
     };
 
-    // A new file gets the mode any other new file gets here.
-    decode("new.jsonl");
-    assert_eq!(mode("new.jsonl"), mode("data.bin"));
+    decode("new.jsonl")?;
+    anyhow::ensure!(mode("new.jsonl")? == mode("data.bin")? & 0o600);
 
-    // An existing file keeps its own.
+    // Preserve intentional sharing when replacing an existing target.
     dir.write("shared.jsonl", "old");
     std::fs::set_permissions(
         dir.path("shared.jsonl"),
         std::fs::Permissions::from_mode(0o664),
-    )
-    .expect("chmod");
-    std::os::unix::fs::symlink("shared.jsonl", dir.path("link.jsonl")).expect("symlink");
-    decode("link.jsonl");
-    assert_eq!(mode("shared.jsonl"), 0o664);
-    assert_eq!(dir.read("shared.jsonl"), dir.read("new.jsonl"));
-    assert!(
-        std::fs::symlink_metadata(dir.path("link.jsonl"))
-            .expect("link")
-            .is_symlink()
-    );
+    )?;
+    std::os::unix::fs::symlink("shared.jsonl", dir.path("link.jsonl"))?;
+    decode("link.jsonl")?;
+    anyhow::ensure!(mode("shared.jsonl")? == 0o664);
+    anyhow::ensure!(dir.read("shared.jsonl") == dir.read("new.jsonl"));
+    anyhow::ensure!(std::fs::symlink_metadata(dir.path("link.jsonl"))?.is_symlink());
 
-    // A dangling link is filled in, not replaced.
-    std::os::unix::fs::symlink("later.jsonl", dir.path("dangling.jsonl")).expect("symlink");
-    decode("dangling.jsonl");
-    assert_eq!(dir.read("later.jsonl"), dir.read("new.jsonl"));
+    // A dangling link retains its identity and points to a new private output.
+    std::os::unix::fs::symlink("later.jsonl", dir.path("dangling.jsonl"))?;
+    decode("dangling.jsonl")?;
+    anyhow::ensure!(mode("later.jsonl")? == mode("new.jsonl")?);
+    anyhow::ensure!(dir.read("later.jsonl") == dir.read("new.jsonl"));
+    Ok(())
 }
 
 /// `decode --emit-filler` output carries every byte, so encoding it unchanged

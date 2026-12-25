@@ -131,25 +131,53 @@ fn odo_tail_validation_with_non_storage_after() {
 const ODO_RECORD: &str = "01 A.\n 05 N PIC 9.\n 05 T PIC X OCCURS 1 TO 5 DEPENDING ON N.\n";
 
 #[test]
-fn odo_tail_fails_when_storage_follows_the_record() {
+fn odo_tail_preserves_maximum_slots_before_an_independent_record() -> anyhow::Result<()> {
+    for (later, path, width) in [
+        ("01 C PIC X(2).", "C", 2),
+        ("01 C.\n 05 D PIC X(2).", "C.D", 2),
+        ("01 C.\n 05 D PIC X.\n77 W PIC X.", "C.D", 2),
+        (
+            "01 C.\n 05 M PIC 9.\n 05 U PIC X OCCURS 1 TO 2 DEPENDING ON M.",
+            "C.M",
+            3,
+        ),
+    ] {
+        let source = format!("{ODO_RECORD}{later}\n");
+        let schema = parse_copybook(&source)?;
+        let field = schema
+            .find_field(path)
+            .ok_or_else(|| anyhow::anyhow!("missing {path}"))?;
+        anyhow::ensure!(field.offset == 6, "{path} offset was {}", field.offset);
+        anyhow::ensure!(schema.lrecl_fixed == Some(6 + width), "{source}");
+    }
+    Ok(())
+}
+
+#[test]
+fn odo_tail_rejects_following_level_77_storage() -> anyhow::Result<()> {
     for later in [
         "77 C PIC X(2).",
-        "01 C PIC X(2).",
-        "01 C.\n 05 D PIC X(2).",
         "01 V REDEFINES A PIC X(6).\n77 C PIC X(2).",
     ] {
         let source = format!("{ODO_RECORD}{later}\n");
-        let err = parse_copybook(&source).expect_err(&source);
-        assert_eq!(err.code, ErrorCode::CBKP021_ODO_NOT_TAIL, "{source}");
-        assert!(err.message.contains("'A.T'"), "{err}");
-        assert!(err.message.contains("'C'"), "{err}");
+        let Err(err) = parse_copybook(&source) else {
+            anyhow::bail!("accepted trailing level-77 storage: {source}");
+        };
+        anyhow::ensure!(err.code == ErrorCode::CBKP021_ODO_NOT_TAIL, "{err}");
+        anyhow::ensure!(
+            err.message.contains("'A.T'") && err.message.contains("'C'"),
+            "{err}"
+        );
     }
 
     // The array itself may be a top-level item.
-    let err =
+    let Err(err) =
         parse_copybook("01 N PIC 9.\n01 T PIC X OCCURS 1 TO 5 DEPENDING ON N.\n77 C PIC X(2).\n")
-            .unwrap_err();
-    assert_eq!(err.code, ErrorCode::CBKP021_ODO_NOT_TAIL);
+    else {
+        anyhow::bail!("accepted level-77 storage after a top-level ODO");
+    };
+    anyhow::ensure!(err.code == ErrorCode::CBKP021_ODO_NOT_TAIL, "{err}");
+    Ok(())
 }
 
 #[test]

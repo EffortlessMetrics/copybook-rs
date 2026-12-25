@@ -681,9 +681,8 @@ impl Parser {
     }
 
     /// Validate a sibling list (`parent` is `None` for the top-level items),
-    /// including that no storage follows an ODO array. The array may end a
-    /// sibling's subtree at any depth: whatever comes after that sibling still
-    /// moves with the array's length.
+    /// including that no storage follows an ODO array within the same record.
+    /// The array may end a sibling's subtree at any depth.
     fn validate_odo_in_siblings(
         &self,
         siblings: &[Field],
@@ -716,10 +715,12 @@ impl Parser {
 
             self.validate_odo_in_group(sibling, all_fields, inside_occurs)?;
 
-            // A REDEFINES view shares the storage of an earlier sibling, so it
-            // does not follow the array.
+            // Ignore overlapping REDEFINES views. An independent level-01
+            // record starts after this record's maximum allocation, so its
+            // fields cannot move with the nested table's active count.
             if let Some(array) = Self::find_nested_odo(sibling)
                 && let Some(later) = later_storage.find(|later| later.redefines_of.is_none())
+                && (parent.is_some() || later.level != 1)
             {
                 return Err(Error::new(
                     ErrorCode::CBKP021_ODO_NOT_TAIL,

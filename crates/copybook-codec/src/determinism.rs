@@ -5,6 +5,7 @@
 //! This module verifies that encode/decode operations produce identical outputs
 //! across repeated runs with the same schema, data, and options.
 
+use crate::file::{fixed, rdw::validate_payload_length, text::read_text_record};
 use crate::lib_api::{decode_record, encode_record_with_policy};
 use crate::options::{DecodeOptions, EncodeOptions, ExecutionPolicy, RecordFormat};
 use copybook_core::{Error, ErrorCode, ErrorContext, Result, Schema};
@@ -378,7 +379,7 @@ fn single_record_payload<'a>(
     options: &DecodeOptions,
     policy: ExecutionPolicy,
 ) -> Result<Cow<'a, [u8]>> {
-    match options.format {
+    let payload = match options.format {
         RecordFormat::Fixed => {
             if let Some(lrecl) = schema.lrecl_fixed {
                 policy.check_fixed_lrecl(lrecl)?;
@@ -392,22 +393,25 @@ fn single_record_payload<'a>(
                     ));
                 }
             }
-            Ok(Cow::Borrowed(data))
+            return Ok(Cow::Borrowed(data));
         }
         RecordFormat::Text => {
-            if let Some(lrecl) = schema.lrecl_fixed {
-                policy.check_fixed_lrecl(lrecl)?;
-            }
-            payload_for_text(data).map(Cow::Borrowed)
+            let lrecl = fixed::lrecl(schema)?;
+            policy.check_fixed_lrecl(lrecl)?;
+            return payload_for_text(data, lrecl, policy).map(Cow::Owned);
         }
         RecordFormat::RDW => {
             validate_rdw_input(data, policy, options.strict_mode)?;
-            payload_for_rdw(data).map(Cow::Borrowed)
+            Cow::Borrowed(payload_for_rdw(data)?)
         }
-        RecordFormat::Vb => {
-            payload_for_vb(data, policy, policy.framing_strict(options.strict_mode)).map(Cow::Owned)
-        }
-    }
+        RecordFormat::Vb => Cow::Owned(payload_for_vb(
+            data,
+            policy,
+            policy.framing_strict(options.strict_mode),
+        )?),
+    };
+    validate_payload_length(schema, 1, payload.len())?;
+    Ok(payload)
 }
 
 /// Unframe the single record of a VB input: every block and record header is
@@ -523,16 +527,22 @@ fn payload_for_rdw(data: &[u8]) -> Result<&[u8]> {
     Ok(&data[copybook_rdw::RDW_HEADER_LEN..expected_len])
 }
 
-/// Strip one text line to its payload for single-record comparison.
-///
-/// Determinism compares one record, so the input must hold exactly one
-/// line: terminators strip, and anything past the first line is a
-/// classified refusal rather than a silently compared prefix. Payload
-/// width stays with the decode that runs next.
-fn payload_for_text(data: &[u8]) -> Result<&[u8]> {
-    let line = data.strip_suffix(b"\n").unwrap_or(data);
-    let payload = line.strip_suffix(b"\r").unwrap_or(line);
-    if payload.contains(&b'\n') {
+/// Apply the operating text reader's width, terminator and record-bound rules.
+fn payload_for_text(mut data: &[u8], lrecl: u32, policy: ExecutionPolicy) -> Result<Vec<u8>> {
+    let payload = read_text_record(
+        &mut data,
+        &mut Vec::new(),
+        lrecl as usize,
+        policy.maximum_record_length(),
+        0,
+    )?
+    .ok_or_else(|| {
+        Error::new(
+            ErrorCode::CBKR101_FIXED_RECORD_ERROR,
+            "Determinism compares one text record; input holds none",
+        )
+    })?;
+    if !data.is_empty() {
         return Err(Error::new(
             ErrorCode::CBKR101_FIXED_RECORD_ERROR,
             "Determinism compares one text record; input holds more than one line",

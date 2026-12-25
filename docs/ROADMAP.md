@@ -368,7 +368,7 @@ freeze clock before the ledger reconciliation (item 5) is complete.
   corrected against independent references (CP1140 Euro `0xFF`→`0x9F`, CP273
   `~/ß`, CP1047 `^`/`¬`), with pinned oracle fixtures, a release-smoke
   installed-binary witness, and byte-output migration notes. No API change.
-- **v0.9.0** (release candidate qualified locally, awaiting tag and hosted CI proof - not shipped, tagged, or published): operator diagnostics and evidence completion -
+- **v0.9.0** (in requalification, unpublished): operator diagnostics and evidence completion -
   release/devex hardening is done (#988 slices A+B, #990, #991, #993, #994,
   #996, #1000; #982 merged), the fixed/RDW pipeline coordinator is closed
   (#572), and preflight freshness/aggregation is done (#992, closed).

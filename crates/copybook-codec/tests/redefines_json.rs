@@ -357,6 +357,63 @@ fn a_filler_table_with_named_fields_is_kept_as_an_array() {
 const FILLER_VIEW: &str = "01 R.\n 05 X PIC X(8).\n 05 FILLER REDEFINES X.\n 10 YR PIC 9(4).\n 10 MD PIC 9(4).\n 05 T PIC X(2).";
 
 #[test]
+fn longer_filler_view_preserves_named_tail() -> anyhow::Result<()> {
+    for base in ["05 X PIC X(2).", "05 X.\n 10 ID PIC X(2)."] {
+        let source = format!(
+            "01 R.\n 05 K PIC X.\n {base}\n 05 FILLER REDEFINES X.\n 10 PREFIX-NUM PIC 9(2).\n 10 EXTRA PIC X(2).\n 05 Z PIC X."
+        );
+        let schema = parse_copybook(&source)?;
+        for (emit, data) in [(false, b"KABCDZ"), (true, b"K12CDZ")] {
+            let options = decode_options().with_emit_filler(emit);
+            let mut decoded = decode_record(&schema, data, &options)?;
+            let scratch =
+                decode_record_with_scratch(&schema, data, &options, &mut ScratchBuffers::new())?;
+            let fields = decoded
+                .get("fields")
+                .ok_or_else(|| anyhow::anyhow!("missing fields"))?;
+            anyhow::ensure!(scratch.get("fields") == Some(fields));
+            anyhow::ensure!(fields.get("EXTRA") == Some(&json!("CD")), "{fields}");
+            anyhow::ensure!(encode_record(&schema, &decoded, &encode_options())? == data);
+            if !emit {
+                anyhow::ensure!(fields.get("PREFIX-NUM").is_none());
+                let tail = decoded
+                    .pointer_mut("/fields/EXTRA")
+                    .ok_or_else(|| anyhow::anyhow!("missing tail"))?;
+                *tail = json!("EF");
+                anyhow::ensure!(encode_record(&schema, &decoded, &encode_options())? == b"KABEFZ");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn longer_filler_view_checks_the_shared_prefix() -> anyhow::Result<()> {
+    for view in [
+        "05 FILLER REDEFINES X.\n 10 BOTH PIC X(4).",
+        "05 FILLER REDEFINES X OCCURS 2 TIMES.\n 10 BOTH PIC X(2).",
+    ] {
+        let source = format!("01 R.\n 05 X PIC X(2).\n {view}\n 05 Z PIC X.");
+        let schema = parse_copybook(&source)?;
+        let mut record = decode_record(&schema, b"ABCDZ", &decode_options())?;
+        anyhow::ensure!(
+            encode_record(&schema, &record, &encode_options())? == b"ABCDZ",
+            "{record}"
+        );
+        let owner = record
+            .get_mut("fields")
+            .and_then(|fields| fields.get_mut("X"))
+            .ok_or_else(|| anyhow::anyhow!("missing owner"))?;
+        *owner = json!("XX");
+        let Err(error) = encode_record(&schema, &record, &encode_options()) else {
+            anyhow::bail!("conflicting overlay overwrote its owner");
+        };
+        anyhow::ensure!(error.code == ErrorCode::CBKE501_JSON_TYPE_MISMATCH);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_filler_view_need_not_fit_the_data_it_overlays() {
     for (copybook, fields) in [
         (FILLER_VIEW, json!({"X": "UNKNOWN ", "T": "AA"})),

@@ -382,7 +382,7 @@ fn process_object_fields(
                 let mut group_obj = serde_json::Map::new();
                 let metadata_start = encoding_acc.len();
                 process_fields_recursive(
-                    &field.children,
+                    decoded_group_children(field, fields, options),
                     schema,
                     data,
                     &mut group_obj,
@@ -662,7 +662,7 @@ fn process_object_fields_with_scratch(
                 let mut group_obj = serde_json::Map::new();
                 let metadata_start = encoding_acc.len();
                 process_fields_recursive_with_scratch(
-                    &field.children,
+                    decoded_group_children(field, fields, options),
                     schema,
                     data,
                     &mut group_obj,
@@ -1399,20 +1399,59 @@ fn is_unnamed_storage(field: &copybook_core::Field) -> bool {
         })
 }
 
-/// Whether default decoding leaves a FILLER item out of the JSON.
-///
-/// The bytes of a FILLER REDEFINES view are already emitted through the field it
-/// redefines. They need not fit the view, and emitting both would leave encode
-/// with two views to choose from.
+/// Compare whole spans, including tables. Two u32 factors and an offset fit
+/// in u64 even for a programmatic schema larger than the address space.
+fn storage_end(field: &copybook_core::Field) -> u64 {
+    let count = match field.occurs {
+        Some(copybook_core::Occurs::Fixed { count }) => count,
+        Some(copybook_core::Occurs::ODO { max, .. }) => max,
+        None => 1,
+    };
+    u64::from(field.offset) + u64::from(field.len) * u64::from(count)
+}
+
+/// A projected owner cannot stand in for the bytes it no longer describes.
+fn filler_owner<'a>(
+    view: &copybook_core::Field,
+    siblings: &'a [copybook_core::Field],
+) -> Option<&'a copybook_core::Field> {
+    if view.redefines_of.is_none() || !is_filler_field(view) {
+        return None;
+    }
+    siblings.iter().find(|owner| {
+        owner.redefines_of.is_none()
+            && shares_redefined_storage(owner, view)
+            && !is_trimmed_group(owner)
+    })
+}
+
+/// Skip a named FILLER view only when the owner covers its entire extent.
 fn is_omitted_filler(field: &copybook_core::Field, siblings: &[copybook_core::Field]) -> bool {
     is_unnamed_storage(field)
-        || is_filler_field(field)
-            && field.redefines_of.is_some()
-            && siblings.iter().any(|sibling| {
-                sibling.redefines_of.is_none()
-                    && shares_redefined_storage(sibling, field)
-                    && !is_trimmed_group(sibling)
-            })
+        || filler_owner(field, siblings)
+            .is_some_and(|owner| storage_end(owner) >= storage_end(field))
+}
+
+/// The owner's bytes need not fit the alternative picture. Only decode the
+/// children reaching past those bytes unless the caller requested all FILLER.
+fn decoded_group_children<'a>(
+    field: &'a copybook_core::Field,
+    siblings: &[copybook_core::Field],
+    options: &DecodeOptions,
+) -> &'a [copybook_core::Field] {
+    if !options.emit_filler
+        && let Some(owner) = filler_owner(field, siblings)
+    {
+        let end = storage_end(owner);
+        let mut children = field.children.as_slice();
+        while let Some((child, rest)) = children.split_first()
+            && storage_end(child) <= end
+        {
+            children = rest;
+        }
+        return children;
+    }
+    &field.children
 }
 
 /// Where the storage redefined by `view` starts. SYNCHRONIZED can place the view
@@ -1819,6 +1858,7 @@ fn is_flattened_group_view(
             (sibling.path == target || sibling.name == target)
                 && matches!(sibling.kind, copybook_core::FieldKind::Group)
                 && !is_trimmed_group(sibling)
+                && (!is_filler_field(field) || storage_end(sibling) >= storage_end(field))
         })
 }
 
@@ -1834,7 +1874,7 @@ fn is_trimmed_group(field: &copybook_core::Field) -> bool {
         return false;
     }
 
-    let mut covered_end = field.offset;
+    let mut covered_end = u64::from(field.offset);
     for child in &field.children {
         if matches!(
             child.kind,
@@ -1842,10 +1882,10 @@ fn is_trimmed_group(field: &copybook_core::Field) -> bool {
         ) {
             continue;
         }
-        if redefined_offset(child) > covered_end || is_trimmed_group(child) {
+        if u64::from(redefined_offset(child)) > covered_end || is_trimmed_group(child) {
             return true;
         }
-        covered_end = covered_end.max(child.offset.saturating_add(child.effective_length()));
+        covered_end = covered_end.max(storage_end(child));
     }
 
     let trailing_slack = if field.occurs.is_some() && contains_synchronized(field) {
@@ -1853,7 +1893,7 @@ fn is_trimmed_group(field: &copybook_core::Field) -> bool {
     } else {
         0
     };
-    covered_end.saturating_add(trailing_slack) < field.offset.saturating_add(field.len)
+    covered_end.saturating_add(trailing_slack) < u64::from(field.offset) + u64::from(field.len)
 }
 
 fn contains_synchronized(field: &copybook_core::Field) -> bool {
@@ -2437,16 +2477,20 @@ fn validate_redefines_views(
     }
 
     for views in redefines_clusters(fields) {
-        let supplied: Vec<&str> = scope
-            .supplied_views(&views)
-            .into_iter()
-            .map(|view| view.path.as_str())
-            .collect();
+        let supplied = scope.supplied_views(&views);
+        // A longer FILLER may be the only source of the trailing bytes. The
+        // encoder verifies the shared prefix before accepting this pair.
+        if let [owner, view] = supplied.as_slice()
+            && is_filler_extension(owner, view)
+        {
+            continue;
+        }
+        let supplied: Vec<&str> = supplied.iter().map(|view| view.path.as_str()).collect();
         if let Some(owner) = views.first() {
             crate::odo_redefines::require_single_redefines_view(
                 &owner.path,
                 &supplied,
-                owner.offset as usize + occurrence_shift,
+                shifted_field_offset(owner, occurrence_shift)?,
             )?;
         }
     }
@@ -2797,6 +2841,16 @@ fn contains_text_filler(field: &copybook_core::Field) -> bool {
     }
 }
 
+fn shifted_field_offset(field: &copybook_core::Field, shift: usize) -> Result<usize> {
+    shift.checked_add(field.offset as usize).ok_or_else(|| {
+        Error::new(
+            ErrorCode::CBKE521_ARRAY_LEN_OOB,
+            format!("Field '{}' offset exceeds the address space", field.path),
+        )
+        .with_field(field.path.clone())
+    })
+}
+
 /// Recursively encode fields into the buffer.
 ///
 /// Every field is written at its resolved layout offset, so SYNCHRONIZED slack
@@ -2819,6 +2873,28 @@ fn encode_fields_recursive(
         if unused_views.contains(&std::ptr::from_ref(field)) {
             continue;
         }
+        // A field crossing the end of the owner (including an OCCURS table)
+        // cannot be split into two JSON values. Check its shared bytes instead
+        // of silently overwriting a conflicting value for the named owner.
+        let owner = filler_owner(field, fields)
+            .filter(|owner| is_filler_extension(owner, field) && scope.supplies(owner));
+        let shared = if let Some(owner) = owner {
+            let start = shifted_field_offset(owner, occurrence_shift)?;
+            let (range, bytes) = usize::try_from(storage_end(owner))
+                .ok()
+                .and_then(|end| end.checked_add(occurrence_shift))
+                .and_then(|end| buffer.get(start..end).map(|bytes| (start..end, bytes)))
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::CBKE521_ARRAY_LEN_OOB,
+                        format!("REDEFINES owner '{}' extends past the record", owner.path),
+                    )
+                    .with_field(owner.path.clone())
+                })?;
+            Some((owner, range, bytes.to_vec()))
+        } else {
+            None
+        };
         let field_path = if path_prefix.is_empty() {
             field.name.clone()
         } else {
@@ -2835,7 +2911,7 @@ fn encode_fields_recursive(
                 scope,
                 encoding_metadata,
                 buffer,
-                field.offset as usize + occurrence_shift,
+                shifted_field_offset(field, occurrence_shift)?,
                 options,
             )?;
         } else if is_plain_group(field) {
@@ -2847,6 +2923,15 @@ fn encode_fields_recursive(
                 buffer,
                 occurrence_shift,
                 options,
+            )?;
+        }
+        if let Some((owner, range, bytes)) = shared
+            && buffer.get(range.clone()) != Some(bytes.as_slice())
+        {
+            crate::odo_redefines::require_single_redefines_view(
+                &owner.path,
+                &[&owner.path, &field.path],
+                range.start,
             )?;
         }
     }
@@ -2968,6 +3053,15 @@ impl<'a> KeyClaimant<'a> {
 /// A group that is one JSON object rather than an array of them.
 fn is_plain_group(field: &copybook_core::Field) -> bool {
     matches!(field.kind, copybook_core::FieldKind::Group) && field.occurs.is_none()
+}
+
+fn is_filler_extension(owner: &copybook_core::Field, view: &copybook_core::Field) -> bool {
+    owner.redefines_of.is_none()
+        && !is_filler_field(owner)
+        && view.redefines_of.is_some()
+        && is_filler_field(view)
+        && storage_end(view) > storage_end(owner)
+        && !is_trimmed_group(owner)
 }
 
 /// Whether `value` has a JSON type the decoder could have emitted for `field`.
@@ -3096,7 +3190,7 @@ impl<'a> JsonScope<'a> {
     /// The views of one REDEFINES cluster that compete to provide its bytes.
     ///
     /// `--emit-filler` output repeats the bytes of a named view under a FILLER
-    /// key. That copy counts only when no named view is supplied.
+    /// key. Only a longer view has additional bytes of its own.
     fn supplied_views<'f>(
         &self,
         views: &[&'f copybook_core::Field],
@@ -3106,9 +3200,11 @@ impl<'a> JsonScope<'a> {
             .copied()
             .filter(|view| self.supplies(view))
             .collect();
-        if supplied.iter().any(|view| !is_filler_field(view)) {
+        if let Some(&named) = supplied.iter().find(|view| !is_filler_field(view)) {
             supplied.retain(|view| {
-                !is_filler_field(view) || self.value(view).is_none_or(Value::is_null)
+                !is_filler_field(view)
+                    || is_filler_extension(named, view)
+                    || self.value(view).is_none_or(Value::is_null)
             });
         }
         supplied

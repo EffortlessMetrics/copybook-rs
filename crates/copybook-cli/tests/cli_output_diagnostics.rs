@@ -16,6 +16,176 @@ const MINIMUM_FIVE: &str = "       01  REC.\n           05  CNT  PIC 9(2).\n    
 
 const FIXED_ASCII: [&str; 4] = ["--format", "fixed", "--codepage", "ascii"];
 
+// Each header correctly describes its payload. Only the schema reveals
+// that the four-byte middle record ends inside the final three-byte name.
+const VARIABLE_FRAMES: [(&str, &[u8], &[u8]); 2] = [
+    ("rdw", b"\x00\x04\x00\x00001A", b"\x00\x06\x00\x00002ABC"),
+    (
+        "vb",
+        b"\x00\x0c\x00\x00\x00\x08\x00\x00001A",
+        b"\x00\x0e\x00\x00\x00\x0a\x00\x00002ABC",
+    ),
+];
+
+#[test]
+fn verify_and_inspect_report_short_payloads_without_losing_record_boundaries() -> anyhow::Result<()>
+{
+    let dir = Workdir::new();
+    dir.write("c.cpy", TWO_FIELDS);
+    for (format, short, full) in VARIABLE_FRAMES {
+        dir.write("data", [full, short, full].concat());
+        let options = ["--format", format, "--codepage", "ascii"];
+        let verify = dir.run(
+            &[
+                &["verify", "c.cpy", "data", "--report", "report.json"][..],
+                &options,
+            ]
+            .concat(),
+        );
+        anyhow::ensure!(
+            verify.code == 3 && verify.stdout.contains("Record 2: CBKF221"),
+            "{format}: {} {}",
+            verify.stdout,
+            verify.stderr
+        );
+        let report: serde_json::Value = serde_json::from_slice(&dir.read("report.json"))?;
+        anyhow::ensure!(
+            report.get("records_total").is_some_and(|v| v == 3)
+                && report.get("errors_total").is_some_and(|v| v == 1)
+                && report.pointer("/errors/0/index").is_some_and(|v| v == 1)
+                && report
+                    .pointer("/errors/0/hex")
+                    .is_some_and(|v| v == "30303141"),
+            "{format}: {report}"
+        );
+        let inspect = dir.run(
+            &[
+                &[
+                    "inspect",
+                    "c.cpy",
+                    "--input",
+                    "data",
+                    "--record",
+                    "2",
+                    "--payload-byte",
+                    "5",
+                    "--output",
+                    "json",
+                ][..],
+                &options,
+            ]
+            .concat(),
+        );
+        anyhow::ensure!(inspect.code == 0, "{format}: {}", inspect.stderr);
+        let answer: serde_json::Value = serde_json::from_str(&inspect.stdout)?;
+        anyhow::ensure!(
+            answer.get("state").is_some_and(|v| v == "out_of_range")
+                && answer
+                    .pointer("/decode_note/code")
+                    .is_some_and(|v| v == "CBKF221_RDW_UNDERFLOW"),
+            "{format}: {answer}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn determinism_rejects_short_payloads_before_issuing_a_verdict() -> anyhow::Result<()> {
+    let dir = Workdir::new();
+    dir.write("c.cpy", TWO_FIELDS);
+    for (format, short, full) in VARIABLE_FRAMES {
+        for mode in ["decode", "round-trip"] {
+            let args = [
+                "determinism",
+                mode,
+                "c.cpy",
+                "data",
+                "--format",
+                format,
+                "--codepage",
+                "ascii",
+            ];
+            dir.write("data", short);
+            let run = dir.run(&args);
+            anyhow::ensure!(
+                run.code == 4
+                    && run.stdout.is_empty()
+                    && run.stderr.contains("CBKF221_RDW_UNDERFLOW"),
+                "{format} {mode}: {} {}",
+                run.stdout,
+                run.stderr
+            );
+            dir.write("data", full);
+            let valid = dir.run(&args);
+            anyhow::ensure!(
+                valid.code == 0,
+                "{format} {mode}: {} {}",
+                valid.stdout,
+                valid.stderr
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn short_payload_is_valid_when_the_trailing_odo_count_allows_it() -> anyhow::Result<()> {
+    let dir = Workdir::new();
+    // The short payload is "001A", one cell out of a possible three.
+    dir.write("c.cpy", "       01 REC.\n           05 CNT PIC 9(3).\n           05 NM PIC X OCCURS 1 TO 3 DEPENDING ON CNT.\n");
+    for (format, short, _) in VARIABLE_FRAMES {
+        dir.write("data", short);
+        let options = ["--format", format, "--codepage", "ascii"];
+        for cmd in [
+            &["verify", "c.cpy", "data"][..],
+            &["determinism", "decode", "c.cpy", "data"],
+        ] {
+            let run = dir.run(&[cmd, &options].concat());
+            anyhow::ensure!(
+                run.code == 0,
+                "{format} {cmd:?}: {} {}",
+                run.stdout,
+                run.stderr
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn text_determinism_validates_one_line_and_preserves_a_lone_cr() -> anyhow::Result<()> {
+    let dir = Workdir::new();
+    dir.write("c.cpy", TWO_FIELDS);
+    let args = [
+        "determinism",
+        "decode",
+        "c.cpy",
+        "data",
+        "--format",
+        "text",
+        "--codepage",
+        "ascii",
+    ];
+    for data in ["001A\n", "001ABCD\n", "001ABC\n002DEF\n", "001ABC\r"] {
+        dir.write("data", data);
+        let run = dir.run(&args);
+        anyhow::ensure!(
+            run.code == 4
+                && run.stdout.is_empty()
+                && run.stderr.contains("CBKR101_FIXED_RECORD_ERROR"),
+            "{data:?}: {} {}",
+            run.stdout,
+            run.stderr
+        );
+    }
+    for data in ["001ABC", "001ABC\n", "001ABC\r\n", "001AB\r"] {
+        dir.write("data", data);
+        let run = dir.run(&args);
+        anyhow::ensure!(run.code == 0, "{data:?}: {} {}", run.stdout, run.stderr);
+    }
+    Ok(())
+}
+
 /// Run the `explain` command a failing run printed, as a user would paste it.
 fn paste_hint(dir: &Workdir, text: &str) -> (String, Run) {
     let hint = text

@@ -3,7 +3,7 @@
 
 ---
 
-**Status**: ⚠️ **Engineering Preview (v0.8.1 shipped; v0.9.0 release candidate qualified locally, awaiting tag and hosted CI proof — not shipped, tagged, or published)** - See
+**Status**: ⚠️ **Engineering Preview (v0.8.1 shipped, v0.9.0 in requalification)** - See
 [ROADMAP.md](ROADMAP.md) for adoption guidance
 **Last Updated**: 2026-12-14
 
@@ -55,8 +55,8 @@ responsibilities:
 ### Test Coverage
 
 <!-- TEST_STATUS:BEGIN -->
-**conformance:** 9476/9476  • **skipped:** 6<br>
-**candidate:** `sha256:ba15a8adae8b0ff6`<br>
+**conformance:** 9818/9818  • **skipped:** 6<br>
+**candidate:** `sha256:2d58f2b67976d6c5`<br>
 _Source: CI receipts (nextest/junit). This block is updated automatically._
 <!-- TEST_STATUS:END -->
 
@@ -277,7 +277,7 @@ environment-specific; validate on your target hardware before production use.
 
 ## Readiness Assessment
 
-### Status: ⚠️ Engineering Preview (v0.8.1 shipped; v0.9.0 release candidate qualified locally, awaiting tag and hosted CI proof) - Cautious Adoption Recommended
+### Status: ⚠️ Engineering Preview (v0.8.1 shipped, v0.9.0 in requalification) - Cautious Adoption Recommended
 
 **Official Status**: See [ROADMAP.md](ROADMAP.md) for canonical project status
 and development timeline.
@@ -285,10 +285,8 @@ and development timeline.
 copybook-rs is suitable for teams that validate their copybooks against the
 supported feature set and can tolerate current performance characteristics. The
 project maintains Engineering Preview status (not production-ready) until
-remaining limitations are addressed. The v0.9.0 release candidate has passed
-the local qualification gate and is awaiting tag; it is not yet shipped,
-tagged, or published, and hosted CI proof on the exact release commit remains
-required before tagging.
+remaining limitations are addressed. The [v0.9.0 requalification plan](releases/v0.9.0-qualification.md)
+requires hosted evidence on the exact release commit before tagging.
 
 #### Technical Signals
 

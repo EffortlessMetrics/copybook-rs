@@ -130,16 +130,12 @@ fn project(schema: &Schema, selection: &[&str]) -> Schema {
     project_schema(schema, &selection).unwrap()
 }
 
-/// The copybook parser rejects additional storage after a table with a
-/// variable count. The public layout API also accepts programmatic schemas
-/// (see core's dialect_d1_tests), so exercise both boundaries.
+/// An ODO must end its own level-01 record. A following record is independent.
 fn combined_layout(records: [&str; 2], dialect: Dialect) -> anyhow::Result<Schema> {
-    let mut schema = Schema::new();
-    for record in records {
-        schema.fields.extend(parse_copybook(record)?.fields);
-    }
-    copybook_core::layout::resolve_layout(&mut schema, dialect)?;
-    Ok(schema)
+    Ok(parse_copybook_with_options(
+        &records.join("\n"),
+        &ParseOptions::new().with_dialect(dialect),
+    )?)
 }
 
 const NAMESAKES: [&str; 2] = [
@@ -148,11 +144,7 @@ const NAMESAKES: [&str; 2] = [
 ];
 
 #[test]
-fn dialect_applies_to_every_table_in_a_programmatic_layout() -> anyhow::Result<()> {
-    let Err(error) = parse_copybook(&NAMESAKES.join("\n")) else {
-        anyhow::bail!("parser accepted storage after the first ODO table");
-    };
-    anyhow::ensure!(error.code == ErrorCode::CBKP021_ODO_NOT_TAIL);
+fn dialect_applies_to_every_table_in_separate_records() -> anyhow::Result<()> {
     let strict = options(RecordFormat::Fixed).with_strict_mode(true);
     let schema = combined_layout(NAMESAKES, Dialect::ZeroTolerant)?;
     decode(&schema, b"0xyz0ZZ", &strict)?;

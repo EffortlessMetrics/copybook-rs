@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use super::{SequenceRing, SequenceRingStats, SequencedRecord};
 use crossbeam_channel::{Sender, bounded};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::thread;
 use tracing::{debug, warn};
@@ -20,6 +21,8 @@ use super::ScratchBuffers;
 /// - **Bounded memory** - Fixed channel capacity prevents unbounded buffering
 /// - **Worker-local buffers** - Each worker has dedicated scratch buffers
 /// - **Automatic cleanup** - Workers terminated gracefully on shutdown
+/// - **Panic containment** - A panic in the processing function fails the one
+///   record it hit, in order, and is reported again by [`WorkerPool::shutdown`]
 ///
 /// # Architecture
 ///
@@ -110,10 +113,11 @@ use super::ScratchBuffers;
 pub struct WorkerPool<Input, Output> {
     /// Input channel for work items
     input_sender: Sender<SequencedRecord<Input>>,
-    /// Output sequence ring for ordered results
-    output_ring: SequenceRing<Output>,
-    /// Worker thread handles
-    worker_handles: Vec<thread::JoinHandle<()>>,
+    /// Output sequence ring for ordered results (`None` marks a record whose
+    /// processing panicked, so its sequence slot is still filled)
+    output_ring: SequenceRing<Option<Output>>,
+    /// Worker thread handles, each yielding its count of panicked records
+    worker_handles: Vec<thread::JoinHandle<usize>>,
     /// Next sequence ID to assign
     next_input_sequence: u64,
 }
@@ -128,7 +132,7 @@ where
     /// # Arguments
     /// * `num_workers` - Number of worker threads
     /// * `channel_capacity` - Maximum records in flight
-    /// * `max_window_size` - Maximum reordering window
+    /// * `max_window_size` - Expected reordering window (see [`SequenceRing::new`])
     /// * `worker_fn` - Function to process each record
     #[inline]
     #[must_use]
@@ -156,6 +160,7 @@ where
 
             let handle = thread::spawn(move || {
                 let mut scratch_buffers = ScratchBuffers::new();
+                let mut panicked_records = 0_usize;
                 debug!("Worker {} started", worker_id);
 
                 while let Ok(sequenced_input) = input_receiver.recv() {
@@ -167,8 +172,17 @@ where
                     // Clear scratch buffers for reuse
                     scratch_buffers.clear();
 
-                    // Process the record
-                    let output = worker_fn(input, &mut scratch_buffers);
+                    // Process the record. Every accepted sequence ID must reach
+                    // the ring, or the ordered receiver would wait forever for
+                    // the gap. The scratch buffers are cleared before reuse, so
+                    // no partial state outlives an unwind.
+                    let output =
+                        catch_unwind(AssertUnwindSafe(|| worker_fn(input, &mut scratch_buffers)))
+                            .ok();
+                    if output.is_none() {
+                        panicked_records += 1;
+                        warn!("Worker {worker_id} panicked while processing record {sequence_id}");
+                    }
 
                     // Send result with sequence ID
                     let sequenced_output = SequencedRecord::new(sequence_id, output);
@@ -179,6 +193,7 @@ where
                 }
 
                 debug!("Worker {} finished", worker_id);
+                panicked_records
             });
 
             worker_handles.push(handle);
@@ -210,40 +225,67 @@ where
     /// Receive the next processed result in order.
     ///
     /// # Errors
-    /// Returns an error if the channel is disconnected.
+    /// Returns an error if the channel is disconnected, or if the processing
+    /// function panicked on this record. Later records stay receivable.
     #[inline]
     #[must_use = "Handle the Result or propagate the error"]
     pub fn recv_ordered(&mut self) -> Result<Option<Output>, crossbeam_channel::RecvError> {
-        self.output_ring.recv_ordered()
+        match self.output_ring.recv_ordered()? {
+            Some(None) => Err(crossbeam_channel::RecvError),
+            Some(output) => Ok(output),
+            None => Ok(None),
+        }
     }
 
     /// Try to receive the next processed result without blocking.
     ///
     /// # Errors
-    /// Returns an error if the channel is disconnected or would block.
+    /// Returns `Empty` if receiving would block, and `Disconnected` if the
+    /// channel is disconnected or the processing function panicked on this
+    /// record.
     #[inline]
     #[must_use = "Handle the Result or propagate the error"]
     pub fn try_recv_ordered(&mut self) -> Result<Option<Output>, crossbeam_channel::TryRecvError> {
-        self.output_ring.try_recv_ordered()
+        match self.output_ring.try_recv_ordered()? {
+            Some(None) => Err(crossbeam_channel::TryRecvError::Disconnected),
+            Some(output) => Ok(output),
+            None => Ok(None),
+        }
     }
 
     /// Close the input channel and wait for all workers to finish.
     ///
+    /// Submitted records are still processed; results not yet received are
+    /// discarded.
+    ///
     /// # Errors
-    /// Returns an error if any worker thread panicked.
+    /// Returns an error if the processing function panicked on any record.
     #[inline]
     #[must_use = "Handle the Result or propagate the error"]
     pub fn shutdown(self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // Close input channel
         drop(self.input_sender);
 
-        // Wait for all workers to finish
+        // Discard unread results until every worker is done: a worker blocked
+        // on a full output channel could never be joined.
+        self.output_ring.drain();
+
+        let mut panicked_records = 0_usize;
         for (i, handle) in self.worker_handles.into_iter().enumerate() {
-            if let Err(e) = handle.join() {
-                warn!("Worker {} panicked: {:?}", i, e);
+            match handle.join() {
+                Ok(count) => panicked_records += count,
+                Err(e) => {
+                    warn!("Worker {} panicked: {:?}", i, e);
+                    panicked_records += 1;
+                }
             }
         }
 
+        if panicked_records > 0 {
+            return Err(
+                format!("worker panicked while processing {panicked_records} record(s)").into(),
+            );
+        }
         Ok(())
     }
 

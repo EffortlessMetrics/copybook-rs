@@ -306,8 +306,11 @@ fn test_error_encoding_negative_to_unsigned() {
 
     let result = encode_packed_decimal("-123", 3, 0, false);
 
-    // Unsigned encoding currently normalizes negative textual input.
-    assert!(result.is_ok());
+    // An unsigned field cannot store the sign, so dropping it would corrupt data.
+    assert_eq!(
+        result.unwrap_err().code,
+        copybook_core::ErrorCode::CBKE501_JSON_TYPE_MISMATCH
+    );
 }
 
 #[test]

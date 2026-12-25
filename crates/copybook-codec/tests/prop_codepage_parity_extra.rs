@@ -15,7 +15,7 @@ const CODEPAGES: &[Codepage] = &[
 ];
 
 proptest! {
-    // EBCDIC codepages with preferred-zero policy should round-trip digits; zero may normalize sign.
+    // EBCDIC codepages with preferred-zero policy must round-trip digit and sign.
     #[test]
     fn prop_ebcdic_overpunch_parity_extra(d in 0u8..=9, neg in any::<bool>()) {
         for &codepage in CODEPAGES {
@@ -25,11 +25,7 @@ proptest! {
                 .expect("decode");
 
             prop_assert_eq!(round_digit, d);
-            if d == 0 {
-                prop_assert!(round_neg == neg || !round_neg);
-            } else {
-                prop_assert_eq!(round_neg, neg);
-            }
+            prop_assert_eq!(round_neg, neg);
         }
     }
 }

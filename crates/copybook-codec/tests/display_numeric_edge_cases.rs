@@ -590,19 +590,13 @@ fn test_encode_overflow_signed() {
 }
 
 #[test]
-fn test_encode_negative_in_unsigned_field_coerced() {
+fn test_encode_negative_in_unsigned_field_rejected() {
     let schema = schema_for("PIC 9(5)");
-    // Unsigned fields encode the absolute value when given a negative
+    // Unsigned fields cannot store the sign, so the value must not be encoded
     let json_in = json!({"FLD": "-1"});
-    let result = encode_record(&schema, &json_in, &ascii_encode_opts());
-    // Codec may accept or reject; verify consistent behavior
-    if let Ok(encoded) = result {
-        let decoded = decode_record(&schema, &encoded, &ascii_decode_opts()).unwrap();
-        // Unsigned field cannot represent negative values
-        let val = decoded["FLD"].as_str().unwrap();
-        assert!(
-            !val.starts_with('-'),
-            "unsigned field should not decode as negative"
-        );
-    }
+    let error = encode_record(&schema, &json_in, &ascii_encode_opts()).unwrap_err();
+    assert_eq!(
+        error.code,
+        copybook_core::ErrorCode::CBKE501_JSON_TYPE_MISMATCH
+    );
 }

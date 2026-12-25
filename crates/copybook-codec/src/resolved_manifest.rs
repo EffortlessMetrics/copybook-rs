@@ -45,6 +45,7 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 use copybook_core::dialect::Dialect;
@@ -286,7 +287,9 @@ pub struct ManifestOccurs {
     pub kind: String,
     /// Fixed repetition count, or the ODO maximum.
     pub count: u32,
-    /// Minimum repetitions (equals `count` for fixed tables).
+    /// Minimum repetitions (equals `count` for fixed tables). The tail ODO
+    /// table records the minimum in effect under the manifest's dialect;
+    /// every other ODO table records the declared one.
     pub min_count: u32,
     /// ODO counter field path (`None` for fixed tables).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -315,11 +318,13 @@ pub struct ManifestOdoDetail {
     pub path: String,
     /// Path of the counter field.
     pub counter_path: String,
-    /// Minimum occurrence count.
+    /// Minimum occurrence count: for the tail table the one in effect under
+    /// the manifest's dialect, otherwise the declared one.
     pub min_count: u32,
     /// Maximum occurrence count.
     pub max_count: u32,
-    /// Whether the ODO clause trails the array (tail form).
+    /// Whether this is the record's tail table: the ODO table at the highest
+    /// offset.
     pub is_tail: bool,
 }
 
@@ -414,7 +419,8 @@ pub struct ResolvedManifest {
     pub schema_fingerprint: String,
     /// Flattened layout fields with physical bounds.
     pub fields: Vec<ManifestField>,
-    /// Maximum field end offset across the flattened layout, in bytes.
+    /// Maximum storage end across the flattened layout, in bytes, with every
+    /// repetition of a table counted (the maximum for ODO tables).
     pub record_len: u32,
     /// Static minimum record extent in bytes (`None` for variable layouts:
     /// any ODO makes the floor counter-dependent). Fixed layouts report the
@@ -463,18 +469,28 @@ impl ResolvedManifest {
 
         let mut flat = FlatLayout::default();
         flatten_fields(&inputs.schema.fields, 0, &mut flat)?;
-        if let Some(tail) = &inputs.schema.tail_odo {
-            flat.odos.push(ManifestOdoDetail {
-                path: tail.array_path.clone(),
-                counter_path: tail.counter_path.clone(),
-                min_count: tail.min_count,
-                max_count: tail.max_count,
-                is_tail: true,
-            });
-            flat.feature_ids.push(FeatureId::OccursDepending);
+        // Layout resolution elects the table at the highest offset as the
+        // tail, records its bare name, and applies the dialect to its minimum.
+        // Mark that table's own row, so each table appears exactly once, and
+        // carry the effective minimum on both the row and the field. Rows
+        // follow the ODO fields in order.
+        if let Some(tail) = &inputs.schema.tail_odo
+            && let Some((field, row)) = flat
+                .fields
+                .iter_mut()
+                .filter(|field| is_odo(field))
+                .zip(&mut flat.odos)
+                .filter(|(field, _)| short_name(&field.path) == short_name(&tail.array_path))
+                .max_by_key(|(field, _)| field.offset)
+        {
+            row.is_tail = true;
+            row.min_count = tail.min_count;
+            if let Some(occurs) = &mut field.occurs {
+                occurs.min_count = tail.min_count;
+            }
         }
         let support = support_entries(&flat.feature_ids);
-        let record_len = flat.fields.iter().map(|field| field.end).max().unwrap_or(0);
+        let record_len = flat.fields.iter().map(storage_end).max().unwrap_or(0);
         // ODO makes the extent counter-dependent: only fixed layouts (no ODO
         // anywhere, including tail ODO) admit a static minimum.
         let record_len_min = if flat.odos.is_empty() {
@@ -863,64 +879,98 @@ fn schema_fingerprint(schema: &Schema) -> String {
     hex::encode(digest)
 }
 
+/// Whether a field is an OCCURS DEPENDING ON table.
+pub(crate) fn is_odo(field: &ManifestField) -> bool {
+    field
+        .occurs
+        .as_ref()
+        .is_some_and(|occurs| occurs.kind == "odo")
+}
+
+/// Storage end of one field with every repetition counted.
+///
+/// [`ManifestField::end`] covers a single occurrence, which is the whole
+/// extent only when an enclosing group carries the repetition in its length.
+fn storage_end(field: &ManifestField) -> u32 {
+    let repetitions = field.occurs.as_ref().map_or(1, |occurs| occurs.count);
+    field
+        .offset
+        .saturating_add(field.len.saturating_mul(repetitions))
+}
+
+/// Final dotted segment of a path.
+pub(crate) fn short_name(path: &str) -> &str {
+    path.rsplit('.').next().unwrap_or(path)
+}
+
+/// Structural parent of every flattened field, by index.
+///
+/// Paths alone cannot identify a parent: sibling `FILLER` groups share one.
+/// The list is depth-first, so only descendants separate a field from its
+/// parent, and a descendant's path is always longer than its ancestor's.
+/// The nearest preceding entry holding the parent path is therefore the
+/// parent itself.
+pub(crate) fn parent_indices(fields: &[ManifestField]) -> Vec<Option<usize>> {
+    let mut nearest: HashMap<&str, usize> = HashMap::with_capacity(fields.len());
+    fields
+        .iter()
+        .enumerate()
+        .map(|(index, field)| {
+            let parent = field
+                .path
+                .rsplit_once('.')
+                .and_then(|(parent, _)| nearest.get(parent).copied());
+            nearest.insert(&field.path, index);
+            parent
+        })
+        .collect()
+}
+
 /// Qualify REDEFINES targets to ultimate storage owners and group the views.
 ///
 /// The parser records the clause's target spelling (usually unqualified),
-/// while manifest relations must join to field paths: each target resolves
-/// against the redefiner's parent scope, then chases redefinition chains to
-/// the ultimate owner. The rewrite lands on the fields themselves, so
-/// [`ManifestField::redefines`] always holds a joinable path. Groups sort by
-/// storage path; each group's views list the owner first, then redefining
-/// views in layout order. An unresolvable target keeps its raw spelling: such
-/// schemas fail layout resolution, so generation never emits them.
+/// while manifest relations must join to field paths: each target resolves to
+/// the nearest preceding sibling of that name, then chases redefinition
+/// chains to the ultimate owner. Fields resolve by index, so sibling
+/// `FILLER` views keep their own owners. The rewrite lands on the fields
+/// themselves, so [`ManifestField::redefines`] always holds a joinable path.
+/// Groups sort by storage path; each group's views list the owner first, then
+/// redefining views in layout order. An unresolvable target keeps its raw
+/// spelling and joins no group: such schemas fail layout resolution, so
+/// generation never emits them.
 fn resolve_redefines(fields: &mut [ManifestField]) -> Vec<ManifestStorageGroup> {
-    use std::collections::{BTreeMap, BTreeSet};
-    let paths: BTreeSet<&str> = fields.iter().map(|field| field.path.as_str()).collect();
-    let qualify = |redefiner: &str, target: &str| -> String {
-        if target.contains('.') {
-            return target.to_owned();
-        }
-        match redefiner.rfind('.') {
-            Some(dot) => {
-                let candidate = format!("{}.{}", &redefiner[..dot], target);
-                if paths.contains(candidate.as_str()) {
-                    candidate
-                } else {
-                    target.to_owned()
-                }
-            }
-            None => target.to_owned(),
-        }
-    };
-    let mut owners: BTreeMap<String, String> = BTreeMap::new();
-    for field in fields.iter() {
-        if let Some(target) = field.redefines.as_deref() {
-            owners.insert(field.path.clone(), qualify(&field.path, target));
-        }
+    let parents = parent_indices(fields);
+    // Owners always precede their views, so one forward pass sees every
+    // chain link (C REDEFINES B, B REDEFINES A) already resolved.
+    let mut owners: Vec<Option<usize>> = Vec::with_capacity(fields.len());
+    for (index, field) in fields.iter().enumerate() {
+        let owner = field.redefines.as_deref().and_then(|target| {
+            let named = |candidate: &usize| {
+                let path = &fields[*candidate].path;
+                path == target || short_name(path) == target
+            };
+            (0..index)
+                .rev()
+                .filter(|candidate| parents[*candidate] == parents[index])
+                .find(named)
+                // The layout also accepts a target outside the sibling scope.
+                .or_else(|| (0..index).rev().find(named))
+        });
+        owners.push(owner.map(|direct| owners[direct].unwrap_or(direct)));
     }
-    // Chase chains (C REDEFINES B, B REDEFINES A) to the ultimate owner,
-    // bounded by the field count so a cycle cannot hang generation.
-    let ultimate = |start: &str| -> String {
-        let mut current = start.to_owned();
-        for _ in 0..owners.len().saturating_add(1) {
-            match owners.get(&current) {
-                Some(next) => current = next.clone(),
-                None => break,
-            }
-        }
-        current
-    };
-    let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for field in fields.iter_mut() {
-        if field.redefines.is_some() {
-            let owner = ultimate(&owners[&field.path]);
-            field.redefines = Some(owner.clone());
-            groups.entry(owner).or_default().push(field.path.clone());
-        }
+    let mut groups: BTreeMap<(String, usize), Vec<String>> = BTreeMap::new();
+    for (index, owner) in owners.into_iter().enumerate() {
+        let Some(owner) = owner else { continue };
+        let storage = fields[owner].path.clone();
+        fields[index].redefines = Some(storage.clone());
+        groups
+            .entry((storage, owner))
+            .or_default()
+            .push(fields[index].path.clone());
     }
     groups
         .into_iter()
-        .map(|(storage, redefiners)| {
+        .map(|((storage, _), redefiners)| {
             let mut views = Vec::with_capacity(redefiners.len() + 1);
             views.push(storage.clone());
             views.extend(redefiners);

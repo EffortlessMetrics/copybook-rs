@@ -348,14 +348,14 @@ impl SmallDecimal {
         }
     }
 
-    /// Extract sign information from the numeric string
+    /// Extract the single optional leading sign from the numeric string
     ///
     /// Returns (`is_negative`, `numeric_part_without_sign`).
     fn extract_sign(s: &str) -> (bool, &str) {
         if let Some(without_minus) = s.strip_prefix('-') {
             (true, without_minus)
         } else {
-            (false, s)
+            (false, s.strip_prefix('+').unwrap_or(s))
         }
     }
 
@@ -432,14 +432,20 @@ impl SmallDecimal {
         Ok(result)
     }
 
-    /// Parse a string component as an integer with error handling
+    /// Parse an unsigned digit string as an integer with error handling
+    ///
+    /// `i64::from_str` would accept another sign here, so `--5` or `1.-5`
+    /// has to be rejected explicitly.
     fn parse_integer_component(s: &str) -> Result<i64> {
-        s.parse().map_err(|_| {
-            Error::new(
-                ErrorCode::CBKE501_JSON_TYPE_MISMATCH,
-                format!("Invalid numeric component: '{s}'"),
-            )
-        })
+        s.parse()
+            .ok()
+            .filter(|_| s.bytes().all(|byte| byte.is_ascii_digit()))
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::CBKE501_JSON_TYPE_MISMATCH,
+                    format!("Invalid numeric component: '{s}'"),
+                )
+            })
     }
 
     /// Combine integer and fractional parts into a scaled value

@@ -562,7 +562,7 @@ Found: number
 ```
 
 #### CBKE505_SCALE_MISMATCH
-**Description**: Decimal scale mismatch during packed or zoned field encoding. The JSON fraction must match the field scale exactly and bare non-zero integers are only valid at scale 0; bare `"0"` (including `"-0"`) is accepted at any in-range scale, including negative scales. Edited-numeric encoding pads or truncates fractional digits instead and does not return this error.
+**Description**: Decimal scale mismatch during packed, zoned or edited-numeric field encoding. For packed and zoned fields, the JSON fraction must match the field scale exactly and bare non-zero integers are only valid at scale 0; bare `"0"` (including `"-0"`) is accepted at any in-range scale, including negative scales. Edited-numeric encoding pads missing decimals and accepts excess zeros, but returns this error for non-zero decimals beyond the picture's scale.
 **Severity**: Fatal
 **Context**: Field path, PIC scale, provided value scale
 **Resolution**: Round or reformat the JSON value to match the field's implied decimal scale (V position).
@@ -574,7 +574,7 @@ Value: "123.456" has scale 3, field allows scale 2
 ```
 
 #### CBKE510_NUMERIC_OVERFLOW
-**Description**: Numeric value exceeds the field's digit capacity during encoding. Also returned by packed or zoned decimal parsing/encoding when the decimal scale magnitude exceeds the supported precision (`|scale| > 18`, since `10^18 < i64::MAX < 10^19`) or when a whole-value/padding scale multiplication would overflow the `i64` mantissa. All power-of-ten steps use checked arithmetic; edited-numeric encoding pads or truncates fractional digits and does not return this error.
+**Description**: Numeric value exceeds the field's digit capacity during encoding. Also returned by packed or zoned decimal parsing/encoding when the decimal scale magnitude exceeds the supported precision (`|scale| > 18`, since `10^18 < i64::MAX < 10^19`) or when a whole-value/padding scale multiplication would overflow the `i64` mantissa. All power-of-ten steps use checked arithmetic; edited-numeric encoding does not return this error and reports a value too long for the picture as `CBKD421_EDITED_PIC_INVALID_FORMAT`.
 **Severity**: Fatal
 **Context**: Field path, digit capacity, provided value
 **Resolution**: Reduce the value or widen the PIC clause digit count. For scale-magnitude failures, keep `|scale| <= 18` (see `docs/migration/0.9.md`).

@@ -924,7 +924,9 @@ fn process_array_field(
                 total_array_size,
                 data.len().saturating_sub(array_start)
             ),
-        ));
+        )
+        .with_field(field.path.clone())
+        .with_offset(first_missing_element_offset(field, data.len())));
     }
 
     // Collect this array's metadata separately so its final collision-aware
@@ -978,7 +980,12 @@ fn process_array_field(
                     options,
                     scratch_buffers,
                 )
-                .map_err(|error| add_zoned_overflow_context(error, field, record_index))?;
+                .map_err(|error| {
+                    // Anchor the failure to this element, not to the array start.
+                    add_zoned_overflow_context(error, field, record_index)
+                        .with_field(field.path.clone())
+                        .with_offset(element_start as u64)
+                })?;
                 if options.preserve_zoned_encoding {
                     collect_array_zoned_encoding_info(field, element_data, options, encoding_acc);
                 }
@@ -1042,9 +1049,11 @@ fn process_array_field_with_scratch(
                 count,
                 array_start,
                 total_array_size,
-                data.len() - array_start
+                data.len().saturating_sub(array_start)
             ),
-        ));
+        )
+        .with_field(field.path.clone())
+        .with_offset(first_missing_element_offset(field, data.len())));
     }
 
     let array_metadata_start = encoding_acc.len();
@@ -1117,7 +1126,20 @@ fn process_array_field_with_scratch(
     Ok(())
 }
 
+<<<<<<< HEAD
 /// Scratch buffers of either decode traversal, for reading ODO counters
+=======
+/// Record-relative offset of the first array element that a payload of
+/// `available` bytes does not hold in full.
+fn first_missing_element_offset(field: &copybook_core::Field, available: usize) -> u64 {
+    let start = u64::from(field.offset);
+    let present = (available as u64).saturating_sub(start);
+    let partial = present.checked_rem(u64::from(field.len)).unwrap_or(0);
+    start + present - partial
+}
+
+/// Scratch storage available while an array's element count is resolved
+>>>>>>> fix/090-codec-aux
 enum ArrayScratch<'a> {
     Optional(&'a mut Option<crate::memory::ScratchBuffers>),
     Direct(&'a mut crate::memory::ScratchBuffers),
@@ -1147,16 +1169,30 @@ fn resolve_array_count(
                 }
                 ArrayScratch::Direct(value) => value,
             };
+<<<<<<< HEAD
             let counter_field =
                 find_counter_field(counter_path, &field.path, siblings, &schema.fields)?;
             let counter_value = read_counter_field(
                 counter_field,
                 counter_path,
+=======
+            let counter_field = find_field_by_path(all_fields, counter_path)?;
+            // An unusable counter is the counter's fault, so the error names
+            // it rather than the array whose length it was meant to give.
+            let counter_value = read_counter_field(
+                counter_path,
+                counter_field,
+>>>>>>> fix/090-codec-aux
                 data,
                 options,
                 scratch,
                 record_index,
+<<<<<<< HEAD
             )?;
+=======
+            )
+            .map_err(|error| with_field_identity(error, counter_field))?;
+>>>>>>> fix/090-codec-aux
             let validation_context = crate::odo_redefines::OdoValidationContext {
                 field_path: field.path.clone(),
                 counter_path: counter_path.clone(),
@@ -1185,6 +1221,7 @@ fn resolve_array_count(
     }
 }
 
+<<<<<<< HEAD
 /// Whether `array` is the ODO array that `tail` describes.
 ///
 /// `tail` records a bare name, which arrays of several records can share. The
@@ -1236,11 +1273,21 @@ fn find_counter_field<'a>(
 fn read_counter_field(
     counter_field: &copybook_core::Field,
     counter_path: &str,
+=======
+/// Read the value of a counter field for ODO arrays
+fn read_counter_field(
+    counter_path: &str,
+    counter_field: &copybook_core::Field,
+>>>>>>> fix/090-codec-aux
     data: &[u8],
     options: &DecodeOptions,
     scratch: &mut crate::memory::ScratchBuffers,
     record_index: u64,
 ) -> Result<u32> {
+<<<<<<< HEAD
+=======
+    // Read the counter field value
+>>>>>>> fix/090-codec-aux
     let field_start = counter_field.offset as usize;
     let field_end = field_start + counter_field.len as usize;
 
@@ -2403,6 +2450,7 @@ fn validate_redefines_views(
     Ok(())
 }
 
+<<<<<<< HEAD
 fn contains_redefines(field: &copybook_core::Field) -> bool {
     field.redefines_of.is_some() || field.children.iter().any(contains_redefines)
 }
@@ -2432,6 +2480,22 @@ fn redefines_clusters(fields: &[copybook_core::Field]) -> Vec<Vec<&copybook_core
         clusters.push(owner.into_iter().chain([view]).collect());
     }
     clusters
+=======
+/// Whether the schema still holds its tail ODO array.
+///
+/// A projection can leave the array out while the schema keeps recording that
+/// the layout ends in one; there is then no array to validate.
+fn holds_tail_odo_array(schema: &Schema, tail_odo: &copybook_core::TailODO) -> bool {
+    let array_name = tail_odo
+        .array_path
+        .rsplit('.')
+        .next()
+        .unwrap_or(&tail_odo.array_path);
+    schema.all_fields().into_iter().any(|field| {
+        matches!(field.occurs, Some(copybook_core::Occurs::ODO { .. }))
+            && field.name.eq_ignore_ascii_case(array_name)
+    })
+>>>>>>> fix/090-codec-aux
 }
 
 /// Validate ODO encoding constraints for direct `lib_api` encoding.
@@ -2444,6 +2508,26 @@ fn validate_lib_api_odo_encoding(
         return Ok(());
     };
 
+<<<<<<< HEAD
+=======
+    if !holds_tail_odo_array(schema, tail_odo) {
+        return Ok(());
+    }
+
+    let fields_value = json_value.get("fields").unwrap_or(json_value);
+
+    let has_wrapper = json_value.get("fields").is_some();
+    if !fields_value.is_object() {
+        if has_wrapper {
+            return Err(Error::new(
+                ErrorCode::CBKE501_JSON_TYPE_MISMATCH,
+                "`fields` must be a JSON object",
+            ));
+        }
+        return Ok(());
+    }
+
+>>>>>>> fix/090-codec-aux
     let array_field =
         crate::odo_redefines::find_field_by_path_or_unique_name(schema, &tail_odo.array_path)
             .ok_or_else(|| {
@@ -4536,19 +4620,11 @@ fn process_rdw_records<R: Read, W: Write>(
             increment_warning_counter();
         }
 
-        // The fixed-length underflow guard only applies to genuinely
-        // fixed-length schemas. For variable-length records driven by a tail
-        // OCCURS DEPENDING ON, `lrecl_fixed` holds the *maximum* allocation
-        // (base prefix + max occurrences), so a valid record shorter than that
-        // maximum must not be rejected here. The ODO-aware record decoder below
-        // resolves the actual length from the counter and still raises
-        // `CBKD301_RECORD_TOO_SHORT` when the payload is genuinely too short.
-        if let Some(schema_lrecl) = schema.lrecl_fixed
-            && schema.tail_odo.is_none()
-            && rdw_record.payload.len() < schema_lrecl as usize
-        {
-            let error = rdw_underflow_error(schema_lrecl, rdw_record.payload.len());
-
+        if let Err(error) = crate::file::rdw::validate_payload_length(
+            schema,
+            record_index,
+            rdw_record.payload.len(),
+        ) {
             summary.note_failure(record_index, &error);
             telemetry::record_error(error.family_prefix());
             if options.strict_mode {
@@ -4615,17 +4691,9 @@ fn process_vb_records<R: Read, W: Write>(
             increment_warning_counter();
         }
 
-        // Same fixed-length underflow guard as the RDW path: it only applies
-        // to genuinely fixed-length schemas. For variable-length records
-        // driven by a tail OCCURS DEPENDING ON, `lrecl_fixed` holds the
-        // *maximum* allocation, so a valid record shorter than that maximum
-        // must not be rejected here.
-        if let Some(schema_lrecl) = schema.lrecl_fixed
-            && schema.tail_odo.is_none()
-            && vb_record.payload.len() < schema_lrecl as usize
+        if let Err(error) =
+            crate::file::rdw::validate_payload_length(schema, record_index, vb_record.payload.len())
         {
-            let error = rdw_underflow_error(schema_lrecl, vb_record.payload.len());
-
             summary.note_failure(record_index, &error);
             telemetry::record_error(error.family_prefix());
             if options.strict_mode {
@@ -4722,12 +4790,9 @@ fn process_vb_records_parallel<R: Read, W: Write>(
             increment_warning_counter();
         }
 
-        if let Some(schema_lrecl) = schema.lrecl_fixed
-            && schema.tail_odo.is_none()
-            && vb_record.payload.len() < schema_lrecl as usize
+        if let Err(error) =
+            crate::file::rdw::validate_payload_length(schema, record_index, vb_record.payload.len())
         {
-            let error = rdw_underflow_error(schema_lrecl, vb_record.payload.len());
-
             summary.note_failure(record_index, &error);
             telemetry::record_error(error.family_prefix());
             if options.strict_mode {
@@ -4791,13 +4856,6 @@ fn process_vb_records_parallel<R: Read, W: Write>(
     })
 }
 
-fn rdw_underflow_error(schema_lrecl: u32, payload_len: usize) -> Error {
-    Error::new(
-        ErrorCode::CBKF221_RDW_UNDERFLOW,
-        format!("RDW payload too short: {payload_len} bytes, schema requires {schema_lrecl} bytes"),
-    )
-}
-
 fn rdw_raw_data(
     record: &crate::record::RDWRecord,
     raw_mode: crate::options::RawMode,
@@ -4858,12 +4916,11 @@ fn process_rdw_records_parallel<R: Read, W: Write>(
             increment_warning_counter();
         }
 
-        if let Some(schema_lrecl) = schema.lrecl_fixed
-            && schema.tail_odo.is_none()
-            && rdw_record.payload.len() < schema_lrecl as usize
-        {
-            let error = rdw_underflow_error(schema_lrecl, rdw_record.payload.len());
-
+        if let Err(error) = crate::file::rdw::validate_payload_length(
+            schema,
+            record_index,
+            rdw_record.payload.len(),
+        ) {
             summary.note_failure(record_index, &error);
             telemetry::record_error(error.family_prefix());
             if options.strict_mode {

@@ -140,7 +140,8 @@ impl<T> SequenceRing<T> {
     /// # Arguments
     ///
     /// * `channel_capacity` - Maximum number of records in flight between workers and consumer
-    /// * `max_window_size` - Maximum buffered out-of-order records (warning threshold)
+    /// * `max_window_size` - Maximum buffered out-of-order records
+    ///   (warning threshold; values below `channel_capacity` warn at the capacity)
     ///
     /// # Tuning Guidelines
     ///
@@ -241,12 +242,14 @@ impl<T> SequenceRing<T> {
                         );
                         self.reorder_buffer.insert(sequence_id, data);
 
-                        // Check reorder buffer size
-                        if self.reorder_buffer.len() > self.max_window_size {
+                        // Up to one channel's worth of early records is
+                        // ordinary scheduling, whatever the window
+                        let limit = self.max_window_size.max(self.channel_capacity);
+                        if self.reorder_buffer.len() > limit {
                             warn!(
                                 "Reorder buffer size ({}) exceeds maximum ({}), potential memory issue",
                                 self.reorder_buffer.len(),
-                                self.max_window_size
+                                limit
                             );
                         }
                     }
@@ -307,6 +310,13 @@ impl<T> SequenceRing<T> {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Discard results until every external sender is gone.
+    pub(super) fn drain(self) {
+        // The ring's own sender would keep the channel open forever.
+        drop(self.sender);
+        for _ in self.receiver {}
     }
 
     /// Get statistics about the sequence ring

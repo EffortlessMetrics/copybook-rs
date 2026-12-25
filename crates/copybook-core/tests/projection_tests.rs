@@ -415,7 +415,7 @@ fn test_projection_tail_odo_preserved() {
 }
 
 #[test]
-fn test_projection_tail_odo_cleared_when_not_selected() {
+fn test_projection_tail_odo_kept_when_array_not_selected() {
     let copybook = r#"
         01  CUSTOMER-RECORD.
             05  CUSTOMER-ID         PIC 9(6).
@@ -431,8 +431,11 @@ fn test_projection_tail_odo_cleared_when_not_selected() {
     let projected =
         project_schema(&schema, &["CUSTOMER-ID".to_string()]).expect("Projection failed");
 
-    // tail_odo should be cleared since ODO array is not included
-    assert!(projected.tail_odo.is_none());
+    // lrecl_fixed stays the maximum length, so the marker that says so must
+    // stay with it, or shorter valid records look truncated.
+    assert_eq!(projected.lrecl_fixed, schema.lrecl_fixed);
+    let tail_odo = projected.tail_odo.expect("tail ODO kept");
+    assert_eq!(tail_odo.array_path, "ORDERS");
 }
 
 #[test]

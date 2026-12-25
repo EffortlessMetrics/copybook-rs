@@ -14,7 +14,9 @@ pub struct Schema {
     pub fields: Vec<Field>,
     /// Fixed record length (LRECL) if applicable
     pub lrecl_fixed: Option<u32>,
-    /// Tail ODO information if present
+    /// Tail ODO information if present. When set, `lrecl_fixed` is the maximum
+    /// record length. A projection keeps it even when the array is not selected,
+    /// so `array_path` may name a field that `fields` does not hold.
     pub tail_odo: Option<TailODO>,
     /// Schema fingerprint for provenance tracking
     pub fingerprint: String,

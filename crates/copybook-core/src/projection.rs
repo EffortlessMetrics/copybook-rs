@@ -121,15 +121,10 @@ pub fn project_schema(schema: &Schema, selections: &[String]) -> Result<Schema> 
     // Step 6: Create new schema with recalculated properties
     let mut projected_schema = Schema::from_fields(projected_fields);
 
-    // Update tail_odo if the ODO array is included
-    if let Some(ref tail_odo) = schema.tail_odo
-        && let Some(array_field) = find_field_by_name_or_path(schema, &tail_odo.array_path)
-        && selected_paths.contains(&array_field.path)
-    {
-        projected_schema.tail_odo = Some(tail_odo.clone());
-    }
-
-    // Preserve the physical record contract regardless of projection contents
+    // Preserve the physical record contract regardless of projection contents.
+    // The two travel together: with a tail ODO, lrecl_fixed is only the maximum
+    // length, and shorter records are valid whether or not the array is selected.
+    projected_schema.tail_odo.clone_from(&schema.tail_odo);
     projected_schema.lrecl_fixed = schema.lrecl_fixed;
 
     // Recalculate fingerprint for the new schema
@@ -584,6 +579,7 @@ mod tests {
 
         let projected = project_schema(&schema, &["CTR".to_string()]).unwrap();
         assert_eq!(projected.lrecl_fixed, Some(32));
-        assert!(projected.tail_odo.is_none());
+        // Without the marker, 32 would read as an exact length, not a maximum.
+        assert_eq!(projected.tail_odo.unwrap().array_path, "ROOT.ITEMS");
     }
 }

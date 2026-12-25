@@ -20,11 +20,10 @@ proptest! {
 
     #[test]
     fn prop_fixed_writer_output_roundtrips_through_reader(
-        lrecl in 1u16..=512u16,
-        payload in vec(any::<u8>(), 0..=512),
+        (lrecl, payload) in (1u16..=512).prop_flat_map(|width| {
+            (Just(width), vec(any::<u8>(), 0..=usize::from(width)))
+        }),
     ) {
-        prop_assume!(payload.len() <= usize::from(lrecl));
-
         let mut encoded = Vec::new();
         let mut writer = FixedRecordWriter::new(&mut encoded, Some(u32::from(lrecl)))
             .expect("writer should build");

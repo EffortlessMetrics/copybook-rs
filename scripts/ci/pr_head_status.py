@@ -14,7 +14,7 @@ Live capture (read-only `gh` commands; re-read the head before assessing):
     gh api --paginate "repos/<owner>/<repo>/commits/$HEAD_SHA/check-runs?per_page=100" \
         > pages.json
     jq -s '[.[].check_runs[]]' pages.json > check-runs.json
-    gh api "repos/<owner>/<repo>/commits/$HEAD_SHA/status" > status.json  # optional
+    gh api "repos/<owner>/<repo>/commits/$HEAD_SHA/status?per_page=100" > status.json  # optional
     # Re-read the head; a changed SHA invalidates the captured evidence:
     HEAD_SHA2=$(gh pr view <PR> --json headRefOid --jq .headRefOid)
     python3 scripts/ci/pr_head_status.py --pr pr.json --check-runs check-runs.json \
@@ -117,6 +117,8 @@ POLICY: list[tuple[str, str, str, str]] = [
      "external secret scanner; informational review metadata"),
     (r"Devin Review", "advisory", "conditional",
      "external review bot; evaluated on merits per AGENTIC_PR_OPERATIONS.md"),
+    (r"status:Devin Review", "advisory", "conditional",
+     "the same review bot via the commit-status API"),
     (r"CodeRabbit", "advisory", "conditional",
      "external review bot; evaluated on merits per AGENTIC_PR_OPERATIONS.md"),
     (r"Graphite / mergeability_check", "advisory", "conditional",
@@ -401,14 +403,25 @@ def main(argv: list[str]) -> int:
               file=sys.stderr)
         return 2
 
-    statuses: list[dict] = []
-    if isinstance(statuses_doc, dict) and isinstance(statuses_doc.get("statuses"), list):
-        statuses = statuses_doc["statuses"]
-
     expected_head = args.expected_head or pr.get("headRefOid")
     if not expected_head:
         print("observation failed: no head SHA available", file=sys.stderr)
         return 2
+
+    statuses: list[dict] = []
+    if args.statuses is not None:
+        if not isinstance(statuses_doc, dict) or statuses_doc.get("sha") != expected_head:
+            print("observation failed: combined status belongs to a different or unknown head",
+                  file=sys.stderr)
+            return 2
+        captured = statuses_doc.get("statuses")
+        if (not isinstance(captured, list)
+                or not all(isinstance(row, dict) for row in captured)
+                or statuses_doc.get("total_count") != len(captured)):
+            print("observation failed: incomplete or malformed combined status capture",
+                  file=sys.stderr)
+            return 2
+        statuses = captured
 
     assessment = assess(pr, check_runs, statuses, expected_head)
     if args.format == "json":

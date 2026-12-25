@@ -194,7 +194,7 @@ class PolicyClosureTest(unittest.TestCase):
         self.assertEqual(result["verdict"], "ready")
 
     def test_external_review_and_mergeability_successes_are_advisory(self):
-        for name in ("CodeRabbit", "Graphite / mergeability_check"):
+        for name in ("Devin Review", "CodeRabbit", "Graphite / mergeability_check"):
             with self.subTest(name=name):
                 rows = [run(n) for n in EXPECTED_SAMPLES] + [run(name)]
                 result = assess(pr_doc(), rows, [], HEAD)
@@ -205,7 +205,7 @@ class PolicyClosureTest(unittest.TestCase):
                                  ("advisory", "conditional"))
 
     def test_external_review_and_mergeability_failures_are_recorded(self):
-        for name in ("CodeRabbit", "Graphite / mergeability_check"):
+        for name in ("Devin Review", "CodeRabbit", "Graphite / mergeability_check"):
             with self.subTest(name=name):
                 rows = [run(n) for n in EXPECTED_SAMPLES] + [
                     run(name, conclusion="failure")]
@@ -215,7 +215,7 @@ class PolicyClosureTest(unittest.TestCase):
                 self.assertNotIn(name, result["required_fail"])
 
     def test_external_review_and_mergeability_pending_are_not_test_gates(self):
-        for name in ("CodeRabbit", "Graphite / mergeability_check"):
+        for name in ("Devin Review", "CodeRabbit", "Graphite / mergeability_check"):
             with self.subTest(name=name):
                 rows = [run(n) for n in EXPECTED_SAMPLES] + [
                     run(name, status="in_progress", conclusion=None, completed=None)]
@@ -258,6 +258,30 @@ class PolicyClosureTest(unittest.TestCase):
         result = assess(pr_doc(), rows, [], HEAD)
         self.assertEqual(result["merge_ref"]["mergeStateStatus"], "UNSTABLE")
         self.assertEqual(result["verdict"], "ready")
+
+    def test_devin_commit_status_is_recorded_as_review_metadata(self):
+        rows = [run(n) for n in EXPECTED_SAMPLES]
+        for state, bucket in (("pending", "pending"), ("success", "pass"),
+                              ("failure", "fail"), ("error", "fail")):
+            with self.subTest(state=state):
+                status = {"context": "Devin Review", "state": state,
+                          "target_url": "https://example.test/review"}
+                result = assess(pr_doc(), rows, [status], HEAD)
+                self.assertEqual(result["verdict"], "ready")
+                check = next(c for c in result["checks"]
+                             if c["name"] == "status:Devin Review")
+                self.assertEqual((check["lane"], check["presence"], check["bucket"]),
+                                 ("advisory", "conditional", bucket))
+                self.assertEqual(check["url"], status["target_url"])
+                self.assertEqual(result["advisory_fail"],
+                                 ["status:Devin Review"] if bucket == "fail" else [])
+
+    def test_similarly_named_review_status_stays_unmapped(self):
+        rows = [run(n) for n in EXPECTED_SAMPLES]
+        status = {"context": "Devin Review Extra", "state": "success"}
+        result = assess(pr_doc(), rows, [status], HEAD)
+        self.assertEqual(result["verdict"], "incomplete")
+        self.assertEqual(result["unmapped"], ["status:Devin Review Extra"])
 
     def test_external_status_rows_fold_in(self):
         rows = [run(n) for n in EXPECTED_SAMPLES]
@@ -308,6 +332,26 @@ class ReadOnlyTest(unittest.TestCase):
 
 
 class CliTest(unittest.TestCase):
+    def test_status_capture_must_be_complete_and_bound_to_pr_head(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pr_path = Path(tmp) / "pr.json"
+            runs_path = Path(tmp) / "runs.json"
+            status_path = Path(tmp) / "status.json"
+            pr_path.write_text(json.dumps(pr_doc()))
+            runs_path.write_text(json.dumps([run(n) for n in EXPECTED_SAMPLES]))
+            args = ["--pr", str(pr_path), "--check-runs", str(runs_path),
+                    "--statuses", str(status_path)]
+            status = {"context": "Devin Review", "state": "success"}
+            complete = {"sha": HEAD, "total_count": 1, "statuses": [status]}
+            for invalid in ({**complete, "sha": OTHER_HEAD}, {**complete, "sha": None},
+                            {**complete, "total_count": 2}, {**complete, "statuses": [None]},
+                            {**complete, "statuses": "bad"}, {}, []):
+                with self.subTest(document=invalid):
+                    status_path.write_text(json.dumps(invalid))
+                    self.assertEqual(main(args), 2)
+            status_path.write_text(json.dumps(complete))
+            self.assertEqual(main(args), 0)
+
     def test_cli_exit_codes(self):
         with tempfile.TemporaryDirectory() as tmp:
             pr_path = Path(tmp) / "pr.json"

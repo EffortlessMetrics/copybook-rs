@@ -57,6 +57,32 @@ impl Parser {
                 self.advance();
                 Ok(())
             }
+            Token::Level(_)
+            | Token::Level66
+            | Token::Level77
+            | Token::Level88
+            | Token::Number(_) => Err(self.error_here(
+                ErrorCode::CBKP001_SYNTAX,
+                format!(
+                    "Unexpected number {token} in the entry for '{}'; is the period before it missing or past column 72?",
+                    field.name
+                ),
+            )),
+            // Level 66 and level 88 entries consist of a single clause. A later
+            // one would be dropped or would give the entry storage.
+            _ if matches!(
+                field.kind,
+                FieldKind::Renames { .. } | FieldKind::Condition { .. }
+            ) =>
+            {
+                Err(self.error_here(
+                    ErrorCode::CBKP001_SYNTAX,
+                    format!(
+                        "Unexpected '{token}' after the level-{} clause of '{}'",
+                        field.level, field.name
+                    ),
+                ))
+            }
             Token::Pic => self.parse_pic_field_clause(field),
             Token::Usage => self.parse_usage_field_clause(field),
             Token::Redefines => self.parse_redefines_field_clause(field),
@@ -79,17 +105,6 @@ impl Parser {
             Token::Comp2 => self.parse_comp2_field_clause(field),
             Token::Binary => self.parse_binary_field_clause(field),
             Token::Identifier(word) => self.parse_word_clause(field, &word),
-            Token::Level(_)
-            | Token::Level66
-            | Token::Level77
-            | Token::Level88
-            | Token::Number(_) => Err(self.error_here(
-                ErrorCode::CBKP001_SYNTAX,
-                format!(
-                    "Unexpected number {token} in the entry for '{}'; is the period before it missing or past column 72?",
-                    field.name
-                ),
-            )),
             _ => Err(self.error_here(
                 ErrorCode::CBKP001_SYNTAX,
                 format!("Unexpected '{token}' in the entry for '{}'", field.name),

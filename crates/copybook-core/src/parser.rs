@@ -460,9 +460,13 @@ impl Parser {
                 continue;
             }
 
+            // Level-77 is an independent item: like a new level-01 record, it
+            // closes every open scope.
+            let scope_level = if field.level == 77 { 1 } else { field.level };
+
             // Pop fields from stack that are at same or higher level (normal fields)
             while let Some(top) = stack.last() {
-                if top.level >= field.level {
+                if top.level >= scope_level {
                     let mut completed_field = pop_or_error(
                         &mut stack,
                         ErrorCode::CBKP001_SYNTAX,
@@ -495,12 +499,6 @@ impl Parser {
         // Pop remaining fields from stack
         while let Some(mut field) = stack.pop() {
             promote_parent_to_group(&mut field)?;
-
-            // Level-77 is an independent item, always goes to result (not under a parent)
-            if field.level == 77 {
-                result.push(field);
-                continue;
-            }
 
             // Add to parent or result
             if let Some(parent) = stack.last_mut() {
@@ -1463,7 +1461,9 @@ impl Parser {
         Ok(())
     }
 
-    /// Parse a qualified name (QNAME): IDENT (OF IDENT)*
+    /// Parse a qualified name (QNAME): `IDENT ((OF | IN) IDENT)*`
+    ///
+    /// `IN` is a synonym of `OF` and is stored as `OF`.
     fn parse_qualified_name(&mut self) -> Result<String> {
         let mut parts = Vec::new();
 
@@ -1481,15 +1481,18 @@ impl Parser {
             }
         }
 
-        // Parse optional "OF IDENT" sequences
+        // Parse optional "OF IDENT" or "IN IDENT" sequences
         loop {
             self.skip_line_breaks();
             match self.current_token() {
                 Some(TokenPos {
                     token: Token::Identifier(name),
                     ..
-                }) if name.eq_ignore_ascii_case("OF") => {
-                    self.advance(); // consume OF
+                }) if ["OF", "IN"]
+                    .iter()
+                    .any(|qualifier| name.eq_ignore_ascii_case(qualifier)) =>
+                {
+                    self.advance(); // consume OF or IN
                     self.skip_line_breaks();
                     match self.current_token().and_then(try_extract_data_name) {
                         Some(n) => {
@@ -1500,7 +1503,7 @@ impl Parser {
                         _ => {
                             return Err(Error::new(
                                 ErrorCode::CBKP001_SYNTAX,
-                                "Expected identifier after OF in qualified name",
+                                "Expected identifier after OF or IN in qualified name",
                             ));
                         }
                     }
@@ -1515,7 +1518,7 @@ impl Parser {
     /// Parse Level-66 RENAMES clause
     ///
     /// Syntax: 66 NAME RENAMES from-field THROUGH|THRU thru-field.
-    /// Field names can be qualified: IDENT (OF IDENT)*
+    /// Field names can be qualified: `IDENT ((OF | IN) IDENT)*`
     fn parse_renames(&mut self, field: &mut Field) -> Result<()> {
         // Expect RENAMES keyword
         match self.current_token() {

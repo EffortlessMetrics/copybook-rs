@@ -26,6 +26,24 @@ impl Parser {
             }
         }
 
+        if level == 88 {
+            self.skip_line_breaks();
+            let has_values = match self.current_token().map(|token_pos| &token_pos.token) {
+                Some(Token::Value) => true,
+                Some(Token::Identifier(word)) => word.eq_ignore_ascii_case("VALUES"),
+                _ => false,
+            };
+            if !has_values {
+                return Err(self.error_here(
+                    ErrorCode::CBKP001_SYNTAX,
+                    format!(
+                        "Level-88 condition '{}' must have a VALUE clause",
+                        field.name
+                    ),
+                ));
+            }
+        }
+
         self.parse_field_clauses_until_period(&mut field)?;
         self.consume_field_period(&field)?;
 

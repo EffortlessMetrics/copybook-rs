@@ -98,10 +98,13 @@ fn test_encode_packed_decimal_unsigned() {
 
 #[test]
 fn test_encode_packed_decimal_unsigned_negative_fails() {
-    // Unsigned encoding normalizes negative textual input.
+    // An unsigned field cannot store the sign, so dropping it would corrupt data.
     let result = encode_packed_decimal("-123", 3, 0, false);
 
-    assert_eq!(result.unwrap(), vec![0x12, 0x3F]);
+    assert_eq!(
+        result.unwrap_err().code,
+        copybook_core::ErrorCode::CBKE501_JSON_TYPE_MISMATCH
+    );
 }
 
 #[test]

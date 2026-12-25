@@ -19,7 +19,7 @@ proptest! {
         prop_assert_eq!(round_neg, neg);
     }
 
-    // CP037 parity: preferred-zero policy normalizes zero sign nibble while preserving non-zero signs.
+    // CP037 parity: preferred-zero policy must round-trip digit and sign.
     #[test]
     fn prop_cp037_overpunch_parity(d in 0u8..=9, neg in any::<bool>()) {
         let byte = encode_overpunch_byte(d, neg, Codepage::CP037, ZeroSignPolicy::Preferred)
@@ -28,10 +28,6 @@ proptest! {
             .expect("decode cp037");
 
         prop_assert_eq!(round_digit, d);
-        if d == 0 {
-            prop_assert!(round_neg == neg || !round_neg);
-        } else {
-            prop_assert_eq!(round_neg, neg);
-        }
+        prop_assert_eq!(round_neg, neg);
     }
 }

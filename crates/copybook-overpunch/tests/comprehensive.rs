@@ -167,12 +167,13 @@ fn zero_negative_ascii() {
 
 #[test]
 fn zero_preferred_policy_ebcdic() {
-    // Preferred zero uses 0xF zone regardless of sign
+    // Preferred zero uses the 0xF zone, but never hides a negative sign:
+    // the 0 digit may end a larger value such as -120
     for cp in ALL_EBCDIC {
         let pos = encode_overpunch_byte(0, false, cp, ZeroSignPolicy::Preferred).unwrap();
         let neg = encode_overpunch_byte(0, true, cp, ZeroSignPolicy::Preferred).unwrap();
         assert_eq!(pos, 0xF0, "{cp:?}: preferred +0 should be 0xF0");
-        assert_eq!(neg, 0xF0, "{cp:?}: preferred -0 should be 0xF0");
+        assert_eq!(neg, 0xD0, "{cp:?}: preferred -0 should be 0xD0");
     }
 }
 

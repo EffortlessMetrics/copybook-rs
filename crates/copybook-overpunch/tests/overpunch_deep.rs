@@ -201,14 +201,14 @@ fn roundtrip_ebcdic_preferred_policy_nonzero_digits() {
 }
 
 #[test]
-fn roundtrip_ebcdic_preferred_zero_always_positive() {
+fn roundtrip_ebcdic_preferred_zero_keeps_sign() {
     for cp in ALL_EBCDIC {
-        for neg in [false, true] {
+        for (neg, byte) in [(false, 0xF0), (true, 0xD0)] {
             let enc = encode_overpunch_byte(0, neg, cp, ZeroSignPolicy::Preferred).unwrap();
-            assert_eq!(enc, 0xF0, "{cp:?}: preferred zero → 0xF0");
+            assert_eq!(enc, byte, "{cp:?}: preferred zero, negative={neg}");
             let (d, n) = decode_overpunch_byte(enc, cp).unwrap();
             assert_eq!(d, 0);
-            assert!(!n, "{cp:?}: preferred zero decodes as positive");
+            assert_eq!(n, neg, "{cp:?}: preferred zero sign");
         }
     }
 }
@@ -371,16 +371,20 @@ fn negative_zero_ebcdic_positive_policy() {
 }
 
 #[test]
-fn preferred_zero_ebcdic_ignores_sign() {
-    // Both positive and negative zero with Preferred policy → 0xF0
+fn preferred_zero_ebcdic_keeps_negative_sign() {
+    // The preferred 0xF zone applies only when there is no sign to lose
     let pos = encode_overpunch_byte(0, false, Codepage::CP037, ZeroSignPolicy::Preferred).unwrap();
     let neg = encode_overpunch_byte(0, true, Codepage::CP037, ZeroSignPolicy::Preferred).unwrap();
     assert_eq!(pos, 0xF0);
-    assert_eq!(neg, 0xF0);
-    // Both decode as positive zero
-    let (d, n) = decode_overpunch_byte(pos, Codepage::CP037).unwrap();
-    assert_eq!(d, 0);
-    assert!(!n);
+    assert_eq!(neg, 0xD0);
+    assert_eq!(
+        decode_overpunch_byte(pos, Codepage::CP037).unwrap(),
+        (0, false)
+    );
+    assert_eq!(
+        decode_overpunch_byte(neg, Codepage::CP037).unwrap(),
+        (0, true)
+    );
 }
 
 #[test]
@@ -498,11 +502,11 @@ fn encode_zone_negative_nonzero() {
 }
 
 #[test]
-fn encode_zone_preferred_zero_is_0xf() {
+fn encode_zone_preferred_zero_keeps_negative_sign() {
     let zone_pos = encode_ebcdic_overpunch_zone(0, false, ZeroSignPolicy::Preferred);
     let zone_neg = encode_ebcdic_overpunch_zone(0, true, ZeroSignPolicy::Preferred);
     assert_eq!(zone_pos, 0xF);
-    assert_eq!(zone_neg, 0xF);
+    assert_eq!(zone_neg, 0xD);
 }
 
 #[test]

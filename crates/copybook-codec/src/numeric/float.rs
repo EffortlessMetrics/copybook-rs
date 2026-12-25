@@ -130,8 +130,12 @@ pub fn decode_float_double_ieee_be(data: &[u8]) -> Result<f64> {
 
 /// Decode a COMP-1 field in IBM hexadecimal floating-point format.
 ///
+/// IBM single precision reaches about 7.2e75, far beyond `f32`. A word whose
+/// value `f32` cannot hold exactly is an error, not infinity or zero.
+///
 /// # Errors
 /// Returns `CBKD301_RECORD_TOO_SHORT` if the data slice has fewer than 4 bytes.
+/// Returns `CBKD101_INVALID_FIELD_TYPE` if the value is outside the `f32` range.
 #[inline]
 #[must_use = "Handle the Result or propagate the error"]
 pub fn decode_float_single_ibm_hex(data: &[u8]) -> Result<f32> {
@@ -146,10 +150,17 @@ pub fn decode_float_single_ibm_hex(data: &[u8]) -> Result<f32> {
         fraction_bits,
         IBM_HEX_SINGLE_FRACTION_BITS,
     );
+    // Both formats carry a 24-bit significand, so narrowing is exact unless the
+    // value overflows, underflows, or lands in the f32 subnormals.
     #[allow(clippy::cast_possible_truncation)]
-    {
-        Ok(value as f32)
+    let narrowed = value as f32;
+    if f64::from(narrowed).to_bits() != value.to_bits() {
+        return Err(Error::new(
+            ErrorCode::CBKD101_INVALID_FIELD_TYPE,
+            "IBM hex COMP-1 value is outside the supported single-precision range",
+        ));
     }
+    Ok(narrowed)
 }
 
 /// Decode a COMP-2 field in IBM hexadecimal floating-point format.

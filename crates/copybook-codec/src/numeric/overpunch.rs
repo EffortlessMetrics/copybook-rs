@@ -19,7 +19,7 @@
 //! - EBCDIC last-digit zone:
 //!   - Positive → `0xC`
 //!   - Negative → `0xD`
-//!   - Preferred-zero policy (EBCDIC) → `0xF` for zero regardless of sign
+//!   - Preferred-zero policy (EBCDIC) → `0xF` for a non-negative zero
 
 use copybook_charset::Codepage;
 use copybook_error::{Error, ErrorCode, Result};
@@ -29,6 +29,10 @@ use std::convert::TryFrom;
 const DEFAULT_PROPTEST_CASE_COUNT: u32 = 512;
 
 /// Policy for the sign zone nibble when the numeric value is exactly zero.
+///
+/// The policy is about the value of the whole field, not its last digit: a
+/// caller encoding a non-zero value that happens to end in 0 (such as `120`)
+/// must pass [`ZeroSignPolicy::Positive`].
 ///
 /// COBOL compilers differ on whether zero is positive (`0xC0`) or unsigned
 /// (`0xF0`). This enum lets callers choose the convention.
@@ -46,7 +50,7 @@ const DEFAULT_PROPTEST_CASE_COUNT: u32 = 512;
 pub enum ZeroSignPolicy {
     /// Use positive sign for zero (C for EBCDIC, '{' for ASCII)
     Positive,
-    /// Use 'F' sign for zero in EBCDIC, positive in ASCII
+    /// Use 'F' sign for non-negative zero in EBCDIC, positive in ASCII
     Preferred,
 }
 
@@ -128,18 +132,18 @@ static ASCII_OVERPUNCH_DECODE: [Option<(u8, bool)>; 256] = {
 
 /// Encode a sign and digit into an EBCDIC overpunch zone byte.
 ///
-/// Returns the zone nibble (high 4 bits) for the given digit and sign.
+/// Returns the zone nibble (high 4 bits) for the given digit and sign. A
+/// negative sign always yields `0xD`, because a single 0 digit may be the end
+/// of a larger negative value.
 #[must_use]
 #[inline]
 pub fn encode_ebcdic_overpunch_zone(digit: u8, is_negative: bool, policy: ZeroSignPolicy) -> u8 {
     debug_assert!(digit <= 9, "Digit must be 0-9");
 
-    if digit == 0 && policy == ZeroSignPolicy::Preferred {
-        return 0xF; // Preferred zone for zero regardless of sign
-    }
-
     if is_negative {
         0xD // EBCDIC negative zone
+    } else if digit == 0 && policy == ZeroSignPolicy::Preferred {
+        0xF // Preferred zone for an unsigned zero
     } else {
         0xC // EBCDIC positive zone
     }
@@ -340,17 +344,8 @@ mod tests {
 
             prop_assert_eq!(decoded_digit, digit);
 
-            let expected_negative = if codepage.is_ebcdic()
-                && policy == ZeroSignPolicy::Preferred
-                && digit == 0
-            {
-                // Preferred-zero policy always decodes as positive regardless of requested sign
-                false
-            } else {
-                is_negative
-            };
-
-            prop_assert_eq!(decoded_negative, expected_negative);
+            // Every policy keeps the requested sign, including on digit 0.
+            prop_assert_eq!(decoded_negative, is_negative);
         }
     }
 
@@ -427,7 +422,7 @@ mod tests {
         let zone_pos = (encoded_pos >> 4) & 0x0F;
         assert_eq!(zone_pos, 0xC);
 
-        // Test preferred policy for zero (should use 0xF regardless of sign)
+        // Test preferred policy for zero (0xF unless a negative sign must be kept)
         let encoded_pref_pos =
             encode_overpunch_byte(0, false, Codepage::CP037, ZeroSignPolicy::Preferred)
                 .expect("Failed to encode zero with preferred policy");
@@ -438,7 +433,7 @@ mod tests {
             encode_overpunch_byte(0, true, Codepage::CP037, ZeroSignPolicy::Preferred)
                 .expect("Failed to encode negative zero with preferred policy");
         let zone_pref_neg = (encoded_pref_neg >> 4) & 0x0F;
-        assert_eq!(zone_pref_neg, 0xF);
+        assert_eq!(zone_pref_neg, 0xD);
     }
 
     #[test]
@@ -770,11 +765,11 @@ mod tests {
             Codepage::CP1140,
         ];
         for cp in ebcdic_codepages {
-            // Preferred zero: both pos and neg zero encode to 0xF0, decode as positive
+            // Preferred zero: unsigned 0xF0, but a negative sign is never dropped
             let enc_pos = encode_overpunch_byte(0, false, cp, ZeroSignPolicy::Preferred).unwrap();
             let enc_neg = encode_overpunch_byte(0, true, cp, ZeroSignPolicy::Preferred).unwrap();
             assert_eq!(enc_pos, 0xF0, "{cp:?} preferred +0");
-            assert_eq!(enc_neg, 0xF0, "{cp:?} preferred -0");
+            assert_eq!(enc_neg, 0xD0, "{cp:?} preferred -0");
 
             let (d_pos, neg_pos) = decode_overpunch_byte(enc_pos, cp).unwrap();
             assert_eq!(d_pos, 0);
@@ -830,13 +825,13 @@ mod tests {
         assert_eq!(d, 0);
         assert!(neg);
 
-        // Preferred zero (either sign) -> zone 0xF, decodes positive
+        // The preferred policy keeps an explicit negative sign too
         let enc =
             encode_overpunch_byte(0, true, Codepage::CP037, ZeroSignPolicy::Preferred).unwrap();
-        assert_eq!(enc, 0xF0);
+        assert_eq!(enc, 0xD0);
         let (d, neg) = decode_overpunch_byte(enc, Codepage::CP037).unwrap();
         assert_eq!(d, 0);
-        assert!(!neg, "preferred zero always decodes as positive");
+        assert!(neg, "preferred policy must not drop a negative sign");
     }
 
     #[test]

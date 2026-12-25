@@ -916,7 +916,9 @@ fn process_array_field(
                 total_array_size,
                 data.len().saturating_sub(array_start)
             ),
-        ));
+        )
+        .with_field(field.path.clone())
+        .with_offset(first_missing_element_offset(field, data.len())));
     }
 
     // Collect this array's metadata separately so its final collision-aware
@@ -1036,9 +1038,11 @@ fn process_array_field_with_scratch(
                 count,
                 array_start,
                 total_array_size,
-                data.len() - array_start
+                data.len().saturating_sub(array_start)
             ),
-        ));
+        )
+        .with_field(field.path.clone())
+        .with_offset(first_missing_element_offset(field, data.len())));
     }
 
     let array_metadata_start = encoding_acc.len();
@@ -1110,7 +1114,16 @@ fn process_array_field_with_scratch(
     Ok(())
 }
 
-/// Find and read the value of a counter field for ODO arrays
+/// Record-relative offset of the first array element that a payload of
+/// `available` bytes does not hold in full.
+fn first_missing_element_offset(field: &copybook_core::Field, available: usize) -> u64 {
+    let start = u64::from(field.offset);
+    let present = (available as u64).saturating_sub(start);
+    let partial = present.checked_rem(u64::from(field.len)).unwrap_or(0);
+    start + present - partial
+}
+
+/// Scratch storage available while an array's element count is resolved
 enum ArrayScratch<'a> {
     Optional(&'a mut Option<crate::memory::ScratchBuffers>),
     Direct(&'a mut crate::memory::ScratchBuffers),
@@ -1138,15 +1151,18 @@ fn resolve_array_count(
                 }
                 ArrayScratch::Direct(value) => value,
             };
-            let counter_value = find_and_read_counter_field(
+            let counter_field = find_field_by_path(all_fields, counter_path)?;
+            // An unusable counter is the counter's fault, so the error names
+            // it rather than the array whose length it was meant to give.
+            let counter_value = read_counter_field(
                 counter_path,
-                all_fields,
+                counter_field,
                 data,
                 options,
                 scratch,
                 record_index,
-            )?;
-            let counter_field = find_field_by_path(all_fields, counter_path)?;
+            )
+            .map_err(|error| with_field_identity(error, counter_field))?;
             let validation_context = crate::odo_redefines::OdoValidationContext {
                 field_path: field.path.clone(),
                 counter_path: counter_path.clone(),
@@ -1169,18 +1185,15 @@ fn resolve_array_count(
     }
 }
 
-/// Find and read the value of a counter field for ODO arrays
-fn find_and_read_counter_field(
+/// Read the value of a counter field for ODO arrays
+fn read_counter_field(
     counter_path: &str,
-    all_fields: &[copybook_core::Field],
+    counter_field: &copybook_core::Field,
     data: &[u8],
     options: &DecodeOptions,
     scratch: &mut crate::memory::ScratchBuffers,
     record_index: u64,
 ) -> Result<u32> {
-    // Find the counter field by path
-    let counter_field = find_field_by_path(all_fields, counter_path)?;
-
     // Read the counter field value
     let field_start = counter_field.offset as usize;
     let field_end = field_start + counter_field.len as usize;
@@ -2177,6 +2190,22 @@ fn validate_lib_api_redefines_encoding(
     Ok(())
 }
 
+/// Whether the schema still holds its tail ODO array.
+///
+/// A projection can leave the array out while the schema keeps recording that
+/// the layout ends in one; there is then no array to validate.
+fn holds_tail_odo_array(schema: &Schema, tail_odo: &copybook_core::TailODO) -> bool {
+    let array_name = tail_odo
+        .array_path
+        .rsplit('.')
+        .next()
+        .unwrap_or(&tail_odo.array_path);
+    schema.all_fields().into_iter().any(|field| {
+        matches!(field.occurs, Some(copybook_core::Occurs::ODO { .. }))
+            && field.name.eq_ignore_ascii_case(array_name)
+    })
+}
+
 /// Validate ODO encoding constraints for direct `lib_api` encoding.
 fn validate_lib_api_odo_encoding(
     schema: &Schema,
@@ -2187,11 +2216,11 @@ fn validate_lib_api_odo_encoding(
         return Ok(());
     };
 
-    let fields_value = if let Some(fields_value) = json_value.get("fields") {
-        fields_value
-    } else {
-        json_value
-    };
+    if !holds_tail_odo_array(schema, tail_odo) {
+        return Ok(());
+    }
+
+    let fields_value = json_value.get("fields").unwrap_or(json_value);
 
     let has_wrapper = json_value.get("fields").is_some();
     if !fields_value.is_object() {

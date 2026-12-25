@@ -14,7 +14,7 @@
 use crate::file::rdw::validate_payload_length;
 use crate::lib_api::decode_record_with_raw_data;
 use crate::{Codepage, DecodeOptions, RecordFormat, RecordIterator};
-use copybook_core::{ErrorCode, FieldKind, Schema};
+use copybook_core::{ErrorCode, Field, FieldKind, Schema};
 use std::io::Read;
 
 /// Records scanned without a target before the search stops scoped.
@@ -358,7 +358,7 @@ fn decode_occurrence(
         .and_then(|path| schema.find_field(path));
     let (field_range, representation) = match field {
         Some(field) => (
-            failing_offset(error).map(|start| (start, field.len)),
+            failing_offset(error, field).map(|start| (start, field.len)),
             representation_for(&field.kind),
         ),
         None => (None, None),
@@ -380,9 +380,15 @@ fn decode_occurrence(
 /// Record-relative start of the failing field, taken from the error rather
 /// than the schema: a field under `OCCURS` has one schema offset but many
 /// occurrences, and only the error knows which one failed.
-fn failing_offset(error: &copybook_core::Error) -> Option<u32> {
-    // An ODO count violation names the array but carries the counter's offset.
-    if error.code() == ErrorCode::CBKS301_ODO_CLIPPED {
+fn failing_offset(error: &copybook_core::Error, field: &Field) -> Option<u32> {
+    // A count violation or a counter that cannot be found names the array,
+    // but no array byte is at fault.
+    if field.occurs.is_some()
+        && matches!(
+            error.code(),
+            ErrorCode::CBKS301_ODO_CLIPPED | ErrorCode::CBKS121_COUNTER_NOT_FOUND
+        )
+    {
         return None;
     }
     let offset = error.context.as_ref()?.byte_offset?;

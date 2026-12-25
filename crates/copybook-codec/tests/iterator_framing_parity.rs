@@ -13,9 +13,10 @@ use copybook_codec::occurrence::{
     Occurrence, OccurrenceAbsence, OccurrenceOptions, OccurrenceOutcome, explain_occurrence,
 };
 use copybook_codec::{
-    Codepage, DecodeOptions, ExecutionPolicy, RecordFormat, RecordIterator, decode_file_to_jsonl,
+    Codepage, DecodeOptions, EncodeOptions, ExecutionPolicy, RecordFormat, RecordIterator,
+    decode_file_to_jsonl, encode_record,
 };
-use copybook_core::{Dialect, Error, ErrorCode, Schema, parse_copybook};
+use copybook_core::{Dialect, Error, ErrorCode, Schema, parse_copybook, project_schema};
 use std::io::Cursor;
 use std::path::Path;
 
@@ -151,6 +152,102 @@ fn tail_odo_record_below_the_maximum_is_still_valid() {
     let items = outcomes(&schema, b"\x00\x03\x00\x001AB", &options(RecordFormat::RDW));
     assert_eq!(items.len(), 1);
     assert!(items[0].as_ref().unwrap().contains("AB"));
+}
+
+/// 9 bytes at most: ID 0..2, CNT 2..3, ITEM(1..3) from 3.
+const TAIL_ODO: &str = "       01  REC.\n           05  ID   PIC 9(2).\n           05  CNT  PIC 9.\n           05  ITEM PIC X(2) OCCURS 1 TO 3 DEPENDING ON CNT.\n";
+
+#[test]
+fn projection_without_the_odo_array_accepts_short_valid_records() {
+    let schema = parse_copybook(TAIL_ODO).unwrap();
+    let projected = project_schema(&schema, &["ID".to_string()]).unwrap();
+    // `111AB` (5 bytes), `223ABCDEF` (9 bytes), then a lone `3` that does not
+    // even hold ID.
+    let rdw: &[u8] = b"\x00\x05\x00\x00111AB\x00\x09\x00\x00223ABCDEF\x00\x01\x00\x003";
+    let vb: &[u8] =
+        b"\x00\x1F\x00\x00\x00\x09\x00\x00111AB\x00\x0D\x00\x00223ABCDEF\x00\x05\x00\x003";
+    for (format, data) in [(RecordFormat::RDW, rdw), (RecordFormat::Vb, vb)] {
+        let options = options(format);
+
+        let mut jsonl = Vec::new();
+        let summary =
+            decode_file_to_jsonl(&projected, Cursor::new(data), &mut jsonl, &options).unwrap();
+        assert_eq!(summary.records_processed, 2, "{format}");
+        assert_eq!(summary.records_with_errors, 1, "{format}");
+
+        let items = outcomes(&projected, data, &options);
+        assert_eq!(items.len(), 3, "{format}: {items:?}");
+        assert!(items[0].as_ref().unwrap().contains(r#""ID":"11""#));
+        assert!(items[1].as_ref().unwrap().contains(r#""ID":"22""#));
+        let error = items[2].as_ref().unwrap_err();
+        assert_eq!(error.code, ErrorCode::CBKF221_RDW_UNDERFLOW, "{format}");
+        assert!(error.message.contains("requires 2 bytes"), "{error}");
+    }
+}
+
+#[test]
+fn projection_without_the_odo_array_still_rejects_an_empty_record() {
+    let schema = parse_copybook(TAIL_ODO).unwrap();
+    let projected = project_schema(&schema, &["ID".to_string()]).unwrap();
+    let items = outcomes(&projected, b"\x00\x00\x00\x00", &options(RecordFormat::RDW));
+    let error = items[0].as_ref().unwrap_err();
+    assert_eq!(error.code, ErrorCode::CBKF221_RDW_UNDERFLOW);
+    assert!(error.message.contains("2 bytes"), "{error}");
+}
+
+#[test]
+fn projection_without_the_odo_array_still_encodes() {
+    let schema = parse_copybook(TAIL_ODO).unwrap();
+    let projected = project_schema(&schema, &["ID".to_string()]).unwrap();
+    let options = EncodeOptions::new()
+        .with_format(RecordFormat::Fixed)
+        .with_codepage(Codepage::ASCII);
+    let bytes = encode_record(&projected, &serde_json::json!({"ID": "11"}), &options).unwrap();
+    assert_eq!(bytes.len(), 9);
+    assert!(bytes.starts_with(b"11"));
+}
+
+#[test]
+fn explain_locates_the_first_missing_odo_occurrence() {
+    let schema = parse_copybook(TAIL_ODO).unwrap();
+    // CNT = 3. ITEM(3) at 7..9 is absent, or holds only its first byte.
+    for data in [
+        b"\x00\x07\x00\x00113ABCD".as_slice(),
+        b"\x00\x08\x00\x00113ABCDE",
+    ] {
+        let occurrence = explained(&schema, data, &options(RecordFormat::RDW));
+        assert_eq!(occurrence.code, "CBKD301_RECORD_TOO_SHORT");
+        assert_eq!(occurrence.field_path.as_deref(), Some("REC.ITEM"));
+        assert_eq!(occurrence.field_range, Some((7, 2)));
+    }
+}
+
+#[test]
+fn explain_locates_an_unusable_odo_counter() {
+    let copybook = |counter: &str| {
+        format!(
+            "       01  REC.\n           05  ID   PIC X.\n           05  CNT  PIC {counter}.\n           05  ITEM PIC X(2) OCCURS 1 TO 3 DEPENDING ON CNT.\n"
+        )
+    };
+    let options = options(RecordFormat::RDW);
+    // CNT occupies 1..3 in every layout.
+    for (counter, data) in [
+        // -1
+        ("S9(4) COMP", b"\x00\x05\x00\x00A\xFF\xFFBC".as_slice()),
+        // Not packed digits.
+        ("S9(3) COMP-3", b"\x00\x05\x00\x00A\xFF\xFFBC"),
+        // The record ends inside the counter.
+        ("9(2)", b"\x00\x02\x00\x00A0"),
+    ] {
+        let schema = parse_copybook(&copybook(counter)).unwrap();
+        let occurrence = explained(&schema, data, &options);
+        assert_eq!(
+            occurrence.field_path.as_deref(),
+            Some("REC.CNT"),
+            "{counter}"
+        );
+        assert_eq!(occurrence.field_range, Some((1, 2)), "{counter}");
+    }
 }
 
 #[test]

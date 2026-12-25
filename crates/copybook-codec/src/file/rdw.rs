@@ -4,7 +4,7 @@
 //! `copybook-rdw` owns byte-stream framing only. Schema-derived minimum
 //! payload validation belongs here, at the codec integration boundary.
 
-use copybook_core::{Field, Occurs, Schema};
+use copybook_core::{Field, FieldKind, Occurs, Schema};
 use copybook_error::{Error, ErrorCode, ErrorContext, Result};
 
 /// Validate a zero-length RDW payload against schema-derived fixed bytes.
@@ -49,11 +49,13 @@ pub fn validate_zero_length_record(schema: &Schema, record_index: u64) -> Result
 /// A tail `OCCURS DEPENDING ON` schema is exempt: its `lrecl_fixed` holds the
 /// *maximum* allocation, so a shorter record is valid. The ODO-aware record
 /// decoder resolves the actual length and raises `CBKD301_RECORD_TOO_SHORT`
-/// when the payload is genuinely too short.
+/// when the payload is genuinely too short. When a projection left the array
+/// out, nothing resolves that length, so the payload must hold the selected
+/// fields.
 ///
 /// # Errors
 /// Returns `CBKF221_RDW_UNDERFLOW` naming `record_index` when the payload is
-/// shorter than the fixed record length.
+/// shorter than the schema allows.
 #[must_use = "handle the payload length validation result"]
 #[inline]
 pub fn validate_payload_length(
@@ -61,29 +63,72 @@ pub fn validate_payload_length(
     record_index: u64,
     payload_len: usize,
 ) -> Result<()> {
-    if let Some(schema_lrecl) = schema.lrecl_fixed
-        && schema.tail_odo.is_none()
-        && payload_len < schema_lrecl as usize
-    {
-        return Err(Error::new(
-            ErrorCode::CBKF221_RDW_UNDERFLOW,
-            format!(
-                "RDW payload too short: {payload_len} bytes, schema requires {schema_lrecl} bytes"
-            ),
-        )
-        .with_record(record_index));
+    let Some(schema_lrecl) = schema.lrecl_fixed else {
+        return Ok(());
+    };
+    if payload_len >= schema_lrecl as usize {
+        return Ok(());
     }
-    Ok(())
+    let required = if schema.tail_odo.is_none() {
+        schema_lrecl
+    } else if first_odo_offset(schema).is_some() {
+        return Ok(());
+    } else {
+        selected_fields_end(&schema.fields)
+    };
+    if payload_len >= required as usize {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorCode::CBKF221_RDW_UNDERFLOW,
+        format!("RDW payload too short: {payload_len} bytes, schema requires {required} bytes"),
+    )
+    .with_record(record_index))
 }
 
 #[inline]
 fn schema_fixed_prefix(schema: &Schema) -> u32 {
-    let mut first_odo_offset = None;
-    find_first_odo_offset(&schema.fields, &mut first_odo_offset);
-
-    first_odo_offset
-        .or(schema.lrecl_fixed)
+    if let Some(offset) = first_odo_offset(schema) {
+        return offset;
+    }
+    if schema.tail_odo.is_some() {
+        return selected_fields_end(&schema.fields);
+    }
+    schema
+        .lrecl_fixed
         .unwrap_or_else(|| record_end(&schema.fields))
+}
+
+fn first_odo_offset(schema: &Schema) -> Option<u32> {
+    let mut offset = None;
+    find_first_odo_offset(&schema.fields, &mut offset);
+    offset
+}
+
+/// End of the last byte that every record must hold for a projection whose
+/// tail ODO array was not selected.
+///
+/// Group lengths are ignored because a projected group keeps its original
+/// extent, which can include the array. Overlays are ignored because one may
+/// span the variable tail of the storage it redefines.
+fn selected_fields_end(fields: &[Field]) -> u32 {
+    fields
+        .iter()
+        .filter(|field| field.redefines_of.is_none())
+        .map(|field| match (&field.kind, &field.occurs) {
+            (FieldKind::Condition { .. } | FieldKind::Renames { .. }, _) => 0,
+            (FieldKind::Group, None) => selected_fields_end(&field.children),
+            (_, occurs) => {
+                let count = match occurs {
+                    Some(Occurs::Fixed { count }) => *count,
+                    Some(Occurs::ODO { min, .. }) => *min,
+                    None => 1,
+                };
+                field.offset.saturating_add(field.len.saturating_mul(count))
+            }
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 fn find_first_odo_offset(fields: &[Field], current: &mut Option<u32>) {

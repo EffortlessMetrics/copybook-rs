@@ -1,7 +1,45 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 use anyhow::Result;
 use std::fmt::Write as _;
-use std::{fs, path::Path};
-use xtask::perf;
+use std::{fs, io};
+
+/// PR Insights checks out the repository and runs nextest. It receives no
+/// benchmark artifact or gate decision. Even a full commit match cannot prove
+/// receipt integrity or the identity of the measured workloads (#1211).
+fn performance_reference() -> String {
+    const PATH: &str = "scripts/bench/perf.json";
+    #[derive(serde::Deserialize)]
+    struct Reference {
+        commit: String,
+    }
+
+    let bytes = match fs::read(PATH) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return format!("No performance receipt found at `{PATH}`.");
+        }
+        Err(_) => return format!("Could not read `{PATH}`."),
+    };
+    // Serde also accepts a positional array for a struct. Require a JSON
+    // object and let the typed parser reject missing or duplicate commits.
+    let Ok(Reference { commit }) = serde_json::from_slice(&bytes) else {
+        return format!("Missing or invalid receipt metadata in `{PATH}`.");
+    };
+    // Only echo a bounded hexadecimal identifier into the comment and the
+    // multiline GitHub Actions output, never arbitrary receipt text.
+    if !bytes.trim_ascii_start().starts_with(b"{")
+        || !(7..=40).contains(&commit.len())
+        || !commit
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return format!("Missing or invalid commit in `{PATH}`.");
+    }
+    if commit.len() == 40 && std::env::var("GITHUB_SHA").as_deref() == Ok(commit.as_str()) {
+        return format!("The commit recorded in `{PATH}` matches the workflow commit `{commit}`.");
+    }
+    format!("Historical reference only. `{PATH}` records commit `{commit}`.")
+}
 
 pub fn generate_summary() -> Result<()> {
     let mut markdown = String::new();
@@ -18,24 +56,12 @@ pub fn generate_summary() -> Result<()> {
         markdown.push_str("⚠️ Could not load test results (missing junit.xml).\n\n");
     }
 
-    // Perf Status
-    markdown.push_str("### ⚡ Performance Delta\n");
-    let canonical = Path::new("scripts/bench/perf.json");
-    if canonical.exists() {
-        if let Ok(json_content) = fs::read_to_string(canonical) {
-            if let Ok(snapshot) = perf::parse_perf_receipt(&json_content) {
-                let status = perf::evaluate_slo(&snapshot);
-                let summary = perf::format_slo_summary(&snapshot, &status);
-                markdown.push_str("```text\n");
-                markdown.push_str(&summary);
-                markdown.push_str("\n```\n");
-            } else {
-                markdown.push_str("⚠️ Failed to parse performance receipt.\n");
-            }
-        }
-    } else {
-        markdown.push_str("ℹ️ No performance receipt found for this PR.\n");
-    }
+    markdown.push_str("### ⚡ Performance\n");
+    writeln!(markdown, "{}\n", performance_reference())?;
+    markdown.push_str(
+        "No verified performance measurements are available to PR Insights. \
+         See **Performance gate** when it runs.\n",
+    );
 
     // Write to a GitHub step summary file if available
     if let Ok(gh_step_summary) = std::env::var("GITHUB_STEP_SUMMARY") {

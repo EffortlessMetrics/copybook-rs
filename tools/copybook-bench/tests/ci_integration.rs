@@ -1058,8 +1058,14 @@ fn failed_measurement_removes_preexisting_receipt_and_criterion_outputs() {
         .tempdir_in(base_path.join("target"))
         .expect("create benchmark failure fixture");
     let receipt = temp.path().join("perf.json");
-    let criterion = temp.path().join("criterion");
-    for benchmark in ["display_heavy_slo_80mbps", "comp3_heavy_slo_40mbps"] {
+    let criterion = temp.path().join("criterion/slo_validation");
+    let preflight = receipt.with_extension("json.tmp.preflight");
+    std::fs::write(&preflight, "{}").expect("write stale preflight");
+    for benchmark in [
+        "display_cp037_v1",
+        "comp3_packed_v1",
+        "display_heavy_slo_80mbps",
+    ] {
         let output = criterion.join(benchmark).join("new");
         std::fs::create_dir_all(&output).expect("create stale criterion output");
         std::fs::write(output.join("estimates.json"), "{}").expect("write stale criterion output");
@@ -1075,7 +1081,7 @@ fn failed_measurement_removes_preexisting_receipt_and_criterion_outputs() {
         .expect("criterion fixture is inside workspace");
     let slash_path = |path: &std::path::Path| path.to_string_lossy().replace('\\', "/");
     let command = format!(
-        "COPYBOOK_BENCH_FORCE_FAILURE=1 PERF_RECEIPT_PATH='{}' CRITERION_ROOT='{}' bash scripts/bench-enhanced.sh",
+        "COPYBOOK_BENCH_FORCE_FAILURE=1 PERF_RECEIPT_PATH='{}' CRITERION_ROOT='{}' bash scripts/bench.sh",
         slash_path(relative_receipt),
         slash_path(relative_criterion)
     );
@@ -1091,8 +1097,10 @@ fn failed_measurement_removes_preexisting_receipt_and_criterion_outputs() {
         "stale receipt must not survive measurement"
     );
     assert!(!receipt.with_extension("json.tmp").exists());
-    assert!(!criterion.join("display_heavy_slo_80mbps/new").exists());
-    assert!(!criterion.join("comp3_heavy_slo_40mbps/new").exists());
+    assert!(!preflight.exists());
+    assert!(!criterion.join("display_cp037_v1/new").exists());
+    assert!(!criterion.join("comp3_packed_v1/new").exists());
+    assert!(criterion.join("display_heavy_slo_80mbps/new").exists());
 }
 
 #[test]
@@ -1101,7 +1109,7 @@ fn benchmark_receipt_does_not_claim_pass_before_gate_evaluation() {
     let bench_script = std::fs::read_to_string(base_path.join("scripts/bench.sh"))
         .expect("Failed to read benchmark script");
 
-    assert!(bench_script.contains("\"status\": \"measured\""));
+    assert!(bench_script.contains("exec bash scripts/bench-enhanced.sh"));
     assert!(!bench_script.contains("\"status\": \"pass\""));
 
     let enhanced_script = std::fs::read_to_string(base_path.join("scripts/bench-enhanced.sh"))

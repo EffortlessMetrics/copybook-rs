@@ -52,6 +52,38 @@ The utility validates framing, records exact copybook/dataset SHA-256 values,
 and emits only relative paths. It describes input data; it does not run a
 benchmark or establish a performance claim.
 
+## Checked decode workloads
+
+The SLO harness runs the default fixed-record CP037 decoder on both complete
+inputs before either timer starts. Each version pins its input SHA-256 and
+checks the schema width, bytes consumed, processed count, zero errors, JSONL
+row count, row order and the first and last fields of every row.
+
+| Criterion ID | Input | Record bytes | Records in and out |
+| --- | --- | ---: | ---: |
+| `slo_validation/display_cp037_v1` | Ten CP037 PIC X(50) fields | 500 | 10,000 |
+| `slo_validation/comp3_packed_v1` | Ten packed S9(9)V99 fields | 60 | 10,000 |
+
+Run these commands from the workspace root in a clean checkout. The script
+replaces the local `scripts/bench/perf.json`. Save that measurement separately
+for review and keep the checked-in receipt and baseline unchanged.
+
+```bash
+cargo test -p copybook-bench --lib --test gate_test --test ci_integration
+cargo bench -p copybook-bench --bench decode_performance -- slo_validation
+bash scripts/bench.sh
+bash scripts/ci/validate-soak-receipt.sh scripts/bench/perf.json "$(git rev-parse HEAD)"
+cargo build --release -p copybook-bench
+./target/release/bench-report gate scripts/bench/perf.json \
+  --baseline scripts/bench/baseline.json --regression-threshold 5.0
+```
+
+The gate refuses the historical baseline until a separately reviewed,
+comparable baseline exists. The old DISPLAY series timed decoding errors.
+Keep both old series separate from these measurements, including when
+rolling back an individual fixture. Change a fixture's ID when its bytes or
+decode semantics change. See the [measurement policy](../../docs/PERFORMANCE_GOVERNANCE.md#decode-measurement-boundary-1211).
+
 ## Historical performance context
 
 The following legacy values are historical context from the 2025-09-30

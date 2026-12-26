@@ -13,6 +13,7 @@ on:
       - "tools/copybook-bench/**"
       - "crates/copybook-codec/**"
       - "scripts/bench.sh"
+      - "scripts/bench-enhanced.sh"
       - "scripts/bench.bat"
       - "scripts/guard-hotpaths.sh"
       - "justfile"
@@ -96,7 +97,9 @@ jobs:
             cargo bench -p copybook-bench -- "enterprise_(baseline|audit|compliance|security|combined|slo)" --quiet
 
       - name: Annotate perf with host info
-        run: bash scripts/perf-annotate-host.sh
+        run: |
+          bash scripts/perf-annotate-host.sh
+          bash scripts/ci/validate-soak-receipt.sh scripts/bench/perf.json "$GITHUB_SHA"
       - name: Perf headline (summary)
         run: |
           jq -r '
@@ -106,7 +109,7 @@ jobs:
                 (if $s.host_cores != null then ($s.host_cores|tostring + "c") else empty end),
                 (if ($s.host_os // "") != "" or ($s.host_kernel // "") != "" then [($s.host_os // ""), ($s.host_kernel // "")] | join("/") else empty end)
               ] | map(select(. != "")) | join(" • ")) as $host
-            | "DISPLAY: \($s.display_mibps // "n/a") MiB/s\nCOMP-3: \($s.comp3_mibps // "n/a") MiB/s\nMax RSS: \($s.max_rss_mib // "n/a") MiB\nHost: \($host // "n/a")\nP50/P90/P99: \($s.p50_mibps // "n/a")/\($s.p90_mibps // "n/a")/\($s.p99_mibps // "n/a") MiB/s"
+            | "DISPLAY: \($s.display_mibps // "n/a") MiB/s\nCOMP-3: \($s.comp3_mibps // "n/a") MiB/s\nMax RSS: \($s.max_rss_mib | if . > 0 then (tostring + " MiB") else "unmeasured" end)\nHost: \($host // "n/a")\nP50/P90/P99: \($s.p50_mibps // "n/a")/\($s.p90_mibps // "n/a")/\($s.p99_mibps // "n/a") MiB/s"
           ' scripts/bench/perf.json >> "$GITHUB_STEP_SUMMARY"
 
       - name: Stamp telemetry checklist with commit hash
@@ -203,6 +206,16 @@ jobs:
           CURRENT="scripts/bench/perf.json"
 
           echo "Comparing $CURRENT against $BASELINE"
+
+          # Historical DISPLAY timed failed records. Never report a change
+          # across different fixtures, even when both receipts have totals.
+          if ! jq -e -s '
+            def workloads: [.benchmarks[] | {name, preflight}] | sort_by(.name);
+            (.[0] | workloads) == (.[1] | workloads)
+          ' "$CURRENT" "$BASELINE" >/dev/null; then
+            echo "::error::Incompatible decode workloads. Cannot compare these receipts."
+            exit 1
+          fi
 
           # Extract values
           BASE_DISPLAY=$(jq -r '.summary.display_mibps // 0' "$BASELINE")
@@ -366,7 +379,7 @@ jobs:
         with:
           script: |
             const baselineFound = process.env.BASELINE_FOUND === 'true';
-            const status = process.env.STATUS || 'pass';
+            const status = process.env.STATUS;
             const warnings = process.env.WARNINGS || '';
 
             let body = '## 📊 Performance Receipt\n\n';
@@ -436,7 +449,7 @@ jobs:
 
             body += '\n';
 
-            body += `**Status:** ${status === 'warn' ? '⚠️ Warning' : '✅ Pass'}\n\n`;
+            body += `**Status:** ${status === 'pass' ? 'Comparison passed' : 'Measured only. No comparison available.'}\n\n`;
             body += `**Commit:** \`${context.sha.substring(0, 7)}\`\n`;
             body += `**Workflow:** [View Details](${context.payload.repository.html_url}/actions/runs/${context.runId})\n\n`;
             body += '---\n';
@@ -476,25 +489,9 @@ jobs:
         shell: bash
         run: |
           f=scripts/bench/perf.json
-          disp=$(jq -r '
-            [
-              .display_mibps?,
-              .metrics?.display_mibps?,
-              (.benchmarks[]? | .display_mibps?),
-              (.benchmarks[]? | .throughput_mib? | select(. != null))
-            ] | map(select(. != null)) | (max // 0)
-          ' "$f")
-
-          comp=$(jq -r '
-            [
-              .comp3_mibps?,
-              .metrics?.comp3_mibps?,
-              (.benchmarks[]? | .comp3_mibps?),
-              (.benchmarks[]? | .comp3_throughput_mib?),
-              (.benchmarks[]? | .throughput_mib? | select(. != null and . < 200))
-            ] | map(select(. != null)) | (max // 0)
-          ' "$f")
-
+          # Use the exact two measurements captured by the sealed writer.
+          disp=$(jq -er '.summary.display_mibps' "$f")
+          comp=$(jq -er '.summary.comp3_mibps' "$f")
           rss=$(jq -r '.summary.max_rss_mib // 0' "$f")
 
           echo "display=$disp" >> "$GITHUB_OUTPUT"
@@ -505,7 +502,7 @@ jobs:
           disp = float(os.environ.get("DISP", "0"))
           comp = float(os.environ.get("COMP", "0"))
           rss = float(os.environ.get("RSS", "0"))
-          ok = disp >= 80 and comp >= 40 and rss <= 256
+          ok = disp >= 80 and comp >= 40 and 0 < rss <= 256
           print(f"ok={'true' if ok else 'false'}")
           PY
 
@@ -538,7 +535,7 @@ jobs:
               summary.host_os && summary.host_kernel ? `${summary.host_os}/${summary.host_kernel}` :
                 (summary.host_os || summary.host_kernel || null)
             ].filter(Boolean).join(' • ');
-            const ok = display >= 80 && comp >= 40 && rss <= 256;
+            const ok = display >= 80 && comp >= 40 && rss > 0 && rss <= 256;
             await github.rest.checks.create({
               owner: context.repo.owner,
               repo: context.repo.repo,
@@ -551,7 +548,7 @@ jobs:
                 summary:
                   `DISPLAY: ${display} MiB/s (>=80)\n` +
                   `COMP-3:  ${comp} MiB/s (>=40)\n` +
-                  `Max RSS: ${rss} MiB (<=256)\n` +
+                  (rss > 0 ? `Max RSS: ${rss} MiB (<=256)\n` : 'Max RSS unmeasured\n') +
                   (host ? `Host: ${host}\n` : '')
               }
             });
@@ -580,10 +577,11 @@ jobs:
           PERF_OK: ${{ steps.throughput.outputs.ok }}
         run: |
           echo "### Throughput SLOs" >> "$GITHUB_STEP_SUMMARY"
-          if [[ -f scripts/bench/perf.json ]]; then
+          if [[ -f scripts/bench/perf.json ]] && jq -e --arg sha "$GITHUB_SHA" \
+            '.commit == $sha and .status == "measured"' scripts/bench/perf.json >/dev/null; then
             echo "- DISPLAY: ${{ steps.slo.outputs.display }} MiB/s (>= 80)" >> "$GITHUB_STEP_SUMMARY"
             echo "- COMP-3:  ${{ steps.slo.outputs.comp3 }} MiB/s (>= 40)" >> "$GITHUB_STEP_SUMMARY"
-            echo "- Max RSS: $(jq -r '.summary.max_rss_mib // "n/a"' scripts/bench/perf.json) MiB (<= 256)" >> "$GITHUB_STEP_SUMMARY"
+            echo "- Max RSS: $(jq -r '.summary.max_rss_mib | if . > 0 then (tostring + " MiB (<= 256)") else "unmeasured" end' scripts/bench/perf.json)" >> "$GITHUB_STEP_SUMMARY"
             echo "- Host: $(jq -r '.summary | [
                 .host_cpu,
                 (if .host_cores != null then (.host_cores|tostring + "c") else empty end),

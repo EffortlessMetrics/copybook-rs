@@ -175,6 +175,128 @@ fn multiple_unknown_args_no_panic() {
     assert!(output.status.success());
 }
 
+// Exercise the real sync and verification commands in an isolated checkout.
+const JUNIT: &str =
+    r#"<testsuites><testsuite><testcase classname="example" name="one"/></testsuite></testsuites>"#;
+
+fn native_inventory() -> serde_json::Value {
+    serde_json::json!({
+        "rust-build-meta": {"platforms": {
+            "host": {"platform": {"triple": "x86_64-unknown-linux-gnu"}},
+            "targets": []
+        }},
+        "test-count": 1,
+        "rust-suites": {"example": {"testcases": {"one": {"ignored": false}}}}
+    })
+}
+
+fn check_docs_archive(
+    xml: Option<&str>,
+    inventory: Option<&str>,
+    error: Option<&str>,
+) -> anyhow::Result<()> {
+    use std::{fs, process::Command};
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let archive = root.join("target/qualification");
+    let report = root.join("docs/REPORT.md");
+    fs::create_dir_all(&archive)?;
+    fs::create_dir_all(root.join("docs"))?;
+    fs::write(root.join("README.md"), "No test status here")?;
+    let unsynced = "<!-- TEST_STATUS:BEGIN -->\n<!-- TEST_STATUS:END -->";
+    fs::write(&report, unsynced)?;
+    if let Some(xml) = xml {
+        fs::write(archive.join("junit.xml"), xml)?;
+    } else {
+        // A matching diagnostic receipt must never replace a missing archive.
+        fs::create_dir_all(root.join("target/nextest/ci"))?;
+        fs::write(root.join("target/nextest/ci/junit.xml"), JUNIT)?;
+    }
+    if let Some(inventory) = inventory {
+        fs::write(archive.join("inventory.json"), inventory)?;
+    }
+    for action in ["sync-tests", "verify-tests"] {
+        let output = Command::new(xtask_bin())
+            .current_dir(root)
+            .args(["docs", action])
+            .output()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if let Some(reason) = error {
+            assert!(
+                !output.status.success(),
+                "{action} should fail with {reason}"
+            );
+            assert!(stderr.contains(reason), "{action}: {stderr}");
+            assert_eq!(fs::read_to_string(&report)?, unsynced);
+        } else {
+            assert!(output.status.success(), "{action}: {stderr}");
+            assert!(fs::read_to_string(&report)?.contains("**conformance:** 1/1"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn docs_commands_check_platform_even_when_test_ids_match() -> anyhow::Result<()> {
+    use serde_json::json;
+    let native = native_inventory();
+    check_docs_archive(Some(JUNIT), Some(&native.to_string()), None)?;
+    let windows = "x86_64-pc-windows-msvc";
+    for (pointer, value) in [
+        (
+            "/rust-build-meta/platforms/host/platform/triple",
+            json!(windows),
+        ),
+        (
+            "/rust-build-meta/platforms/targets",
+            json!([{"platform": {"triple": windows}}]),
+        ),
+        ("/rust-build-meta", json!(null)),
+    ] {
+        let mut changed = native.clone();
+        *changed.pointer_mut(pointer).expect("valid fixture path") = value;
+        check_docs_archive(Some(JUNIT), Some(&changed.to_string()), Some("Ubuntu"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn docs_commands_reject_invalid_archives_before_writing() -> anyhow::Result<()> {
+    use serde_json::json;
+    let mut empty = native_inventory();
+    empty["rust-suites"] = json!({});
+    empty["test-count"] = json!(0);
+    check_docs_archive(
+        Some(r#"<testsuites tests="0"/>"#),
+        Some(&empty.to_string()),
+        Some("no runnable tests"),
+    )?;
+    check_docs_archive(Some(JUNIT), None, Some("missing qualification inventory"))?;
+    check_docs_archive(
+        Some(JUNIT),
+        Some("{"),
+        Some("parsing qualification inventory"),
+    )?;
+    let native = native_inventory().to_string();
+    check_docs_archive(None, Some(&native), Some("target/qualification/junit.xml"))?;
+    for (xml, reason) in [
+        ("<testsuites>".to_owned(), "parsing qualification junit"),
+        (
+            JUNIT.replace("/>", "><failure/></testcase>"),
+            "1 failed test",
+        ),
+        (
+            JUNIT.replace("/>", r#"/><testcase classname="example" name="one"/>"#),
+            "duplicate or unidentified",
+        ),
+        (JUNIT.replace("one", "other"), "1 missing and 1 unexpected"),
+    ] {
+        check_docs_archive(Some(&xml), Some(&native), Some(reason))?;
+    }
+    Ok(())
+}
+
 /// `docs verify-scenario-ledger` records that it performs inventory
 /// validation, not test execution (#981).
 #[test]

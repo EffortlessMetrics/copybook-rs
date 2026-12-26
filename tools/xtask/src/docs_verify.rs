@@ -14,7 +14,6 @@ use std::{
 };
 
 use super::{verify, verify_support_matrix};
-use xtask::junit_xml_path;
 use xtask::perf;
 
 type Verifier = (&'static str, fn() -> Result<()>);
@@ -37,7 +36,7 @@ pub(crate) fn run() -> Result<()> {
         ("advise-projection", verify_advise_projection),
         ("corpus-manifest", verify_corpus),
         ("record-pipeline-evidence", verify_record_pipeline_evidence),
-        ("test-status", verify_test_status_if_present),
+        ("test-status", verify),
         ("support-matrix", verify_support_matrix),
         (
             "performance-floor-and-receipt",
@@ -2381,12 +2380,6 @@ fn verify_copybook_rs_redirect_invariant() -> Result<()> {
         );
     }
 
-    Ok(())
-}
-
-fn verify_test_status_if_present() -> Result<()> {
-    let _junit_path = junit_xml_path()?;
-    verify()?;
     Ok(())
 }
 

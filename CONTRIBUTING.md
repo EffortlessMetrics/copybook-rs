@@ -50,7 +50,7 @@ cargo build --workspace --release
 cargo test --workspace                                      # 10,000+ tests
 cargo nextest run --workspace                              # Preferred
 
-# Full-workspace qualification receipt for docs verify-tests
+# Full-workspace qualification for this platform (see below for docs)
 just qualify
 
 # Code quality
@@ -70,6 +70,38 @@ just pr
 ```
 
 See [AGENTS.md](AGENTS.md) for the current command and maintenance contract.
+
+### Syncing the test status for docs-truth
+
+Run the following from the repository root on **Ubuntu x86-64**, on the
+revision you want to submit. The [docs-truth workflow](.github/workflows/docs-truth.yml)
+uses `ubuntu-latest` and cargo-nextest `0.9.152`. From Windows, use a clean
+Ubuntu checkout with Linux tools, for example in Ubuntu on WSL.
+
+```bash
+bash scripts/ci/qualification-receipt.sh  # same as just qualify
+cargo run -p xtask -- docs sync-tests
+cargo run -p xtask -- docs verify-tests
+cargo run -p xtask -- docs verify-all
+git diff -- README.md docs/REPORT.md
+```
+
+The script runs and lists the same nextest scope
+(`--workspace --exclude copybook-bench --exclude copybook-bdd --profile ci`).
+Keep `target/qualification/junit.xml` and `target/qualification/inventory.json`
+together from that run. The inventory records the native Rust platform
+(`x86_64-unknown-linux-gnu`), which cannot identify a Linux distribution.
+Use Ubuntu to match CI. Review and commit the generated test-status change
+where the marker exists. CI repeats the sync and requires a clean diff.
+
+Windows receipts remain useful for testing Windows. Unix-only symlink,
+permissions and non-Unicode environment tests and a Linux-only output-flush
+test change the inventory. The two `broken_pipe` tests have different IDs
+on Windows and Unix even though their counts match. The
+[historical platform delta](docs/releases/v0.9.0-qualification.md#platform-count-reconciliation)
+changed again in [#1210](https://github.com/EffortlessMetrics/copybook-rs/pull/1210).
+Never adjust a Windows total by a fixed offset
+or use a filtered run to update the committed count.
 
 ### GitHub Actions validation
 

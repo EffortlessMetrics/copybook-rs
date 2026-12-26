@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Interpretation-profile input resolution for `decode` and `verify`.
+//! Interpretation-profile input resolution for CLI operations.
 //!
-//! A reviewed profile (`--profile`) supplies the framing and decode
-//! interpretation a run must use. Command flags, the profile, the ambient
-//! environment, and product defaults form four layers; exactly one value
-//! per field wins, and a flag that disagrees with the profile is a
-//! contradiction, not a precedence decision. See
+//! Resolve each field from the command flag, reviewed profile (`--profile`),
+//! ambient environment or product default. A flag that disagrees with the
+//! profile is a contradiction. See
 //! [`copybook::codec::options::resolve`] for the layer ordering.
 
 use crate::cli_config::DialectPreference;
@@ -32,11 +30,11 @@ const ENCODE_UNMAPPABLE_PROFILE_KEY: &str = "encode.unmappable";
 const DIALECT_PROFILE_KEY: &str = "source.dialect";
 const MAX_ERRORS_PROFILE_KEY: &str = "limits.maximum_errors";
 
-/// Effective framing and decode inputs shared by `decode` and `verify`.
+/// Effective framing and policy inputs shared by profile-aware operations.
 ///
-/// Value fields drive the run; the accompanying source fields record which
-/// resolution layer supplied each value so manifest emission can bind the
-/// run's actual inputs with provenance.
+/// Keep the selected layer alongside each value until dispatch. The layout
+/// manifest binds framing, codepage, dialect and the record bound. The error
+/// budget belongs to the operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedCommonInputs {
     /// Effective record framing.
@@ -51,8 +49,10 @@ pub(crate) struct ResolvedCommonInputs {
     pub dialect: Dialect,
     /// Layer that supplied [`Self::dialect`].
     pub dialect_source: OptionSource,
-    /// Effective error budget (`None` means unlimited).
-    pub max_errors: Option<u64>,
+    /// Selected error budget, before strict or fail-fast policy. A default
+    /// `None` leaves the command's own fallback intact (e.g. 10 examples
+    /// for verify), distinct from an explicit limit of zero.
+    pub max_errors: Resolved<Option<u64>>,
     /// Effective record bound with provenance (`None` when the run is
     /// uncapped: no profile supplies `limits.maximum_record_length`).
     pub record_bound: Option<Resolved<u64>>,
@@ -85,9 +85,9 @@ pub(crate) fn resolve_policy(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedDecodeInputs {
     /// Effective JSON number representation.
-    pub json_number: JsonNumberMode,
+    pub json_number: Resolved<JsonNumberMode>,
     /// Effective unmappable-character policy.
-    pub unmappable: UnmappablePolicy,
+    pub unmappable: Resolved<UnmappablePolicy>,
 }
 
 /// A `--profile` failure: unreadable/invalid document, a flag conflict, or a
@@ -220,7 +220,7 @@ fn dialect_env() -> Result<Option<Dialect>, ProfileInputError> {
         .map_err(ProfileInputError::Env)
 }
 
-/// Resolve the framing inputs shared by `decode` and `verify`.
+/// Resolve the inputs shared by profile-aware operations.
 ///
 /// `format` has no product default: without a profile it must come from the
 /// flag (clap enforces this via `required_unless_present`). `max_errors`
@@ -292,9 +292,18 @@ pub(crate) fn resolve_common(
                 flag_value: flag.to_string(),
             }));
         }
-        (Some(flag), _) => Some(flag),
-        (None, Some(from_profile)) => Some(from_profile),
-        (None, None) => None,
+        (Some(flag), _) => Resolved {
+            value: Some(flag),
+            source: OptionSource::Flag,
+        },
+        (None, Some(from_profile)) => Resolved {
+            value: Some(from_profile),
+            source: OptionSource::Profile,
+        },
+        (None, None) => Resolved {
+            value: None,
+            source: OptionSource::Default,
+        },
     };
 
     let record_bound = profile.map(|profile| Resolved {
@@ -331,7 +340,6 @@ pub(crate) fn resolve_decode(
         None,
         JsonNumberMode::Lossless,
     )
-    .map(|resolved| resolved.value)
     .map_err(ProfileInputError::Conflict)?;
 
     let unmappable = resolve_field(
@@ -341,7 +349,6 @@ pub(crate) fn resolve_decode(
         None,
         UnmappablePolicy::Error,
     )
-    .map(|resolved| resolved.value)
     .map_err(ProfileInputError::Conflict)?;
 
     Ok(ResolvedDecodeInputs {
@@ -358,7 +365,7 @@ pub(crate) fn resolve_decode(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedEncodeInputs {
     /// Effective write-side unmappable-character policy.
-    pub unmappable: UnmappablePolicy,
+    pub unmappable: Resolved<UnmappablePolicy>,
 }
 
 pub(crate) fn resolve_encode(
@@ -371,7 +378,6 @@ pub(crate) fn resolve_encode(
         None,
         UnmappablePolicy::Error,
     )
-    .map(|resolved| resolved.value)
     .map_err(ProfileInputError::Conflict)?;
 
     Ok(ResolvedEncodeInputs { unmappable })
@@ -395,15 +401,18 @@ mod tests {
         assert_eq!(common.format, RecordFormat::RDW);
         assert_eq!(common.codepage, Codepage::CP037);
         assert_eq!(common.dialect, Dialect::ZeroTolerant);
-        assert_eq!(common.max_errors, Some(100));
+        assert_eq!(common.max_errors.value, Some(100));
+        assert_eq!(common.max_errors.source, OptionSource::Profile);
 
         let policy = resolve_policy(Some(&profile), false).unwrap();
         assert!(policy.reserved_strict());
         assert_eq!(policy.maximum_record_length(), Some(32760));
 
         let decode = resolve_decode(None, None, Some(&profile)).unwrap();
-        assert_eq!(decode.json_number, JsonNumberMode::Lossless);
-        assert_eq!(decode.unmappable, UnmappablePolicy::Error);
+        assert_eq!(decode.json_number.value, JsonNumberMode::Lossless);
+        assert_eq!(decode.json_number.source, OptionSource::Profile);
+        assert_eq!(decode.unmappable.value, UnmappablePolicy::Error);
+        assert_eq!(decode.unmappable.source, OptionSource::Profile);
     }
 
     #[test]
@@ -418,7 +427,60 @@ mod tests {
         )
         .unwrap();
         assert_eq!(common.format, RecordFormat::RDW);
-        assert_eq!(common.max_errors, Some(100));
+        assert_eq!(common.max_errors.value, Some(100));
+        assert_eq!(common.max_errors.source, OptionSource::Flag);
+    }
+
+    #[test]
+    fn matching_decode_flags_take_precedence_field_by_field() {
+        let profile = profile();
+        let json_flag =
+            resolve_decode(Some(JsonNumberMode::Lossless), None, Some(&profile)).unwrap();
+        assert_eq!(json_flag.json_number.value, JsonNumberMode::Lossless);
+        assert_eq!(json_flag.json_number.source, OptionSource::Flag);
+        assert_eq!(json_flag.unmappable.source, OptionSource::Profile);
+
+        let policy_flag =
+            resolve_decode(None, Some(UnmappablePolicy::Error), Some(&profile)).unwrap();
+        assert_eq!(policy_flag.unmappable.value, UnmappablePolicy::Error);
+        assert_eq!(policy_flag.unmappable.source, OptionSource::Flag);
+        assert_eq!(policy_flag.json_number.source, OptionSource::Profile);
+    }
+
+    #[test]
+    fn zero_error_budget_retains_its_source() {
+        let mut profile = profile();
+        profile.limits.maximum_errors = 0;
+        let reviewed = resolve_common(None, None, None, None, Some(&profile)).unwrap();
+        assert_eq!(reviewed.max_errors.value, Some(0));
+        assert_eq!(reviewed.max_errors.source, OptionSource::Profile);
+
+        let direct = resolve_common(
+            Some(RecordFormat::Fixed),
+            None,
+            Some(DialectPreference::N),
+            Some(0),
+            None,
+        )
+        .unwrap();
+        assert_eq!(direct.max_errors.value, Some(0));
+        assert_eq!(direct.max_errors.source, OptionSource::Flag);
+    }
+
+    #[test]
+    fn disagreeing_decode_flags_report_the_conflicting_profile_key() {
+        let profile = profile();
+        for (number, policy, key) in [
+            (Some(JsonNumberMode::Native), None, "decode.json_numbers"),
+            (None, Some(UnmappablePolicy::Replace), "decode.unmappable"),
+        ] {
+            let error =
+                resolve_decode(number, policy, Some(&profile)).expect_err("conflicting flag");
+            assert_eq!(error.subcode(), crate::subcode::PROFILE_CONFLICT);
+            assert!(
+                matches!(error, ProfileInputError::Conflict(conflict) if conflict.field == key)
+            );
+        }
     }
 
     #[test]
@@ -465,14 +527,23 @@ mod tests {
         assert_eq!(common.format, RecordFormat::Fixed);
         assert_eq!(common.codepage, Codepage::CP037);
         assert_eq!(common.dialect, Dialect::Normative);
-        assert_eq!(common.max_errors, None);
+        assert_eq!(common.max_errors.value, None);
+        assert_eq!(common.max_errors.source, OptionSource::Default);
 
         assert!(!resolve_policy(None, false).unwrap().reserved_strict());
         assert!(resolve_policy(None, true).unwrap().reserved_strict());
 
         let decode = resolve_decode(Some(JsonNumberMode::Native), None, None).unwrap();
-        assert_eq!(decode.json_number, JsonNumberMode::Native);
-        assert_eq!(decode.unmappable, UnmappablePolicy::Error);
+        assert_eq!(decode.json_number.value, JsonNumberMode::Native);
+        assert_eq!(decode.json_number.source, OptionSource::Flag);
+        assert_eq!(decode.unmappable.value, UnmappablePolicy::Error);
+        assert_eq!(decode.unmappable.source, OptionSource::Default);
+
+        let decode = resolve_decode(None, Some(UnmappablePolicy::Replace), None).unwrap();
+        assert_eq!(decode.json_number.value, JsonNumberMode::Lossless);
+        assert_eq!(decode.json_number.source, OptionSource::Default);
+        assert_eq!(decode.unmappable.value, UnmappablePolicy::Replace);
+        assert_eq!(decode.unmappable.source, OptionSource::Flag);
     }
 
     #[test]
@@ -590,19 +661,31 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// Version 2 profile carrying a non-default write policy.
-    const ENCODE_PROFILE_TOML: &str = "schema_version = 2\n[source]\ndialect = \"normative\"\n[framing]\nkind = \"fixed\"\nreserved_bytes = \"lenient\"\n[representation]\ncodepage = \"cp037\"\n[decode]\nunmappable = \"error\"\njson_numbers = \"lossless\"\n[encode]\nunmappable = \"replace\"\n[limits]\nmaximum_record_length = 32760\nmaximum_errors = 100\n";
+    /// Version 2 profile with distinct, non-default read and write policies.
+    const ENCODE_PROFILE_TOML: &str = "schema_version = 2\n[source]\ndialect = \"normative\"\n[framing]\nkind = \"fixed\"\nreserved_bytes = \"lenient\"\n[representation]\ncodepage = \"cp037\"\n[decode]\nunmappable = \"skip\"\njson_numbers = \"native\"\n[encode]\nunmappable = \"replace\"\n[limits]\nmaximum_record_length = 32760\nmaximum_errors = 100\n";
 
     #[test]
-    fn resolve_encode_reads_write_policy() {
+    fn profile_preserves_distinct_decode_and_encode_policies() {
         let profile = InterpretationProfile::parse(ENCODE_PROFILE_TOML).expect("parses");
-        let resolved = resolve_encode(Some(&profile)).expect("resolves");
-        assert_eq!(resolved.unmappable, UnmappablePolicy::Replace);
+        let decode = resolve_decode(None, None, Some(&profile)).expect("resolves");
+        assert_eq!(decode.json_number.value, JsonNumberMode::Native);
+        assert_eq!(decode.json_number.source, OptionSource::Profile);
+        assert_eq!(decode.unmappable.value, UnmappablePolicy::Skip);
+        assert_eq!(decode.unmappable.source, OptionSource::Profile);
+        let encode = resolve_encode(Some(&profile)).expect("resolves");
+        assert_eq!(encode.unmappable.value, UnmappablePolicy::Replace);
+        assert_eq!(encode.unmappable.source, OptionSource::Profile);
     }
 
     #[test]
-    fn resolve_encode_defaults_without_profile() {
+    fn resolve_encode_distinguishes_profile_error_from_default() {
         let resolved = resolve_encode(None).expect("resolves");
-        assert_eq!(resolved.unmappable, UnmappablePolicy::Error);
+        assert_eq!(resolved.unmappable.value, UnmappablePolicy::Error);
+        assert_eq!(resolved.unmappable.source, OptionSource::Default);
+
+        let profile = InterpretationProfile::product_defaults();
+        let reviewed = resolve_encode(Some(&profile)).expect("resolves");
+        assert_eq!(reviewed.unmappable.value, UnmappablePolicy::Error);
+        assert_eq!(reviewed.unmappable.source, OptionSource::Profile);
     }
 }

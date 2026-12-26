@@ -921,7 +921,8 @@ fn build_query_manifest(
     // decode-only options. Defaults preserve the direct (profile-less)
     // behavior by construction.
     let strict_mode =
-        crate::utils::effective_error_policy(source.strict, false, common.max_errors).strict_mode;
+        crate::utils::effective_error_policy(source.strict, false, common.max_errors.value)
+            .strict_mode;
     let decode_only = match crate::profile_inputs::resolve_decode(None, None, loaded.as_ref()) {
         Ok(decode_only) => decode_only,
         Err(error) => return Err(profile_failure("inspect", &error)),
@@ -944,8 +945,8 @@ fn build_query_manifest(
         .with_format(common.format)
         .with_codepage(common.codepage)
         .with_strict_mode(strict_mode)
-        .with_json_number_mode(decode_only.json_number)
-        .with_unmappable_policy(decode_only.unmappable);
+        .with_json_number_mode(decode_only.json_number.value)
+        .with_unmappable_policy(decode_only.unmappable.value);
     match commands::inspect::build_manifest(
         source.copybook,
         &common,
@@ -1238,9 +1239,9 @@ fn run_determinism_command(
         format: resolved.format,
         codepage: resolved.codepage,
         dialect: resolved.dialect,
-        json_number: decode_only.json_number,
-        decode_unmappable: decode_only.unmappable,
-        encode_unmappable: encode_only.unmappable,
+        json_number: decode_only.json_number.value,
+        decode_unmappable: decode_only.unmappable.value,
+        encode_unmappable: encode_only.unmappable.value,
         execution_policy,
         profile_fingerprint: fingerprint,
     };
@@ -1306,7 +1307,8 @@ fn run_decode_command(
     };
     // Same inputs as `decode::run`'s own error-policy computation, so the
     // direct (profile-less) policy agrees with the run by construction.
-    let strict_mode = effective_error_policy(strict, fail_fast, common.max_errors).strict_mode;
+    let strict_mode =
+        effective_error_policy(strict, fail_fast, common.max_errors.value).strict_mode;
     let execution_policy = match crate::profile_inputs::resolve_policy(loaded.as_ref(), strict_mode)
     {
         Ok(policy) => policy,
@@ -1329,14 +1331,14 @@ fn run_decode_command(
             output: &output,
             format: common.format,
             codepage: common.codepage,
-            json_number: decode_only.json_number,
+            json_number: decode_only.json_number.value,
             strict,
-            max_errors: common.max_errors,
+            max_errors: common.max_errors.value,
             fail_fast,
             emit_filler,
             emit_meta,
             emit_raw,
-            on_decode_unmappable: decode_only.unmappable,
+            on_decode_unmappable: decode_only.unmappable.value,
             threads,
             strict_comments,
             preserve_zoned_encoding,
@@ -1401,7 +1403,8 @@ fn run_encode_command(command: Commands, feature_flags: &FeatureFlags) -> Comman
     // Same inputs as `encode::run`'s own error-policy computation, so the
     // direct (profile-less) policy agrees with the run by construction.
     let strict_mode =
-        effective_error_policy(strict, fail_fast || !no_fail_fast, common.max_errors).strict_mode;
+        effective_error_policy(strict, fail_fast || !no_fail_fast, common.max_errors.value)
+            .strict_mode;
     let execution_policy = match crate::profile_inputs::resolve_policy(loaded.as_ref(), strict_mode)
     {
         Ok(policy) => policy,
@@ -1428,7 +1431,7 @@ fn run_encode_command(command: Commands, feature_flags: &FeatureFlags) -> Comman
                 use_raw,
                 bwz_encode,
                 strict,
-                max_errors: common.max_errors,
+                max_errors: common.max_errors.value,
                 execution_policy,
                 // Stopping on the first failure is the default, so only `--no-fail-fast`
                 // changes anything. clap rejects the two together, so this cannot be
@@ -1442,7 +1445,7 @@ fn run_encode_command(command: Commands, feature_flags: &FeatureFlags) -> Comman
                 text_terminator,
                 dialect: common.dialect,
                 select: &select,
-                on_encode_unmappable: encode_only.unmappable,
+                on_encode_unmappable: encode_only.unmappable.value,
             },
             feature_flags,
         )
@@ -1525,7 +1528,7 @@ fn run_verify_command(command: Commands, feature_flags: &FeatureFlags) -> Comman
     };
     // Verify keeps its historical default budget of 10 when neither a flag
     // nor a profile sets one.
-    let value = common.max_errors.unwrap_or(10);
+    let value = common.max_errors.value.unwrap_or(10);
     let Ok(normalized_max_errors) = u32::try_from(value) else {
         return (
             Err(anyhow!(
@@ -1544,7 +1547,7 @@ fn run_verify_command(command: Commands, feature_flags: &FeatureFlags) -> Comman
         sample: sample.unwrap_or(5),
         strict_comments,
         execution_policy,
-        on_decode_unmappable: decode_only.unmappable,
+        on_decode_unmappable: decode_only.unmappable.value,
         dialect: common.dialect,
         select: &select,
     };

@@ -19,8 +19,8 @@ pub mod publish;
 /// Archived full-scope receipt written by `scripts/ci/qualification-receipt.sh`.
 ///
 /// Diagnostic `--profile ci` runs write `target/nextest/ci/junit.xml` and can
-/// overwrite each other. Qualification reads this archived copy first so a
-/// later partial run cannot silently replace the evidence.
+/// overwrite each other. Docs qualification requires this archived copy
+/// alongside the inventory from the same run.
 pub const QUALIFICATION_RECEIPT: &str = "target/qualification/junit.xml";
 
 #[derive(Default, Debug, Clone)]
@@ -38,11 +38,9 @@ fn junit_xml_paths() -> [PathBuf; 3] {
     ]
 }
 
-/// Return the active nextest junit report location used by docs verification.
+/// Return the active nextest junit report location for diagnostic summaries.
 ///
-/// The archived qualification receipt takes precedence. The legacy live paths
-/// remain readable so existing checkouts fail through scope validation rather
-/// than a missing-file error.
+/// PR insights can use a live report. The docs gate requires the archive.
 ///
 /// # Errors
 ///
@@ -305,27 +303,61 @@ impl TestInventory {
 ///
 /// # Errors
 ///
-/// Returns an error when the list output is not valid JSON.
+/// Returns an error for missing or malformed suite or testcase data.
 #[inline]
 pub fn listed_test_inventory(nextest_list_json: &str) -> Result<TestInventory> {
-    let parsed: serde_json::Value = serde_json::from_str(nextest_list_json)?;
+    parse_test_inventory(&serde_json::from_str(nextest_list_json)?)
+}
+
+/// Require the native platform used by the Ubuntu docs-truth job (#1195).
+/// Read the producer's nextest metadata, even when syncing on a different OS.
+///
+/// # Errors
+///
+/// Returns an error for a missing or incompatible platform, a cross-target
+/// build, or an inconsistent inventory.
+#[inline]
+pub fn qualification_test_inventory(nextest_list_json: &str) -> Result<TestInventory> {
+    let list: serde_json::Value = serde_json::from_str(nextest_list_json)?;
+    let host = list
+        .pointer("/rust-build-meta/platforms/host/platform/triple")
+        .and_then(serde_json::Value::as_str);
+    let targets = list
+        .pointer("/rust-build-meta/platforms/targets")
+        .and_then(serde_json::Value::as_array);
+    if host != Some("x86_64-unknown-linux-gnu") || !targets.is_some_and(Vec::is_empty) {
+        anyhow::bail!(
+            "docs-truth requires a native Ubuntu x86_64-unknown-linux-gnu inventory (host: {}); \
+             run `bash scripts/ci/qualification-receipt.sh` on Ubuntu",
+            host.unwrap_or("unknown")
+        );
+    }
+    let inventory = parse_test_inventory(&list)?;
+    let total = inventory.runnable.len() + inventory.ignored.len();
+    if list.get("test-count").and_then(serde_json::Value::as_u64) != Some(u64::try_from(total)?) {
+        anyhow::bail!("qualification inventory test-count does not match its {total} test IDs");
+    }
+    Ok(inventory)
+}
+
+fn parse_test_inventory(parsed: &serde_json::Value) -> Result<TestInventory> {
     let mut inventory = TestInventory {
         runnable: BTreeSet::new(),
         ignored: BTreeSet::new(),
     };
     let Some(suites) = parsed.get("rust-suites").and_then(|s| s.as_object()) else {
-        return Ok(inventory);
+        anyhow::bail!("missing nextest rust-suites");
     };
     for (suite, info) in suites {
         let Some(cases) = info.get("testcases").and_then(|c| c.as_object()) else {
-            continue;
+            anyhow::bail!("missing nextest testcases for {suite}");
         };
         for (name, meta) in cases {
             let id = format!("{suite}::{name}");
             let ignored = meta
                 .get("ignored")
                 .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
+                .ok_or_else(|| anyhow::anyhow!("missing or invalid ignored flag for {id}"))?;
             if ignored {
                 inventory.ignored.insert(id);
             } else {
@@ -341,7 +373,7 @@ pub fn listed_test_inventory(nextest_list_json: &str) -> Result<TestInventory> {
 ///
 /// # Errors
 ///
-/// Returns an error when the list output is not valid JSON.
+/// Returns an error for missing or malformed suite or testcase data.
 #[inline]
 pub fn listed_test_ids(nextest_list_json: &str) -> Result<BTreeSet<String>> {
     Ok(listed_test_inventory(nextest_list_json)?.runnable)
@@ -359,6 +391,12 @@ pub fn qualification_scope_error(
     receipt_ids: &BTreeSet<String>,
     current: &TestInventory,
 ) -> Option<String> {
+    if receipt_ids.is_empty() {
+        return Some(
+            "junit receipt has no runnable tests; run `bash scripts/ci/qualification-receipt.sh` on Ubuntu"
+                .into(),
+        );
+    }
     if receipt_ids == &current.runnable {
         return None;
     }

@@ -17,17 +17,17 @@ fn archived_test_inventory() -> Result<TestInventory> {
     let path = Path::new(QUALIFICATION_INVENTORY);
     let json = fs::read_to_string(path).with_context(|| {
         format!(
-            "missing qualification inventory {}; regenerate it with `bash scripts/ci/qualification-receipt.sh`",
+            "missing qualification inventory {}; run `{JUNIT_RECEIPT_COMMAND}` on Ubuntu",
             path.display()
         )
     })?;
-    listed_test_inventory(&json).context("parsing qualification inventory")
+    qualification_test_inventory(&json).context("parsing qualification inventory")
 }
 use xtask::publish::{PlanFormat, run_plan};
 use xtask::{
-    Counts, TestInventory, architecture, candidate_identity, junit_xml_path, listed_test_inventory,
-    newest_test_source_mtime, perf, qualification_scope_error, receipt_test_ids, stale_gate_report,
-    stale_receipt_warning,
+    Counts, QUALIFICATION_RECEIPT, TestInventory, architecture, candidate_identity,
+    newest_test_source_mtime, perf, qualification_scope_error, qualification_test_inventory,
+    receipt_test_ids, stale_gate_report, stale_receipt_warning,
 };
 
 mod corpus;
@@ -117,7 +117,7 @@ fn usage() {
          architecture report                 Print the package ownership and dependency report\n\
          architecture report --format json   Print the report as JSON\n\
          architecture debt-generate          Explicitly regenerate the exact debt baseline\n\
-         docs sync-tests                     Sync test status from junit.xml\n\
+         docs sync-tests                     Sync test status from the Ubuntu qualification archive\n\
          docs verify-tests                   Verify test status is in sync\n\
          docs verify-all                     Verify all source-of-truth documentation invariants\n\
          docs verify-record-pipeline         Verify fixed/RDW evidence registry anchors\n\
@@ -175,17 +175,23 @@ fn receipt_failure_error(counts: &Counts) -> Option<String> {
 /// Load the active receipt and refuse it unless it covers the current
 /// workspace qualification scope and reports the current ignored-test count.
 fn load_receipt_evidence() -> Result<ReceiptEvidence> {
-    let path = junit_xml_path()?;
-    let bytes = fs::read(&path)?;
+    let path = Path::new(QUALIFICATION_RECEIPT).to_path_buf();
+    let bytes = fs::read(&path).with_context(|| {
+        format!("reading {QUALIFICATION_RECEIPT}; run `{JUNIT_RECEIPT_COMMAND}` on Ubuntu")
+    })?;
     let sha256 = format!("{:x}", sha2::Sha256::digest(&bytes));
     let xml = String::from_utf8(bytes).context("reading junit receipt as UTF-8")?;
-    let counts = xtask::junit_counts(&xml)?;
+    let counts = xtask::junit_counts(&xml).context("parsing qualification junit")?;
     if let Some(error) = receipt_failure_error(&counts) {
         bail!("{error}");
     }
     let inventory = archived_test_inventory()?;
-    if let Some(error) = qualification_scope_error(&receipt_test_ids(&xml), &inventory) {
+    let ids = receipt_test_ids(&xml);
+    if let Some(error) = qualification_scope_error(&ids, &inventory) {
         bail!("{error}");
+    }
+    if counts.passed != u64::try_from(ids.len())? {
+        bail!("junit receipt contains duplicate or unidentified runnable tests");
     }
     if counts.skipped != inventory.ignored_count() {
         bail!(

@@ -7,6 +7,22 @@
 
 All performance claims in copybook-rs documentation MUST reference canonical receipts from [`scripts/bench/perf.json`](../scripts/bench/perf.json). Historical performance targets are archived in [`HISTORICAL_PERFORMANCE.md`](HISTORICAL_PERFORMANCE.md) and MUST NOT be referenced as current metrics.
 
+### Decode measurement boundary (#1211)
+
+The historical `slo_validation/display_heavy_slo_80mbps` fixture supplied ASCII
+to the default CP037 decoder. Replaying the generator on `a0bd8aee` produced
+10,000 errors, zero processed records and zero JSONL rows. The same text
+encoded as CP037 produced 10,000 rows with zero errors. Retain the historical
+receipt and baseline for traceability only. The old COMP-3 generator decoded
+successfully on replay, but its timed series also lacked a success check.
+
+Only the [versioned decode workloads](../tools/copybook-bench/README.md#checked-decode-workloads)
+carry the new preflight evidence. Until comparable independent Linux samples
+have been reviewed under the [baseline methodology](../tools/copybook-bench/BASELINE_METHODOLOGY.md),
+the new timings are diagnostic. The blocking gate rejects a baseline without
+matching workload identities and successful decode evidence. Keep the existing
+baseline, floors and 5% tolerance in place pending a separate baseline decision.
+
 ## External-input Decode Telemetry
 
 The manual-only `.github/workflows/external-input-preflight.yml` workflow emits
@@ -136,11 +152,7 @@ sensitive paths (`crates/copybook-codec/**`, `tools/copybook-bench/**`, bench
 scripts):
 
 - **DISPLAY absolute floor**: ≥ 80 MiB/s (fails the build on breach).
-- **COMP-3 absolute floor**: ≥ 8 MiB/s. This is CI-grounded, not reference-
-  hardware: COMP-3 packed-decimal decode is throughput-bound at far lower rates
-  than DISPLAY (12–14 MiB/s on `ubuntu-latest`), and the per-record cost is
-  fundamental — throughput *decreases* with larger payloads. The 8 MiB/s floor
-  sits ~35% below the worst observed CI measurement to absorb runner variance.
+- **COMP-3 absolute floor**: ≥ 8 MiB/s.
 - **Relative regression gate**: > 5% slowdown versus the committed baseline at
   [`scripts/bench/baseline.json`](../scripts/bench/baseline.json), applied to
   both DISPLAY and COMP-3.

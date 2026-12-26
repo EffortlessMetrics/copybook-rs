@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use copybook_bench::{
     GateMetric,
     baseline::BaselineStore,
+    decode_workload::verified_metrics,
     evaluate_metric,
     reporting::PerformanceReport,
     slo::{COMP3_CI_FLOOR_MIBPS, COMP3_FLOOR_MIBPS, DISPLAY_FLOOR_MIBPS, REGRESSION_THRESHOLD_PCT},
@@ -258,23 +259,12 @@ fn show_summary(args: &[String]) {
     }
 }
 
-/// Extract a throughput value in MiB/s from a JSON object, looking in common
-/// locations across the receipt (`display_mibps`, `.summary.display_mibps`)
-/// and baseline (`display_mibps`) shapes. Returns `None` if absent.
-fn mibps_from(value: &Value, key: &str) -> Option<f64> {
-    value.get(key).and_then(Value::as_f64).or_else(|| {
-        value
-            .get("summary")
-            .and_then(|s| s.get(key))
-            .and_then(Value::as_f64)
-    })
-}
-
 /// `gate` subcommand: enforce perf floors + relative regression.
 ///
 /// Exits non-zero when an absolute floor is breached (DISPLAY ≥80 MiB/s,
 /// COMP-3 ≥8 MiB/s) or when either metric regresses beyond
-/// `--regression-threshold` percent versus the baseline.
+/// `--regression-threshold` percent versus the baseline. A supplied baseline
+/// must cover both validated workloads, even when both floors pass.
 #[allow(clippy::too_many_lines)]
 fn run_gate(args: &[String]) -> Result<ExitCode> {
     if args.len() < 3 {
@@ -293,15 +283,16 @@ fn run_gate(args: &[String]) -> Result<ExitCode> {
         match args[i].as_str() {
             "--baseline" => {
                 i += 1;
-                baseline_path = args.get(i).map(String::as_str).map(str::to_owned);
+                baseline_path = Some(args.get(i).context("missing --baseline path")?.clone());
             }
             "--regression-threshold" => {
                 i += 1;
-                if let Some(v) = args.get(i) {
-                    threshold = v
-                        .parse::<f64>()
-                        .with_context(|| format!("invalid --regression-threshold value: {v}"))?;
-                }
+                let v = args
+                    .get(i)
+                    .context("missing --regression-threshold value")?;
+                threshold = v
+                    .parse::<f64>()
+                    .with_context(|| format!("invalid --regression-threshold value: {v}"))?;
             }
             other => {
                 eprintln!("gate: unknown option '{other}'");
@@ -310,8 +301,8 @@ fn run_gate(args: &[String]) -> Result<ExitCode> {
         }
         i += 1;
     }
-    if threshold < 0.0 {
-        eprintln!("gate: --regression-threshold must be non-negative");
+    if !threshold.is_finite() || threshold < 0.0 {
+        eprintln!("gate: --regression-threshold must be finite and non-negative");
         return Ok(ExitCode::from(2));
     }
 
@@ -321,43 +312,38 @@ fn run_gate(args: &[String]) -> Result<ExitCode> {
             .with_context(|| format!("Failed to read receipt {receipt_path}"))?,
     )
     .with_context(|| format!("Failed to parse {receipt_path} as JSON"))?;
-    let receipt_display = mibps_from(&receipt_value, "display_mibps");
-    let receipt_comp3 = mibps_from(&receipt_value, "comp3_mibps");
+    let (display_current, comp3_current) = verified_metrics(&receipt_value)
+        .with_context(|| format!("gate: invalid decode receipt {receipt_path}"))?;
 
-    let (display_current, comp3_current) = match (receipt_display, receipt_comp3) {
-        (Some(d), Some(c)) => (d, c),
-        (None, _) => {
-            eprintln!("gate: receipt {receipt_path} is missing display_mibps");
-            return Ok(ExitCode::FAILURE);
-        }
-        (_, None) => {
-            eprintln!("gate: receipt {receipt_path} is missing comp3_mibps");
-            return Ok(ExitCode::FAILURE);
-        }
-    };
-
-    // Parse optional baseline.
-    let mut baseline_display = None;
-    let mut baseline_comp3 = None;
-    if let Some(path) = &baseline_path {
+    let rates = if let Some(path) = &baseline_path {
         let base_value: Value = serde_json::from_str(
             &std::fs::read_to_string(path)
                 .with_context(|| format!("Failed to read baseline {path}"))?,
         )
         .with_context(|| format!("Failed to parse baseline {path} as JSON"))?;
-        baseline_display = mibps_from(&base_value, "display_mibps");
-        baseline_comp3 = mibps_from(&base_value, "comp3_mibps");
-    }
+        match verified_metrics(&base_value) {
+            Ok(pair) => Some(pair),
+            Err(error) => {
+                eprintln!(
+                    "::error::gate: incompatible baseline {path}: {error}. A reviewed baseline for the same successful decode workloads is required (#1211)."
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let incompatible = baseline_path.is_some() && rates.is_none();
 
     let display = GateMetric {
         label: "DISPLAY",
         current: display_current,
-        baseline: baseline_display,
+        baseline: rates.map(|(display, _)| display),
     };
     let comp3 = GateMetric {
         label: "COMP-3",
         current: comp3_current,
-        baseline: baseline_comp3,
+        baseline: rates.map(|(_, comp3)| comp3),
     };
 
     // Both metrics enforce their absolute floor plus the relative regression gate.
@@ -366,9 +352,13 @@ fn run_gate(args: &[String]) -> Result<ExitCode> {
         evaluate_metric(&comp3, true, COMP3_CI_FLOOR_MIBPS, threshold),
     ];
 
-    let any_failed = print_gate_table(&outcomes);
+    // Still report absolute breaches when a relative comparison is impossible.
+    let any_failed = print_gate_table(&outcomes) || incompatible;
 
-    let summary = if baseline_path.is_some() {
+    let summary = if incompatible {
+        "Perf gate: FAILED (incompatible baseline, only absolute floors could be evaluated)"
+            .to_owned()
+    } else if baseline_path.is_some() {
         format!(
             "Perf gate: {} (DISPLAY floor ≥{:.0} MiB/s, COMP-3 floor ≥{:.0} MiB/s, regression threshold -{:.0}% vs baseline)",
             if any_failed { "FAILED" } else { "passed" },

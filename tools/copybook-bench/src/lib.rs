@@ -8,6 +8,7 @@
 #![allow(clippy::missing_inline_in_public_items)]
 
 pub mod baseline;
+pub mod decode_workload;
 pub mod external_input;
 pub mod health;
 pub mod memory;

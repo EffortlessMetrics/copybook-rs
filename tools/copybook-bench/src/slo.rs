@@ -8,20 +8,15 @@
 
 /// Minimum DISPLAY-heavy decode throughput enforced by the absolute floor gate.
 ///
-/// Measured in MiB/s. The CI SLO bench comfortably exceeds this (~1.5 GiB/s on
-/// `ubuntu-latest`), so the floor has wide headroom. The `bench-report gate`
-/// subcommand fails the build when a receipt reports below this value.
+/// The historical ASCII-as-CP037 fixture measured failed records (#1211).
+/// Keep the configured floor independent of that series.
 pub const DISPLAY_FLOOR_MIBPS: f64 = 80.0;
 
 /// Minimum COMP-3-heavy decode throughput enforced by the absolute floor gate
 /// on CI.
 ///
-/// Measured in MiB/s. COMP-3 packed-decimal decode is throughput-bound at far
-/// lower rates than DISPLAY: the SLO bench measures 12–14 MiB/s on
-/// `ubuntu-latest` (and the per-record cost is fundamental, not a fixture-size
-/// artifact — throughput *decreases* with larger payloads). This CI-grounded
-/// floor is set ~35% below the worst observed CI measurement to absorb runner
-/// variance while still catching a real (halving) regression.
+/// This policy predates the versioned decode checks. Retain it while the
+/// successful series awaits independent baseline review (#1211).
 pub const COMP3_CI_FLOOR_MIBPS: f64 = 8.0;
 
 /// Reference-hardware COMP-3 baseline (58 MiB/s on WSL2 / Ryzen 9 9950X3D).

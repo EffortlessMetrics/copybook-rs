@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 name: Perf Gate
 # Blocking performance regression gate. Fails PRs that regress DISPLAY
-# throughput below 80 MiB/s or that regress either metric more than 5% versus
-# the committed baseline at scripts/bench/baseline.json.
+# throughput below 80 MiB/s, COMP-3 below 8 MiB/s, or either metric more
+# than 5% versus a comparable committed baseline. Incompatible inputs block
+# comparison, including the historic DISPLAY failure-path series (#1211).
 #
 # This is the *blocking* companion to the advisory perf.yml workflow. It runs
 # the canonical SLO benchmarks on ubuntu-latest and enforces floors/regression
@@ -14,6 +15,8 @@ on:
       - "tools/copybook-bench/**"
       - "crates/copybook-codec/**"
       - "scripts/bench.sh"
+      - "scripts/bench-enhanced.sh"
+      - "scripts/bench/baseline.json"
       - "scripts/bench.bat"
       - "Cargo.lock"
       - "Cargo.toml"
@@ -42,9 +45,15 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Check decode preflights and gate fixtures
+        run: cargo test -p copybook-bench --lib --test gate_test --test ci_integration
+
       - name: Run benches (canonical SLO workloads)
         run: bash scripts/bench.sh
         # Produces scripts/bench/perf.json on the canonical ubuntu-latest runner.
+
+      - name: Verify the sealed measurement belongs to this checkout
+        run: bash scripts/ci/validate-soak-receipt.sh scripts/bench/perf.json "$GITHUB_SHA"
 
       - name: Build gate tool
         run: cargo build --release -p copybook-bench
@@ -54,4 +63,3 @@ jobs:
           ./target/release/bench-report gate scripts/bench/perf.json \
             --baseline scripts/bench/baseline.json \
             --regression-threshold 5.0
-        # Exits non-zero on DISPLAY floor breach or >5% regression vs baseline.

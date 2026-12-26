@@ -36,7 +36,6 @@ import argparse
 import subprocess
 import sys
 import tempfile
-import tomllib
 from collections import Counter
 from pathlib import Path
 
@@ -112,28 +111,40 @@ def _pending(revision: str) -> list[str]:
 
 
 def _bullets(batch: str) -> Counter[tuple[str, str]]:
-    """Keep section and multiplicity. Changie's changeFormat is '- {{.Body}}'."""
+    """Keep section and multiplicity. Changie's changeFormat is '- {{.Body}}'.
+
+    Curated notes may wrap a bullet onto indented lines, which stay part of it.
+    """
     result: Counter[tuple[str, str]] = Counter()
-    heading = ""
+    heading = bullet = ""
     sections = iter(f"### {kind.title()}" for kind in KNOWN_KINDS)
     for i, line in enumerate(batch.splitlines()):
         if not line or (i == 0 and line.startswith("## ")):
+            bullet = ""
             continue
         if line.startswith("### "):
             if line not in sections:
                 raise ValueError(f"unknown, duplicate or out-of-order change kind: {line}")
-            heading = line
+            heading, bullet = line, ""
         elif heading and line.startswith("- ") and line[2:].strip():
-            result[heading, line] += 1
+            bullet = line
+            result[heading, bullet] += 1
+        elif bullet and line.startswith("  ") and line.strip():
+            result[heading, bullet] -= 1
+            bullet += "\n" + line
+            result[heading, bullet] += 1
         else:
-            raise ValueError("expected a change kind or a single nonempty bullet")
-    return result
+            raise ValueError("expected a change kind or a nonempty bullet")
+    return +result
 
 
 def _late_batch(
     changes: list[tuple[str, str]], deleted: list[str], base: str, head: str
 ) -> str:
     """Check a late batch against both Git endpoints. Fail closed on unavailable proof."""
+    # Python 3.10 lacks tomllib. Only this check needs it.
+    import tomllib
+
     version = tomllib.loads(_read_at(base, "Cargo.toml"))["workspace"]["package"]["version"]
     target = f".changes/v{version}.md"
     expected = {("M", target), ("M", "CHANGELOG.md")}
@@ -167,7 +178,7 @@ def _late_batch(
         )
     additions = _bullets(rendered)
     if additions.total() != len(deleted):
-        raise ValueError("expected one single-line Changie bullet per deleted fragment")
+        raise ValueError("expected one Changie bullet per deleted fragment")
     if _bullets(before) + additions != _bullets(after):
         raise ValueError(f"{target} must retain prior bullets and add each deleted fragment under its kind")
     return f"verified {len(deleted)} late fragment(s) in {target} and CHANGELOG.md"
@@ -245,7 +256,7 @@ def classify(
         if base and not product and not other_deletions and not present_fragments:
             try:
                 return True, [_late_batch(changes, deleted_unreleased, base, head)]
-            except (KeyError, OSError, ValueError, subprocess.CalledProcessError) as exc:
+            except (ImportError, KeyError, OSError, ValueError, subprocess.CalledProcessError) as exc:
                 return False, [f"could not verify late release notes: {exc}"]
         failures.append(
             "unreleased fragments deleted without a replacement note: "

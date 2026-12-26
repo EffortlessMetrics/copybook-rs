@@ -130,6 +130,7 @@ release. From the committed preparation branch, run the same comparison as CI
 with the current base and head.
 
 ```bash
+set -o pipefail  # a failed comparison must not pass as "no changes"
 git diff --name-status --find-renames origin/main HEAD |
   python3 scripts/ci/changelog_gate.py --base origin/main --head HEAD
 python3 scripts/ci/test_changelog_gate.py

@@ -205,6 +205,19 @@ class LateBatchTests(unittest.TestCase):
             with self.subTest(batch=batch):
                 self.assertFalse(self.check_batch(batch)[0])
 
+    def test_retains_a_wrapped_curated_bullet(self) -> None:
+        wrapped = self.before + "- Curated fix that\n  wraps onto a second line.\n"
+        self.blobs["base", self.target] = wrapped
+        additions = self.docs_note + self.record_note
+        passing, reasons = self.check_batch(wrapped + additions)
+        self.assertTrue(passing, reasons)
+        # The continuation is part of the note, so losing or editing it fails.
+        for changed in [
+            wrapped.replace("  wraps onto a second line.\n", ""),
+            wrapped.replace("second line", "third line"),
+        ]:
+            self.assertFalse(self.check_batch(changed + additions)[0])
+
     def test_existing_bullet_is_not_proof_of_an_addition(self) -> None:
         self.blobs["base", self.target] = self.before + self.record_note
         self.assertFalse(self.check_batch(self.after)[0])

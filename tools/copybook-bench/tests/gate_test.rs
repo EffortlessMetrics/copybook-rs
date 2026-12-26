@@ -235,6 +235,13 @@ fn absolute_floor_boundaries_pass() {
     assert!(!evaluate_metric(&comp3, true, COMP3_CI_FLOOR_MIBPS, THRESHOLD).failed);
 }
 
+// These synthetic outcomes must never overwrite the actual CI gate summary.
+fn gate_command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_bench-report"));
+    command.env_remove("GITHUB_STEP_SUMMARY");
+    command
+}
+
 #[test]
 fn gate_cli_fails_closed_for_missing_and_malformed_receipts() {
     let temp = tempdir().expect("create gate fixture directory");
@@ -243,7 +250,7 @@ fn gate_cli_fails_closed_for_missing_and_malformed_receipts() {
     fs::write(&malformed, "{not-json").expect("write malformed gate fixture");
 
     for receipt in [&missing, &malformed] {
-        let status = Command::new(env!("CARGO_BIN_EXE_bench-report"))
+        let status = gate_command()
             .args(["gate", receipt.to_str().expect("fixture path is UTF-8")])
             .status()
             .expect("run bench-report gate");
@@ -283,7 +290,7 @@ fn gate(receipt: &Value, baseline: Option<&Value>) -> std::process::Output {
     let dir = tempdir().unwrap();
     let current = dir.path().join("perf.json");
     fs::write(&current, receipt.to_string()).unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_bench-report"));
+    let mut command = gate_command();
     command.arg("gate").arg(current);
     if let Some(value) = baseline {
         let path = dir.path().join("baseline.json");
@@ -344,7 +351,7 @@ fn gate_cli_rejects_missing_policy_arguments_and_nonfinite_thresholds() {
         &["--regression-threshold", "inf"],
         &["--regression-threshold", "-1"],
     ] {
-        let result = Command::new(env!("CARGO_BIN_EXE_bench-report"))
+        let result = gate_command()
             .arg("gate")
             .arg(&receipt)
             .args(options)

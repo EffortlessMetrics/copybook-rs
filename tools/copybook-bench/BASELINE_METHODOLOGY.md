@@ -65,75 +65,69 @@ cargo build --release --workspace
 
 ### Step 2: Execute 5 Independent Measurement Runs
 
-Run the benchmark suite 5 times with consistent configuration:
+Use an isolated checkout on the same Linux runner class and toolchain for
+each set of five independent measurements. Keep each sealed receipt and raw
+Criterion directory together. The script checks both complete decode inputs
+before timing and pins the CI target CPU. Do not mix the historical ASCII
+failure path or per-record microbenchmarks into this study (#1211).
 
 ```bash
-# Run 1
-PERF=1 cargo bench --package copybook-bench --bench decode_performance -- --save-baseline run1
-
-# Run 2
-PERF=1 cargo bench --package copybook-bench --bench decode_performance -- --save-baseline run2
-
-# Run 3
-PERF=1 cargo bench --package copybook-bench --bench decode_performance -- --save-baseline run3
-
-# Run 4
-PERF=1 cargo bench --package copybook-bench --bench decode_performance -- --save-baseline run4
-
-# Run 5
-PERF=1 cargo bench --package copybook-bench --bench decode_performance -- --save-baseline run5
+set -euo pipefail
+evidence=$(mktemp -d)
+echo "Saving decode evidence in $evidence"
+for run in {1..5}; do
+    directory="$evidence/run$run"
+    CRITERION_HOME="$directory/criterion" PERF_RECEIPT_PATH="$directory/perf.json" \
+        bash scripts/bench.sh
+    bash scripts/ci/validate-soak-receipt.sh "$directory/perf.json" "$(git rev-parse HEAD)"
+done
 ```
-
-**Duration**: Each run takes approximately 5-10 minutes.
-
-**Environment Variables**:
-- `PERF=1`: Enables performance mode with optimized settings
-
-**Criterion Settings**:
-- Warmup time: 3 seconds
-- Measurement time: 10 seconds
-- Sample size: 100 iterations
-- Confidence level: 95%
 
 ### Step 3: Extract and Analyze Results
 
-Extract performance metrics from Criterion output:
+Read each series separately. Verify the same workload IDs, input and copybook
+digests, record counts, runner, compiler, profile and CPU target across runs.
+Review the raw `sample.json`, `benchmark.json` and `estimates.json` alongside each
+receipt. Each mean below is the duration in nanoseconds for 10,000 records.
 
 ```bash
-# Extract DISPLAY-heavy benchmark results (10000 records)
-for run in {1..5}; do
-    cat target/criterion/decode_display_heavy/single_threaded/10000/run${run}/estimates.json \
-        | jq '.mean.point_estimate'
-done
-
-# Extract COMP-3-heavy benchmark results (10000 records)
-for run in {1..5}; do
-    cat target/criterion/decode_comp3_heavy/single_threaded/10000/run${run}/estimates.json \
-        | jq '.mean.point_estimate'
+for id in display_cp037_v1 comp3_packed_v1; do
+    for run in {1..5}; do
+        directory="$evidence/run$run"
+        jq -er --arg name "slo_validation/$id" \
+            '.benchmarks[] | select(.name == $name) | [.name, .sample_count, .mean_ns] | @tsv' \
+            "$directory/perf.json"
+        jq -er '.mean.point_estimate' \
+            "$directory/criterion/slo_validation/$id/new/estimates.json"
+    done
 done
 ```
 
 ### Step 4: Calculate Statistical Variance
 
-Compute mean, standard deviation, and coefficient of variation (CV):
+Calculate the mean, sample standard deviation and coefficient of variation
+(CV) for each workload from the five verified runs.
 
-```python
-import statistics
+```bash
+python3 - "$evidence" <<'PY'
+import json, statistics, sys
+from pathlib import Path
 
-# Example measurements (nanoseconds)
-display_times = [21350634.96, 23961000.00, 23200000.00, 23620000.00, 24070000.00]
-
-# Calculate statistics
-mean = statistics.mean(display_times)
-stdev = statistics.stdev(display_times)
-cv = (stdev / mean) * 100
-
-print(f"Mean: {mean/1e6:.2f} ms")
-print(f"Std Dev: {stdev/1e6:.2f} ms")
-print(f"CV: {cv:.2f}%")
-
-# Validate CV < 5% threshold
-assert cv < 5.0, f"Variance {cv:.2f}% exceeds 5% threshold"
+runs = [json.loads((Path(sys.argv[1]) / f"run{i}/perf.json").read_text()) for i in range(1, 6)]
+for key in ("commit", "runner", "toolchain", "build_profile", "target_cpu", "environment"):
+    if any(run[key] != runs[0][key] for run in runs):
+        raise SystemExit(f"Inconsistent {key}")
+for name in ("display_cp037_v1", "comp3_packed_v1"):
+    rows = [next(b for b in run["benchmarks"] if b["name"] == f"slo_validation/{name}") for run in runs]
+    if any(row["preflight"] != rows[0]["preflight"] for row in rows):
+        raise SystemExit(f"Inconsistent preflight for {name}")
+    times = [row["mean_ns"] for row in rows]
+    mean, sd = statistics.mean(times), statistics.stdev(times)
+    cv = sd / mean * 100
+    print(f"{name} mean {mean:.2f} ns, standard deviation {sd:.2f} ns, CV {cv:.2f}%")
+    if cv >= 5 or any(abs(t - mean) > 2 * sd for t in times):
+        raise SystemExit(f"Linux variance criteria failed for {name}")
+PY
 ```
 
 **Acceptance Criteria**:
@@ -143,9 +137,17 @@ assert cv < 5.0, f"Variance {cv:.2f}% exceeds 5% threshold"
 
 **WSL2 Exception**: CV up to 8% is acceptable for WSL2 environments due to virtualization overhead. Document this in `HARDWARE_SPECS.md`.
 
-### Step 5: Promote Canonical Baseline
+### Step 5: Review the baseline decision
 
-Promote the validated measurements to the canonical baseline:
+Submit comparable Linux evidence for separate review before changing the
+blocking baseline at `scripts/bench/baseline.json`. Keep its existing values
+and the 5% regression threshold until then. See the [decode measurement
+policy](../../docs/PERFORMANCE_GOVERNANCE.md#decode-measurement-boundary-1211).
+
+### Historical promotion examples for issue #49
+
+The following local baseline example and steps 6–8 describe the older report
+format. They cannot establish a baseline for the checked decode workloads.
 
 ```bash
 # Create baseline JSON
@@ -373,7 +375,11 @@ The full receipt is committed at
 [`scripts/bench/perf-linux-native.json`](../../scripts/bench/perf-linux-native.json)
 (`artifact_class: supplementary-native-linux`).
 
-### Reproduce
+### Historical reproduction
+
+The commands below describe the original #546 study. The DISPLAY series
+predates the CP037 correction and timed the failure path. Use steps 2–4
+above for the versioned workloads.
 
 ```bash
 # 1. Throughput (2+ runs for run-to-run variance)

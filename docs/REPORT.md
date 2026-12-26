@@ -5,7 +5,7 @@
 
 **Status**: ⚠️ **Engineering Preview (v0.8.1 shipped, v0.9.0 in requalification)** - See
 [ROADMAP.md](ROADMAP.md) for adoption guidance
-**Last Updated**: 2026-12-14
+**Last Updated**: 2026-12-25
 
 **Readiness**: Cautious Adoption Recommended - See
 [Readiness Assessment](#readiness-assessment) below
@@ -107,7 +107,7 @@ Comprehensive support for mainframe data formats:
 - Alphanumeric fields with full EBCDIC/ASCII conversion
 - Zoned decimal with proper sign handling (EBCDIC zones and ASCII overpunch)
 - Packed decimal (COMP-3) with enhanced nibble sign processing
-- Binary integers with explicit width support (BINARY(1), BINARY(2), etc.)
+- Binary integers with explicit widths of 2, 4 or 8 bytes (`BINARY(2)`, `BINARY(4)`, `BINARY(8)`)
 - Signed fields across all numeric types
 
 ### Structure Features

@@ -1,0 +1,3 @@
+kind: fixed
+body: Keep the source of the JSON number mode, decode and encode unmappable-character policies, and error budget in resolved CLI inputs.
+time: 2026-12-26T20:31:17.946745415Z

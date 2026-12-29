@@ -181,7 +181,11 @@ fn compat_redefines_only_addition_is_compatible() {
 fn compat_invalid_base_is_inconclusive_exit_2() {
     let dir = tempfile::tempdir().expect("tempdir");
     let head = write_temp_file(&dir, "head.cpy", BASE_COPYBOOK);
-    let base = write_temp_file(&dir, "base.cpy", "       01  REC.\n           05  BAD PIC XXX(.\n");
+    let base = write_temp_file(
+        &dir,
+        "base.cpy",
+        "       01  REC.\n           05  BAD PIC XXX(.\n",
+    );
     cmd()
         .args(["compat"])
         .arg(&base)

@@ -174,7 +174,7 @@ fn compat_redefines_only_addition_is_compatible() {
         .success()
         .stdout(predicate::str::contains("compatible"))
         .stdout(predicate::str::contains("REC.FLD-N"))
-        .stdout(predicate::str::contains("Additive"));
+        .stdout(predicate::str::contains("(added)"));
 }
 
 #[test]

@@ -41,7 +41,6 @@ pub enum FailOnPolicy {
 /// Closed finding taxonomy (#1082 / #1099).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-#[non_exhaustive]
 pub enum FindingClassification {
     /// Byte layout refuses data the base accepted.
     Breaking,
@@ -67,8 +66,6 @@ pub enum FindingKind {
     SchemaField,
     /// Fixed record length changed.
     RecordLength,
-    /// Comparison scope limitation (informational).
-    LayoutCoverage,
 }
 
 /// One deterministic compatibility finding.
@@ -106,7 +103,6 @@ pub struct CompatScenarioChange {
     pub regression: bool,
     pub breaking: bool,
     pub improvement: bool,
-    pub classification: FindingClassification,
 }
 
 /// Schema row in report shape (legacy-compatible).
@@ -114,7 +110,6 @@ pub struct CompatScenarioChange {
 pub struct CompatSchemaChange {
     pub field: String,
     pub kind: String,
-    pub classification: FindingClassification,
     pub breaking: bool,
     pub base_offset: Option<u32>,
     pub base_len: Option<u32>,
@@ -142,14 +137,39 @@ pub struct CompatReport {
 }
 
 impl CompatReport {
-    /// Compact, declaration-ordered JSON bytes (stable across runs).
+    /// Pretty-printed JSON with deterministic finding order (stable across runs).
     #[must_use]
-    pub fn to_canonical_json(&self) -> String {
-        serde_json::to_string(self).unwrap_or_else(|_| {
+    pub fn to_json_pretty(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_else(|_| {
             format!(
-                "{{\"schema_version\":\"{COMPAT_REPORT_SCHEMA_VERSION}\",\"verdict\":\"inconclusive\"}}"
+                "{{\n  \"schema_version\": \"{COMPAT_REPORT_SCHEMA_VERSION}\",\n  \"verdict\": \"inconclusive\"\n}}"
             )
         })
+    }
+}
+
+/// Stable sort for machine findings (classification, kind, identity).
+fn sort_findings(findings: &mut [CompatFinding]) {
+    findings.sort_by(finding_sort_key);
+}
+
+fn finding_sort_key(left: &CompatFinding, right: &CompatFinding) -> std::cmp::Ordering {
+    let left_class = finding_class_rank(left.classification);
+    let right_class = finding_class_rank(right.classification);
+    left_class
+        .cmp(&right_class)
+        .then_with(|| left.kind.cmp(&right.kind))
+        .then_with(|| left.identity.cmp(&right.identity))
+}
+
+const fn finding_class_rank(classification: FindingClassification) -> u8 {
+    match classification {
+        FindingClassification::Breaking => 0,
+        FindingClassification::Blocked => 1,
+        FindingClassification::Semantic => 2,
+        FindingClassification::Risky => 3,
+        FindingClassification::Additive => 4,
+        FindingClassification::Cosmetic => 5,
     }
 }
 
@@ -183,52 +203,31 @@ pub fn compare_compat(
         .iter()
         .map(|change| scenario_row(change, &mut findings))
         .collect();
+    if let Some(diff) = schema_diff
+        && diff.lrecl_changed()
+    {
+        findings.push(CompatFinding {
+            kind: FindingKind::RecordLength,
+            classification: FindingClassification::Breaking,
+            identity: "record.length".to_owned(),
+            base_rank: None,
+            head_rank: None,
+            base_signature: diff.base_lrecl.map(|value| value.to_string()),
+            head_signature: diff.head_lrecl.map(|value| value.to_string()),
+        });
+    }
     let schema_changes: Vec<CompatSchemaChange> = schema_diff.map_or_else(Vec::new, |diff| {
-        let mut rows = Vec::new();
-        if diff.lrecl_changed() {
-            rows.push(CompatSchemaChange {
-                field: "record.length".to_owned(),
-                kind: "changed".to_owned(),
-                classification: FindingClassification::Breaking,
-                breaking: true,
-                base_offset: None,
-                base_len: diff.base_lrecl,
-                head_offset: None,
-                head_len: diff.head_lrecl,
-            });
-            findings.push(CompatFinding {
-                kind: FindingKind::RecordLength,
-                classification: FindingClassification::Breaking,
-                identity: "record.length".to_owned(),
-                base_rank: None,
-                head_rank: None,
-                base_signature: diff.base_lrecl.map(|value| value.to_string()),
-                head_signature: diff.head_lrecl.map(|value| value.to_string()),
-            });
-        }
-        for change in &diff.changes {
-            rows.push(schema_row(change, &mut findings));
-        }
-        rows
+        diff.changes
+            .iter()
+            .map(|change| schema_row(change, &mut findings))
+            .collect()
     });
     let schema_breaking = schema_diff.is_some_and(SchemaDiff::is_breaking);
     let layout_limitations = layout_coverage_limitations();
-    for limit in &layout_limitations {
-        findings.push(CompatFinding {
-            kind: FindingKind::LayoutCoverage,
-            classification: FindingClassification::Cosmetic,
-            identity: limit.dimension.clone(),
-            base_rank: None,
-            head_rank: None,
-            base_signature: None,
-            head_signature: None,
-        });
+    sort_findings(&mut findings);
+    if verdict == CompatVerdict::Inconclusive {
+        findings.clear();
     }
-    findings.sort_by(|left, right| {
-        left.kind
-            .cmp(&right.kind)
-            .then_with(|| left.identity.cmp(&right.identity))
-    });
     CompatReport {
         schema_version: COMPAT_REPORT_SCHEMA_VERSION.to_owned(),
         stability_class: COMPAT_REPORT_STABILITY_CLASS.to_owned(),
@@ -341,7 +340,6 @@ fn scenario_row(
         regression: change.is_regression(),
         breaking: change.is_breaking(),
         improvement: !change.is_regression(),
-        classification,
     }
 }
 
@@ -352,10 +350,7 @@ fn schema_row(change: &FieldChange, findings: &mut Vec<CompatFinding>) -> Compat
         FieldChangeKind::Removed => "removed".to_owned(),
         FieldChangeKind::Changed => "changed".to_owned(),
     };
-    let breaking = matches!(
-        classification,
-        FindingClassification::Breaking | FindingClassification::Semantic
-    ) && change.kind != FieldChangeKind::Added;
+    let breaking = !matches!(change.kind, FieldChangeKind::Added);
     findings.push(CompatFinding {
         kind: FindingKind::SchemaField,
         classification,
@@ -368,7 +363,6 @@ fn schema_row(change: &FieldChange, findings: &mut Vec<CompatFinding>) -> Compat
     CompatSchemaChange {
         field: change.path.clone(),
         kind,
-        classification,
         breaking,
         base_offset: change.base.as_ref().map(|layout| layout.offset),
         base_len: change.base.as_ref().map(|layout| layout.len),
@@ -495,7 +489,51 @@ mod tests {
     }
 
     #[test]
-    fn canonical_json_is_byte_stable() {
+    fn findings_sort_is_independent_of_insertion_order() {
+        let mut findings = vec![
+            CompatFinding {
+                kind: FindingKind::Scenario,
+                classification: FindingClassification::Blocked,
+                identity: "z.last".to_owned(),
+                base_rank: Some(0),
+                head_rank: Some(4),
+                base_signature: None,
+                head_signature: None,
+            },
+            CompatFinding {
+                kind: FindingKind::SchemaField,
+                classification: FindingClassification::Additive,
+                identity: "a.first".to_owned(),
+                base_rank: None,
+                head_rank: None,
+                base_signature: None,
+                head_signature: None,
+            },
+            CompatFinding {
+                kind: FindingKind::Scenario,
+                classification: FindingClassification::Risky,
+                identity: "m.mid".to_owned(),
+                base_rank: Some(0),
+                head_rank: Some(1),
+                base_signature: None,
+                head_signature: None,
+            },
+        ];
+        sort_findings(&mut findings);
+        let ranked: Vec<_> = findings
+            .iter()
+            .map(|item| {
+                (
+                    finding_class_rank(item.classification),
+                    item.identity.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(ranked, vec![(1, "z.last"), (3, "m.mid"), (4, "a.first"),]);
+    }
+
+    #[test]
+    fn json_pretty_is_byte_stable() {
         use AssessmentStatus::Supported;
         let base = advise(
             vec![assessment("struct.odo.tail_fixed", Supported)],
@@ -522,6 +560,6 @@ mod tests {
             }),
             FailOnPolicy::Breaking,
         );
-        assert_eq!(first.to_canonical_json(), second.to_canonical_json());
+        assert_eq!(first.to_json_pretty(), second.to_json_pretty());
     }
 }

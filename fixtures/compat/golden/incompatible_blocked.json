@@ -1,1 +1,61 @@
-{"schema_version":"compat/2","stability_class":"beta","report_version":2,"verdict":"incompatible","fail_on":"breaking","base_fingerprint":"60caff8e6a5803019774d175812de7df7429a118802b872468e764a91d391e3f","head_fingerprint":null,"findings":[{"kind":"scenario","classification":"cosmetic","identity":"struct.field.alphanumeric","base_rank":0,"head_rank":0},{"kind":"scenario","classification":"blocked","identity":"unparsed","base_rank":0,"head_rank":5},{"kind":"layout-coverage","classification":"cosmetic","identity":"level-88"},{"kind":"layout-coverage","classification":"cosmetic","identity":"renames"}],"layout_limitations":[{"dimension":"level-88","detail":"Level-88 VALUE clauses are non-storage; resolved layout diff does not compare condition semantics."},{"dimension":"renames","detail":"Level-66 RENAMES aliases are non-storage; resolved layout diff does not compare rename spans."}],"changes":[{"scenario_id":"struct.field.alphanumeric","base":"supported","head":"not-applicable","base_rank":0,"head_rank":0,"regression":false,"breaking":false,"improvement":true,"classification":"cosmetic"},{"scenario_id":"unparsed","base":"not-applicable","head":"invalid","base_rank":0,"head_rank":5,"regression":true,"breaking":true,"improvement":false,"classification":"blocked"}],"schema_breaking":false,"base_lrecl":null,"head_lrecl":null,"schema_changes":[]}
+{
+  "schema_version": "compat/2",
+  "stability_class": "beta",
+  "report_version": 2,
+  "verdict": "incompatible",
+  "fail_on": "breaking",
+  "base_fingerprint": "60caff8e6a5803019774d175812de7df7429a118802b872468e764a91d391e3f",
+  "head_fingerprint": null,
+  "findings": [
+    {
+      "kind": "scenario",
+      "classification": "blocked",
+      "identity": "unparsed",
+      "base_rank": 0,
+      "head_rank": 5
+    },
+    {
+      "kind": "scenario",
+      "classification": "cosmetic",
+      "identity": "struct.field.alphanumeric",
+      "base_rank": 0,
+      "head_rank": 0
+    }
+  ],
+  "layout_limitations": [
+    {
+      "dimension": "level-88",
+      "detail": "Level-88 VALUE clauses are non-storage; resolved layout diff does not compare condition semantics."
+    },
+    {
+      "dimension": "renames",
+      "detail": "Level-66 RENAMES aliases are non-storage; resolved layout diff does not compare rename spans."
+    }
+  ],
+  "changes": [
+    {
+      "scenario_id": "struct.field.alphanumeric",
+      "base": "supported",
+      "head": "not-applicable",
+      "base_rank": 0,
+      "head_rank": 0,
+      "regression": false,
+      "breaking": false,
+      "improvement": true
+    },
+    {
+      "scenario_id": "unparsed",
+      "base": "not-applicable",
+      "head": "invalid",
+      "base_rank": 0,
+      "head_rank": 5,
+      "regression": true,
+      "breaking": true,
+      "improvement": false
+    }
+  ],
+  "schema_breaking": false,
+  "base_lrecl": null,
+  "head_lrecl": null,
+  "schema_changes": []
+}

@@ -1,10 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Compat command implementation.
-//!
-//! Compares two copybooks (base vs head) under identical effective options
-//! and reports scenario and resolved-schema findings through
-//! [`copybook::core::compat_compare`]. This module renders the report and maps
-//! the verdict to process exit codes.
 
 use crate::commands::support::OutputFormat;
 use crate::commands::support_advise::{analyze_copybook, parse_resolved_schema};
@@ -18,11 +13,7 @@ use std::path::Path;
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum, PartialEq, Eq)]
 pub enum FailOn {
-    /// Fail only when the head copybook newly refuses input the base
-    /// accepted (new `Rejected`, `Invalid`, or `ToolFailure` outcomes).
     Breaking,
-    /// Fail on any scenario outcome that got worse, including new
-    /// limits, beta, or unknown outcomes.
     Any,
 }
 
@@ -33,9 +24,6 @@ const fn fail_on_policy(fail_on: FailOn) -> FailOnPolicy {
     }
 }
 
-/// Compare two copybooks and exit non-zero when the change violates the
-/// `--fail-on` policy. Both sides are evaluated under identical options,
-/// so a reported change is always a copybook change, never an option skew.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     base: &Path,
@@ -72,7 +60,6 @@ fn verdict_exit(verdict: CompatVerdict) -> ExitCode {
     match verdict {
         CompatVerdict::Compatible => ExitCode::Ok,
         CompatVerdict::Incompatible => ExitCode::Encode,
-        // Distinct from policy failure (3) and tool/IO failure (4).
         CompatVerdict::Inconclusive => ExitCode::Data,
     }
 }
@@ -85,7 +72,7 @@ fn render(
     match output {
         OutputFormat::Table => render_table(report, schema_diff)?,
         OutputFormat::Json => {
-            let mut rendered = report.to_canonical_json();
+            let mut rendered = report.to_json_pretty();
             rendered.push('\n');
             write_stdout_all(rendered.as_bytes()).map_err(anyhow::Error::from)?;
         }
@@ -105,7 +92,13 @@ fn render_table(report: &CompatReport, schema_diff: Option<&SchemaDiff>) -> anyh
         let _ = writeln!(out, "no scenario changed between base and head");
     } else {
         for change in &report.changes {
-            let kind = format!("{:?}", change.classification);
+            let kind = if change.breaking {
+                "breaking"
+            } else if change.regression {
+                "regression"
+            } else {
+                "improvement"
+            };
             let _ = writeln!(
                 out,
                 "  {}: {:?} -> {:?} (rank {} -> {}, {kind})",
@@ -129,13 +122,10 @@ fn render_table(report: &CompatReport, schema_diff: Option<&SchemaDiff>) -> anyh
                 );
             }
             for change in &report.schema_changes {
-                if change.field == "record.length" {
-                    continue;
-                }
-                let label = format!("{:?}", change.classification);
+                let kind = if change.breaking { "breaking" } else { "added" };
                 let _ = writeln!(
                     out,
-                    "  field {}: {:?} -> {:?} bytes at {:?} -> {:?} ({label})",
+                    "  field {}: {:?} -> {:?} bytes at {:?} -> {:?} ({kind})",
                     change.field,
                     change.base_len,
                     change.head_len,
@@ -144,13 +134,6 @@ fn render_table(report: &CompatReport, schema_diff: Option<&SchemaDiff>) -> anyh
                 );
             }
         }
-    }
-    for limit in &report.layout_limitations {
-        let _ = writeln!(
-            out,
-            "  layout scope: {} — {}",
-            limit.dimension, limit.detail
-        );
     }
     write_stdout_all(out.as_bytes()).map_err(anyhow::Error::from)?;
     Ok(())

@@ -547,9 +547,9 @@ copybook compat <BASE> <HEAD> [OPTIONS]
 - `--codepage <CP>` - Character encoding under evaluation for both sides (default: cp037)
 - `--dialect <MODE>` - Dialect lever under evaluation for both sides: n, 0, 1
 - `--fail-on <LEVEL>` - Which changes fail: breaking (new refusals: Rejected, Invalid, ToolFailure), any (any worsening, including new limits, beta, or unknown) (default: breaking)
-- `--format <FORMAT>` - Output rendering: table, json (default: table). JSON uses the compact `compat/2` envelope with a closed finding taxonomy (`breaking`, `semantic`, `risky`, `blocked`, `cosmetic`, `additive`), per-scenario severity ranks, documented Level-88/RENAMES layout scope limits, and byte-stable serialization.
+- `--format <FORMAT>` - Output rendering: table, json (default: table). JSON uses the pretty-printed `compat/2` envelope with a finding taxonomy (`breaking`, `semantic`, `risky`, `blocked`, `cosmetic`, `additive`) in `findings`, per-scenario severity ranks in `changes`, Level-88/RENAMES coverage notes in `layout_limitations` (not duplicated as findings), and byte-stable key ordering.
 
-**Exit codes:** 0 = compatible under the `--fail-on` policy; 2 = inconclusive (the base copybook does not analyze or layout cannot be compared on both sides); 3 = incompatible under the `--fail-on` policy; 4 = tool/IO failure (unreadable copybook path). Usage and flag errors remain exit 3 (`CBKE`).
+**Exit codes:** 0 = compatible under the `--fail-on` policy; **2** = inconclusive (the base copybook does not analyze cleanly or layout cannot be compared on both sides)—this is a **breaking change** from earlier previews that lumped inconclusive with incompatible (exit 3); 3 = incompatible under the `--fail-on` policy; 4 = tool/IO failure (unreadable copybook path). Usage and flag errors remain exit 3 (`CBKE`).
 
 With `--fail-on any`, adding a limited, beta or unknown scenario counts as a
 regression. Removing a scenario alone does not. The JSON fields `base_lrecl`

@@ -572,7 +572,9 @@ change is always a copybook change, never an option skew.
 
 Exit codes:
   0 = compatible under the --fail-on policy
-  3 = incompatible or inconclusive
+  2 = inconclusive (comparison could not be established)
+  3 = incompatible under the --fail-on policy
+  4 = tool/IO failure (unreadable copybook path)
 
 Examples:
   copybook compat base.cpy head.cpy

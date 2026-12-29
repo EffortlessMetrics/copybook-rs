@@ -1,0 +1,3 @@
+kind: changed
+body: |-
+  **cli**: close `copybook compat` conformance gaps for #1099 — `compat/2` JSON adds the closed finding taxonomy, scenario severity ranks, layout scope limitations (Level-88 and RENAMES), and byte-stable compact output. Exit 2 is inconclusive (distinct from incompatible exit 3 and tool/IO exit 4); golden fixtures pin each classification.

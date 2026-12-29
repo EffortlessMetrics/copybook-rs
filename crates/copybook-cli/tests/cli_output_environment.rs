@@ -21,7 +21,11 @@ fn advise_and_compat_apply_enabled_features() {
 
     // Without the flag both reject the copybook and name the missing flag.
     assert!(dir.run(&advise).stdout.contains("CBKS609"));
-    assert_eq!(dir.run(&compat).code, 3);
+    assert_eq!(
+        dir.run(&compat).code,
+        2,
+        "unresolved layout on both sides is inconclusive"
+    );
 
     let run = dir.run(&[&flag[..], &advise].concat());
     assert!(!run.stdout.contains("CBKS609"), "{}", run.stdout);

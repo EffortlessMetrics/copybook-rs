@@ -4,7 +4,8 @@
 //! Validates identical copybooks report compatible (exit 0), a head
 //! copybook that newly refuses input reports incompatible (exit 3) under
 //! both policies, JSON output carries the machine-readable verdict, and an
-//! unreadable base is inconclusive (exit 3).
+//! unreadable base is a tool/IO failure (exit 4), and an invalid base copybook
+//! is inconclusive (exit 2).
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -75,6 +76,7 @@ fn compat_fail_on_any_json_reports_machine_verdict() {
     let stdout = String::from_utf8(assert.get_output().stdout.clone()).unwrap();
     let parsed: serde_json::Value =
         serde_json::from_str(&stdout).expect("compat --format json should produce valid JSON");
+    assert_eq!(parsed["schema_version"], "compat/2");
     assert_eq!(parsed["verdict"], "incompatible");
     assert_eq!(parsed["fail_on"], "any");
     let changes = parsed["changes"].as_array().expect("changes array");
@@ -85,6 +87,12 @@ fn compat_fail_on_any_json_reports_machine_verdict() {
     assert!(
         changes.iter().any(|change| change["breaking"] == true),
         "nested-ODO head must contain a breaking change, got: {parsed}"
+    );
+    assert!(
+        changes
+            .iter()
+            .any(|change| change.get("head_rank").is_some() && change.get("base_rank").is_some()),
+        "scenario rows must carry severity ranks"
     );
 }
 
@@ -166,7 +174,22 @@ fn compat_redefines_only_addition_is_compatible() {
         .success()
         .stdout(predicate::str::contains("compatible"))
         .stdout(predicate::str::contains("REC.FLD-N"))
-        .stdout(predicate::str::contains("(added)"));
+        .stdout(predicate::str::contains("Additive"));
+}
+
+#[test]
+fn compat_invalid_base_is_inconclusive_exit_2() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let head = write_temp_file(&dir, "head.cpy", BASE_COPYBOOK);
+    let base = write_temp_file(&dir, "base.cpy", "       01  REC.\n           05  BAD PIC XXX(.\n");
+    cmd()
+        .args(["compat"])
+        .arg(&base)
+        .arg(&head)
+        .assert()
+        .failure()
+        .code(2)
+        .stdout(predicate::str::contains("inconclusive"));
 }
 
 #[test]

@@ -211,15 +211,20 @@ fn explain_occurrence_byte_evidence_is_opt_in_bounded() {
         parsed["occurrence"]["redaction"]["byte_window_included"],
         true
     );
+    assert_eq!(
+        parsed["occurrence"]["byte_evidence"]["record_relative"],
+        serde_json::json!([0, 26])
+    );
+    assert_eq!(
+        parsed["occurrence"]["byte_evidence"]["focal_offset"],
+        10
+    );
     let hex = parsed["occurrence"]["byte_evidence"]["hex"]
         .as_str()
         .expect("hex window");
-    assert!(!hex.is_empty());
-    assert!(hex.len() <= 128, "hex must stay bounded");
-    let record_relative = parsed["occurrence"]["byte_evidence"]["record_relative"]
-        .as_array()
-        .expect("record_relative range");
-    assert_eq!(record_relative.len(), 2);
+    assert_eq!(hex, "F0F0F0F112345F67890D0000123457999FE385A2A340D9858396");
+    assert_eq!(hex.len(), 52, "window must be shorter than the 74-byte record");
+    assert!(hex.len() < 74 * 2);
 }
 
 #[test]

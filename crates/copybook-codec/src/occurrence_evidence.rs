@@ -95,6 +95,13 @@ pub fn evidence_for_decode_failure(
         } else if payload.is_empty() {
             limitations.push("Record payload is empty; no byte window can be shown.".to_string());
             None
+        } else if window_range(payload, error)
+            .is_some_and(|(start, end)| start == 0 && end == payload.len())
+        {
+            limitations.push(
+                "Byte window omitted because the bounded window would cover the entire record payload.".to_string(),
+            );
+            None
         } else {
             limitations
                 .push("Byte window could not be derived from the failure context.".to_string());
@@ -145,7 +152,7 @@ pub fn evidence_for_framing_failure(
     }
 }
 
-fn byte_window_for_payload(payload: &[u8], error: &Error) -> Option<OccurrenceByteWindow> {
+fn window_range(payload: &[u8], error: &Error) -> Option<(usize, usize)> {
     if payload.is_empty() {
         return None;
     }
@@ -154,7 +161,15 @@ fn byte_window_for_payload(payload: &[u8], error: &Error) -> Option<OccurrenceBy
         Some(offset) => centered_range(payload.len(), offset, BYTE_WINDOW_CTX),
         None => (0, payload.len().min(BYTE_WINDOW_FALLBACK)),
     };
-    let (start, end) = clamp_range(payload.len(), start, end);
+    Some(clamp_range(payload.len(), start, end))
+}
+
+fn byte_window_for_payload(payload: &[u8], error: &Error) -> Option<OccurrenceByteWindow> {
+    let (start, end) = window_range(payload, error)?;
+    if start == 0 && end == payload.len() {
+        return None;
+    }
+    let focal = error.context.as_ref().and_then(|ctx| ctx.byte_offset);
     let slice = payload.get(start..end)?;
     Some(OccurrenceByteWindow {
         hex: hex_upper(slice),
@@ -239,7 +254,7 @@ mod tests {
     }
 
     #[test]
-    fn short_record_clips_window_to_available_bytes() {
+    fn short_record_omits_window_when_bounds_cover_entire_payload() {
         let payload = [0xAB, 0xCD, 0xEF];
         let slots = evidence_for_decode_failure(
             &payload,
@@ -249,10 +264,57 @@ mod tests {
             false,
             true,
         );
-        let window = slots.byte_window.expect("window");
-        assert_eq!(window.start, 0);
-        assert_eq!(window.end, 3);
-        assert_eq!(window.hex, "ABCDEF");
+        assert!(!slots.redaction.byte_window_included);
+        assert!(slots.byte_window.is_none());
+        assert!(
+            slots
+                .limitations
+                .iter()
+                .any(|line| line.contains("entire record payload"))
+        );
+    }
+
+    #[test]
+    fn small_record_without_offset_omits_full_leading_window() {
+        let payload = [0u8; 64];
+        let err = Error::new(ErrorCode::CBKD301_RECORD_TOO_SHORT, "short");
+        let slots = evidence_for_decode_failure(
+            &payload,
+            &err,
+            RecordFormat::Fixed,
+            Codepage::CP037,
+            false,
+            true,
+        );
+        assert!(!slots.redaction.byte_window_included);
+        assert!(slots.byte_window.is_none());
+        assert!(
+            slots
+                .limitations
+                .iter()
+                .any(|line| line.contains("entire record payload"))
+        );
+    }
+
+    #[test]
+    fn centered_window_on_tiny_record_omits_full_coverage() {
+        let payload = [0u8; 32];
+        let slots = evidence_for_decode_failure(
+            &payload,
+            &err_with_offset(16),
+            RecordFormat::Fixed,
+            Codepage::CP037,
+            false,
+            true,
+        );
+        assert!(!slots.redaction.byte_window_included);
+        assert!(slots.byte_window.is_none());
+        assert!(
+            slots
+                .limitations
+                .iter()
+                .any(|line| line.contains("entire record payload"))
+        );
     }
 
     #[test]

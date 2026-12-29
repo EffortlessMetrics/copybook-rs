@@ -163,6 +163,63 @@ fn explain_occurrence_json_is_machine_readable() {
             .is_some_and(|s| s.contains("COMP-3")),
         "occurrence JSON must carry the field representation"
     );
+    assert_eq!(
+        parsed["occurrence"]["redaction"]["record_payload_excluded"],
+        true
+    );
+    assert_eq!(
+        parsed["occurrence"]["redaction"]["byte_window_included"],
+        false
+    );
+    assert!(
+        parsed["occurrence"]["evidence_limitations"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty()),
+        "default JSON must state evidence limitations"
+    );
+    assert!(
+        parsed["occurrence"]["attempted_interpretation"]["format"]
+            .as_str()
+            .is_some_and(|f| f == "fixed")
+    );
+    assert!(parsed["occurrence"].get("byte_evidence").is_none());
+}
+
+#[test]
+fn explain_occurrence_byte_evidence_is_opt_in_bounded() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (copybook, data) = corrupted_comp3(&dir);
+    let assert = cmd()
+        .args([
+            "explain",
+            "--copybook",
+            copybook.to_str().expect("copybook path"),
+            "--input",
+            data.to_str().expect("data path"),
+            "--record-format",
+            "fixed",
+            "--format",
+            "json",
+            "--byte-evidence",
+        ])
+        .assert()
+        .success();
+    let stdout = String::from_utf8(assert.get_output().stdout.clone()).unwrap();
+    let parsed: serde_json::Value =
+        serde_json::from_str(&stdout).expect("occurrence --format json is valid JSON");
+    assert_eq!(
+        parsed["occurrence"]["redaction"]["byte_window_included"],
+        true
+    );
+    let hex = parsed["occurrence"]["byte_evidence"]["hex"]
+        .as_str()
+        .expect("hex window");
+    assert!(!hex.is_empty());
+    assert!(hex.len() <= 128, "hex must stay bounded");
+    let record_relative = parsed["occurrence"]["byte_evidence"]["record_relative"]
+        .as_array()
+        .expect("record_relative range");
+    assert_eq!(record_relative.len(), 2);
 }
 
 #[test]

@@ -158,6 +158,7 @@ fn strict_explain_names_reserved_identity() {
             codepage: Codepage::ASCII,
             target_record: None,
             code_filter: None,
+            include_byte_evidence: false,
         },
     )
     .expect("explain runs");
@@ -221,6 +222,7 @@ fn lenient_mode_continues_on_every_library_path() {
             codepage: Codepage::ASCII,
             target_record: None,
             code_filter: None,
+            include_byte_evidence: false,
         },
     )
     .expect("explain runs");

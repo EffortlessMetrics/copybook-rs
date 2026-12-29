@@ -15,7 +15,8 @@ use crate::exit_codes::ExitCode;
 use crate::write_stdout_all;
 use copybook::codec::diagnose::shell_quote;
 use copybook::codec::occurrence::{
-    Occurrence, OccurrenceAbsence, OccurrenceOptions, OccurrenceOutcome, explain_occurrence,
+    Occurrence, OccurrenceAbsence, OccurrenceByteWindow, OccurrenceEvidenceSlots,
+    OccurrenceOptions, OccurrenceOutcome, explain_occurrence,
 };
 use copybook::codec::{
     Codepage, DecodeOptions, JsonNumberMode, RawMode, RecordFormat, UnmappablePolicy,
@@ -56,6 +57,8 @@ pub struct ExplainArgs<'a> {
     pub dialect: copybook::core::dialect::Dialect,
     /// Feature flags for parsing (occurrence mode).
     pub feature_flags: &'a copybook::core::FeatureFlags,
+    /// Include a bounded hex byte window around the failure (occurrence mode).
+    pub byte_evidence: bool,
 }
 
 /// Resolved interpretation a failure pointer replays: everything the
@@ -115,6 +118,50 @@ pub fn explain_command(code: &str, replay: &ExplainReplay<'_>) -> String {
         command.push_str(" --strict-comments");
     }
     command
+}
+
+fn json_evidence_slots(evidence: &OccurrenceEvidenceSlots) -> serde_json::Value {
+    let mut value = serde_json::json!({
+        "attempted_interpretation": {
+            "format": format!("{:?}", evidence.attempted_interpretation.format).to_lowercase(),
+            "codepage": evidence.attempted_interpretation.codepage.to_string(),
+            "strict": evidence.attempted_interpretation.strict,
+        },
+        "redaction": {
+            "record_payload_excluded": evidence.redaction.record_payload_excluded,
+            "byte_window_requested": evidence.redaction.byte_window_requested,
+            "byte_window_included": evidence.redaction.byte_window_included,
+        },
+        "evidence_limitations": evidence.limitations,
+    });
+    if let (Some(obj), Some(window)) = (value.as_object_mut(), evidence.byte_window.as_ref()) {
+        obj.insert("byte_evidence".to_string(), json_byte_window(window));
+    }
+    value
+}
+
+fn json_byte_window(window: &OccurrenceByteWindow) -> serde_json::Value {
+    serde_json::json!({
+        "hex": window.hex,
+        "record_relative": [window.start, window.end],
+        "focal_offset": window.focal_offset,
+    })
+}
+
+fn write_evidence_text(out: &mut String, evidence: &OccurrenceEvidenceSlots) {
+    if let Some(window) = evidence.byte_window.as_ref() {
+        let _ = writeln!(
+            out,
+            "Byte window [{}, {}): {}",
+            window.start, window.end, window.hex
+        );
+    }
+    if !evidence.limitations.is_empty() {
+        let _ = writeln!(out, "Evidence limitations:");
+        for limitation in &evidence.limitations {
+            let _ = writeln!(out, "  - {limitation}");
+        }
+    }
 }
 
 /// Explain one stable error identity, or one failure occurrence.
@@ -263,6 +310,7 @@ fn run_occurrence(
             codepage: args.codepage,
             target_record: args.record,
             code_filter: code_filter.clone(),
+            include_byte_evidence: args.byte_evidence,
         },
     )?;
 
@@ -314,6 +362,7 @@ fn render_occurrence(
             if let Some(representation) = occurrence.representation.as_deref() {
                 let _ = writeln!(out, "Representation: {representation}");
             }
+            write_evidence_text(&mut out, &occurrence.evidence);
             let _ = writeln!(
                 out,
                 "Format: {}, Codepage: {}",
@@ -334,6 +383,24 @@ fn render_occurrence(
             write_stdout_all(out.as_bytes())?;
         }
         ExplainFormat::Json => {
+            let evidence = json_evidence_slots(&occurrence.evidence);
+            let mut occurrence_json = serde_json::json!({
+                "record": occurrence.record_index,
+                "records_scanned": occurrence.records_scanned,
+                "physical_offset": occurrence.physical_offset,
+                "field": occurrence.field_path,
+                "field_bytes": occurrence.field_range.map(|(start, len)| serde_json::json!([start, start + len])),
+                "representation": occurrence.representation,
+                "format": format!("{:?}", occurrence.format).to_lowercase(),
+                "codepage": occurrence.codepage.to_string(),
+            });
+            if let Some(obj) = occurrence_json.as_object_mut()
+                && let Some(evidence_obj) = evidence.as_object()
+            {
+                for (key, value) in evidence_obj {
+                    obj.insert(key.clone(), value.clone());
+                }
+            }
             let value = serde_json::json!({
                 "code": entry.code,
                 "family": family,
@@ -342,16 +409,7 @@ fn render_occurrence(
                 "context": entry.context,
                 "resolution": entry.resolution,
                 "failure": occurrence.message,
-                "occurrence": {
-                    "record": occurrence.record_index,
-                    "records_scanned": occurrence.records_scanned,
-                    "physical_offset": occurrence.physical_offset,
-                    "field": occurrence.field_path,
-                    "field_bytes": occurrence.field_range.map(|(start, len)| serde_json::json!([start, start + len])),
-                    "representation": occurrence.representation,
-                    "format": format!("{:?}", occurrence.format).to_lowercase(),
-                    "codepage": occurrence.codepage.to_string(),
-                },
+                "occurrence": occurrence_json,
             });
             let mut rendered = serde_json::to_string_pretty(&value)
                 .unwrap_or_else(|_| "{\"error\":\"json render failed\"}".to_string());

@@ -290,6 +290,7 @@ fn run_explain_command(command: Commands, feature_flags: &FeatureFlags) -> Comma
         strict,
         strict_comments,
         dialect,
+        byte_evidence,
     } = command
     else {
         return dispatch_mismatch("explain");
@@ -312,6 +313,7 @@ fn run_explain_command(command: Commands, feature_flags: &FeatureFlags) -> Comma
             strict_comments,
             dialect: copybook::core::dialect::Dialect::from(resolved),
             feature_flags,
+            byte_evidence,
         }),
         "explain",
     )

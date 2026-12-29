@@ -8,6 +8,7 @@ mod test_utils;
 
 use assert_cmd::cargo::cargo_bin_cmd;
 use predicates::str::contains;
+use serde_json::Value;
 use std::fs;
 use tempfile::TempDir;
 use test_utils::{TestResult, fixture_path, path_to_str};
@@ -36,9 +37,20 @@ fn cli_corpus_vb_multi_independent_decodes_three_records() -> TestResult<()> {
     cmd.assert().success();
 
     let text = fs::read_to_string(&output)?;
-    assert!(text.contains("\"V-FIELD\":\"ABCDEF\""));
-    assert!(text.contains("\"V-FIELD\":\"GHIJKL\""));
-    assert!(text.contains("\"V-FIELD\":\"MNOPQR\""));
+    let fields: Vec<String> = text
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_str::<Value>(line).expect("JSON line"))
+        .map(|value| value["V-FIELD"].as_str().expect("V-FIELD").to_string())
+        .collect();
+    assert_eq!(
+        fields,
+        vec![
+            "ABCDEF".to_string(),
+            "GHIJKL".to_string(),
+            "MNOPQR".to_string()
+        ]
+    );
     Ok(())
 }
 
@@ -89,7 +101,7 @@ fn cli_corpus_rejected_vb_truncated_bdw_exits_cbkf223() -> TestResult<()> {
     cmd.assert()
         .failure()
         .code(FILE_REJECTION_EXIT)
-        .stderr(contains("CBKF223"));
+        .stderr(contains("CBKF223_BDW_UNDERFLOW"));
     Ok(())
 }
 
@@ -115,6 +127,6 @@ fn cli_corpus_rejected_vb_rdw_beyond_block_exits_cbkf224() -> TestResult<()> {
     cmd.assert()
         .failure()
         .code(FILE_REJECTION_EXIT)
-        .stderr(contains("CBKF224"));
+        .stderr(contains("CBKF224_RDW_BEYOND_BLOCK"));
     Ok(())
 }

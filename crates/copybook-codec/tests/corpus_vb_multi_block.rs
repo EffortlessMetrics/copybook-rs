@@ -153,10 +153,27 @@ fn corpus_vb_encode_emits_multiple_bdw_blocks() {
     )
     .expect("VB encode should succeed");
     assert_eq!(summary.records_processed, 3);
-    // One single-record BDW block per encoded row: (4 BDW + 4 RDW + 5 payload) each.
+
+    let mut offset = 0usize;
+    let mut bdw_blocks = 0usize;
+    while offset + 4 <= binary.len() {
+        let header = &binary[offset..offset + 4];
+        let block_len = usize::from(u16::from_be_bytes([header[0], header[1]]));
+        assert!(
+            block_len >= 4,
+            "BDW length must include its header, got {block_len}"
+        );
+        assert_eq!([header[2], header[3]], [0, 0], "reserved BDW bytes");
+        bdw_blocks += 1;
+        offset += block_len;
+    }
     assert_eq!(
+        offset,
         binary.len(),
-        3 * (4 + 4 + 5),
+        "encoded stream must end on a block boundary"
+    );
+    assert_eq!(
+        bdw_blocks, 3,
         "multi-block writer witness must emit three distinct BDW blocks"
     );
 }

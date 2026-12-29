@@ -17,3 +17,4 @@ tools/copybook-bench/test_fixtures/external_input/*.bin binary
 fixtures/profiles/shuffled-crlf.toml binary
 tools/copybook-bench/test_fixtures/external_input/*.cpy text eol=lf
 tests/fixtures/security-scanning/raw-audit/*.json text eol=lf
+fixtures/compat/golden/*.json text eol=lf

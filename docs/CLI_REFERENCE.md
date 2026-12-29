@@ -516,6 +516,7 @@ copybook explain [CODE] --copybook <CPY> --input <DATA> --record-format <fixed|r
 - `--record-format <FORMAT>` - Record framing, explicit with no auto-detection (occurrence mode; required with files)
 - `--codepage <CP>` - Character encoding (occurrence mode; default: cp037)
 - `--strict`, `--strict-comments`, `--dialect` - Same decode-side policy as `decode` (occurrence mode)
+- `--byte-evidence` - Include a bounded hex byte window around the failure in occurrence text/JSON (opt-in; full record payloads are never emitted). Default occurrence JSON still carries redaction posture, attempted interpretation, and evidence limitations.
 
 **Exit codes:** 0 = explained (or the target record is clean), 3 = unknown identity, missing `--record-format`, record out of range, or no matching failure inside the scan scope.
 

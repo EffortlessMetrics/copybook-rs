@@ -1,0 +1,7 @@
+kind: added
+body: >-
+  **cli**: occurrence `copybook explain` JSON now carries attempted
+  interpretation, explicit redaction posture, and evidence-limitations
+  slots; a bounded hex byte window is available with `--byte-evidence`
+  (opt-in, same bounds in text and JSON). Closes #1102.
+time: '2026-12-29T22:30:00Z'

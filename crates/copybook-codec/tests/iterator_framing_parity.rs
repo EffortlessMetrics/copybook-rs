@@ -74,6 +74,7 @@ fn explain(
             codepage: options.codepage,
             target_record,
             code_filter: None,
+            include_byte_evidence: false,
         },
     )
     .unwrap()

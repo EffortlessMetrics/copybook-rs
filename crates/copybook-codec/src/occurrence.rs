@@ -13,6 +13,12 @@
 
 use crate::file::rdw::validate_payload_length;
 use crate::lib_api::decode_record_with_raw_data;
+pub use crate::occurrence_evidence::{
+    BYTE_WINDOW_CTX, BYTE_WINDOW_FALLBACK, BYTE_WINDOW_MAX_BYTES,
+    OccurrenceAttemptedInterpretation, OccurrenceByteWindow, OccurrenceEvidenceSlots,
+    OccurrenceRedaction,
+};
+use crate::occurrence_evidence::{evidence_for_decode_failure, evidence_for_framing_failure};
 use crate::{Codepage, DecodeOptions, RecordFormat, RecordIterator};
 use copybook_core::{ErrorCode, Field, FieldKind, Schema};
 use std::io::Read;
@@ -31,6 +37,8 @@ pub struct OccurrenceOptions {
     pub target_record: Option<u64>,
     /// Canonical full identity to filter by; `None` takes any failure.
     pub code_filter: Option<String>,
+    /// Include a bounded hex byte window in the result (opt-in; default false).
+    pub include_byte_evidence: bool,
 }
 
 /// A located failure with its strongest real context.
@@ -58,6 +66,8 @@ pub struct Occurrence {
     pub codepage: Codepage,
     /// Records scanned to reach this failure.
     pub records_scanned: u64,
+    /// Redaction, attempted interpretation, limitations, and optional byte window.
+    pub evidence: OccurrenceEvidenceSlots,
 }
 
 /// Why no failure was explained.
@@ -159,7 +169,13 @@ pub fn explain_occurrence<R: Read>(
             }
             Err(error) => {
                 return Ok(framing_outcome(
-                    &error, scanned, rdw_offset, lrecl, options, seen,
+                    &error,
+                    scanned,
+                    rdw_offset,
+                    lrecl,
+                    options,
+                    seen,
+                    decode_options.strict_mode,
                 ));
             }
             Ok(Some(payload)) => {
@@ -215,9 +231,11 @@ pub fn explain_occurrence<R: Read>(
                         return Ok(OccurrenceOutcome::Found(decode_occurrence(
                             schema,
                             &error,
+                            &payload,
                             record_index,
                             physical_offset,
                             options,
+                            decode_options.strict_mode,
                             scanned,
                         )));
                     }
@@ -292,6 +310,7 @@ fn framing_outcome(
     lrecl: Option<u64>,
     options: &OccurrenceOptions,
     mut seen: Vec<String>,
+    strict: bool,
 ) -> OccurrenceOutcome {
     let record_index = scanned + 1;
     if let Some(requested) = options.target_record
@@ -336,17 +355,29 @@ fn framing_outcome(
         format: options.format,
         codepage: options.codepage,
         records_scanned: record_index,
+        evidence: evidence_for_framing_failure(
+            options.format,
+            options.codepage,
+            strict,
+            options.include_byte_evidence,
+        ),
     })
 }
 
 /// Build an occurrence from a decode failure, resolving the field extent
 /// and representation from schema layout when the context names a field.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "occurrence assembly mirrors explain scan context"
+)]
 fn decode_occurrence(
     schema: &Schema,
     error: &copybook_core::Error,
+    payload: &[u8],
     record_index: u64,
     physical_offset: Option<u64>,
     options: &OccurrenceOptions,
+    strict: bool,
     scanned: u64,
 ) -> Occurrence {
     let field_path = error
@@ -374,6 +405,14 @@ fn decode_occurrence(
         format: options.format,
         codepage: options.codepage,
         records_scanned: scanned,
+        evidence: evidence_for_decode_failure(
+            payload,
+            error,
+            options.format,
+            options.codepage,
+            strict,
+            options.include_byte_evidence,
+        ),
     }
 }
 

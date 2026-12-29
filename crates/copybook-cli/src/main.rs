@@ -564,6 +564,9 @@ Examples:
         /// Copybook dialect: n (normative), 0 (zero-tolerant), 1 (one-tolerant)
         #[arg(long)]
         dialect: Option<DialectPreference>,
+        /// Include a bounded hex byte window around the failure (occurrence mode; opt-in)
+        #[arg(long)]
+        byte_evidence: bool,
     },
     /// Compare two copybooks and fail CI on breaking scenario changes
     #[command(after_help = "\

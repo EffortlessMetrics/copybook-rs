@@ -183,36 +183,34 @@ pub fn compare_compat(
         .iter()
         .map(|change| scenario_row(change, &mut findings))
         .collect();
-    let schema_changes: Vec<CompatSchemaChange> = schema_diff
-        .map(|diff| {
-            let mut rows = Vec::new();
-            if diff.lrecl_changed() {
-                rows.push(CompatSchemaChange {
-                    field: "record.length".to_owned(),
-                    kind: "changed".to_owned(),
-                    classification: FindingClassification::Breaking,
-                    breaking: true,
-                    base_offset: None,
-                    base_len: diff.base_lrecl,
-                    head_offset: None,
-                    head_len: diff.head_lrecl,
-                });
-                findings.push(CompatFinding {
-                    kind: FindingKind::RecordLength,
-                    classification: FindingClassification::Breaking,
-                    identity: "record.length".to_owned(),
-                    base_rank: None,
-                    head_rank: None,
-                    base_signature: diff.base_lrecl.map(|value| value.to_string()),
-                    head_signature: diff.head_lrecl.map(|value| value.to_string()),
-                });
-            }
-            for change in &diff.changes {
-                rows.push(schema_row(change, &mut findings));
-            }
-            rows
-        })
-        .unwrap_or_default();
+    let schema_changes: Vec<CompatSchemaChange> = schema_diff.map_or_else(Vec::new, |diff| {
+        let mut rows = Vec::new();
+        if diff.lrecl_changed() {
+            rows.push(CompatSchemaChange {
+                field: "record.length".to_owned(),
+                kind: "changed".to_owned(),
+                classification: FindingClassification::Breaking,
+                breaking: true,
+                base_offset: None,
+                base_len: diff.base_lrecl,
+                head_offset: None,
+                head_len: diff.head_lrecl,
+            });
+            findings.push(CompatFinding {
+                kind: FindingKind::RecordLength,
+                classification: FindingClassification::Breaking,
+                identity: "record.length".to_owned(),
+                base_rank: None,
+                head_rank: None,
+                base_signature: diff.base_lrecl.map(|value| value.to_string()),
+                head_signature: diff.head_lrecl.map(|value| value.to_string()),
+            });
+        }
+        for change in &diff.changes {
+            rows.push(schema_row(change, &mut findings));
+        }
+        rows
+    });
     let schema_breaking = schema_diff.is_some_and(SchemaDiff::is_breaking);
     let layout_limitations = layout_coverage_limitations();
     for limit in &layout_limitations {

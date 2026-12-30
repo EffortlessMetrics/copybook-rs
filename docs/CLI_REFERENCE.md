@@ -605,7 +605,10 @@ copybook decode customer.cpy data.bin --profile customer.toml --output out.jsonl
 ### audit
 Enterprise audit system for regulatory compliance (SOX, HIPAA, GDPR, PCI DSS), performance auditing, security monitoring, and data lineage tracking.
 
-**Note:** The `audit` subcommand is only available when the CLI is built with the non-default `audit` cargo feature (`cargo build -p copybook-cli --features audit`).
+The `audit` subcommand requires the non-default `audit` Cargo feature
+(`cargo build -p copybook-cli --features audit`). The [stability registry](stability/surface-registry.json)
+classifies this CLI feature as `internal-dev-only`. Enabling `audit_system`
+at runtime cannot add the subcommand to a default build.
 
 ```
 copybook audit <SUBCOMMAND> [OPTIONS]
@@ -617,7 +620,9 @@ copybook audit <SUBCOMMAND> [OPTIONS]
 - `lineage` - Analyze data lineage and transformation impact
 - `performance` - Audit decode performance (synthetic data when no data file is given)
 - `security` - Scan for security findings
-- `health` - Check audit-trail/log health (requires `--audit-trail` or `--audit-log`)
+- `health` - Report on an audit trail, an audit log, or both. Supply at least
+  one path. The trail path is positional (`[AUDIT_TRAIL]`). Pass the log path
+  with `--audit-log <AUDIT_LOG>`.
 
 **Exit codes:** 0 = success, 3 = usage/validation refusal (including a non-JSON
 `report --format` and `health` without a trail or log), 2/4/5 = data,
@@ -628,6 +633,8 @@ framing/I-O, or internal failures.
 copybook audit validate --compliance sox,gdpr schema.cpy -o validate.json
 copybook audit report --include-performance schema.cpy data.bin -o report.json
 copybook audit lineage source.cpy --source-system mainframe -o lineage.json
+copybook audit health trail.jsonl -o trail-health.json
+copybook audit health --audit-log log.jsonl -o log-health.json
 ```
 
 ## Global Options

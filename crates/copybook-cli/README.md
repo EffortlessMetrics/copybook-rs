@@ -88,8 +88,8 @@ cargo build -p copybook-cli --release
 
 ## Documentation
 
-`copybook-cli` is intentionally a binary-only package, so it does not expose a library rustdoc target on docs.rs. Use the maintained [CLI reference](../../docs/CLI_REFERENCE.md) for commands, flags, environment/config precedence, outputs, and exit behavior. Rust library users should depend on the canonical [`copybook`](../copybook/README.md) facade instead of CLI internals.
+`copybook-cli` is intentionally a binary-only package, so it does not expose a library rustdoc target on docs.rs. Use the maintained [CLI reference](https://github.com/EffortlessMetrics/copybook-rs/blob/main/docs/CLI_REFERENCE.md) for commands, flags, environment/config precedence, outputs, and exit behavior. Rust library users should depend on the canonical [`copybook`](https://github.com/EffortlessMetrics/copybook-rs/blob/main/crates/copybook/README.md) facade instead of CLI internals.
 
 ## License
 
-Licensed under **AGPL-3.0-or-later**. See [LICENSE](../LICENSE).
+Licensed under **AGPL-3.0-or-later**. See [LICENSE](https://github.com/EffortlessMetrics/copybook-rs/blob/main/LICENSE).

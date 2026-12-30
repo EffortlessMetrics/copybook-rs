@@ -132,6 +132,8 @@ pub mod dialect;
 pub mod error {
     pub use copybook_error::*;
 }
+/// Source-to-source compatibility findings and report contract.
+pub mod compat_compare;
 /// Compile-time and runtime feature flag governance.
 pub mod feature_flags;
 /// Crate-internal semantic helpers; no public API surface.

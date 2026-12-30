@@ -1,0 +1,44 @@
+{
+  "schema_version": "compat/2",
+  "stability_class": "beta",
+  "report_version": 2,
+  "verdict": "compatible",
+  "fail_on": "breaking",
+  "base_fingerprint": "60caff8e6a5803019774d175812de7df7429a118802b872468e764a91d391e3f",
+  "head_fingerprint": "9e86f5ef5cf8ac48690f28c5611ffc9a0ff2e8d8dfb4e67835fb30373f5537f3",
+  "findings": [
+    {
+      "kind": "scenario",
+      "classification": "risky",
+      "identity": "struct.renames.r1_r3",
+      "base_rank": 0,
+      "head_rank": 1
+    }
+  ],
+  "layout_limitations": [
+    {
+      "dimension": "level-88",
+      "detail": "Level-88 VALUE clauses are non-storage; resolved layout diff does not compare condition semantics."
+    },
+    {
+      "dimension": "renames",
+      "detail": "Level-66 RENAMES aliases are non-storage; resolved layout diff does not compare rename spans."
+    }
+  ],
+  "changes": [
+    {
+      "scenario_id": "struct.renames.r1_r3",
+      "base": "not-applicable",
+      "head": "limited",
+      "base_rank": 0,
+      "head_rank": 1,
+      "regression": true,
+      "breaking": false,
+      "improvement": false
+    }
+  ],
+  "schema_breaking": false,
+  "base_lrecl": 10,
+  "head_lrecl": 10,
+  "schema_changes": []
+}

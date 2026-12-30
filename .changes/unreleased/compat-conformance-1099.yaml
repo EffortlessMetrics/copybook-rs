@@ -1,0 +1,3 @@
+kind: changed
+body: |-
+  **cli**: close `copybook compat` conformance gaps for #1099 — `compat/2` JSON adds the finding taxonomy in `findings`, scenario severity ranks in `changes`, Level-88/RENAMES scope in `layout_limitations`, and byte-stable pretty-printed output. **Breaking:** inconclusive comparisons now exit **2** (previously exit 3). Incompatible remains exit 3; unreadable paths exit 4. Golden fixtures pin each classification byte-for-byte.
